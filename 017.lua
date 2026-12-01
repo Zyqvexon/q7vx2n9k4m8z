@@ -38,7 +38,7 @@ local function isOwner(name)
 end
 
 local SAVE_FILE = "VeloxHubCommands_Settings.json"
-local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift"}
+local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift", KeepFocus = false}
 pcall(function()
     if isfile and isfile(SAVE_FILE) then
         for key, value in pairs(HttpService:JSONDecode(readfile(SAVE_FILE))) do
@@ -173,10 +173,11 @@ local CurrentCategory = "General"
 local setBackground, playWelcome, execute, selectTab, Unload
 local log, info, success, fail, muted
 local Active, ActiveListeners, SettingSync = {}, {}, {}
-local HintLabel
+local HintLabel, ResultListener
 local ToggleKey = Enum.KeyCode.RightShift
 local ListeningForKey = false
-local Shown = false
+local Shown, Minimized = false, false
+local TOP_H = 46
 
 pcall(function()
     ToggleKey = Enum.KeyCode[Settings.Key] or Enum.KeyCode.RightShift
@@ -242,7 +243,7 @@ end
 
 local Main = make("Frame", {
     Name = "Main", Size = UDim2.fromOffset(WIDTH, HEIGHT), Position = UDim2.fromScale(0.5, 0.5),
-    AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = T.Bg, BorderSizePixel = 0, Visible = false, Parent = Gui,
+    AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = T.Bg, BorderSizePixel = 0, Visible = false, ClipsDescendants = true, Parent = Gui,
 }, {corner(8), stroke(T.LineStrong, 1)})
 glass(Main, 0)
 local Scale = make("UIScale", {Scale = 0, Parent = Main})
@@ -260,12 +261,18 @@ local function refreshScale()
     if Shown then tween(Scale, 0.15, {Scale = calcScale()}) end
 end
 
-local TopBar = make("Frame", {Name = "TopBar", Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = true, Parent = Main})
+local TopBar = make("Frame", {Name = "TopBar", Size = UDim2.new(1, 0, 0, TOP_H), BackgroundTransparency = 1, Active = true, Parent = Main})
 make("Frame", {
     Size = UDim2.new(1, -20, 0, 1), Position = UDim2.new(0, 10, 1, 0), BackgroundColor3 = T.Line, BorderSizePixel = 0, Parent = TopBar,
 })
-text(TopBar, "VELOX HUB  " .. colored("COMMANDS", T.Sub), UDim2.fromOffset(18, 0), UDim2.new(0, 300, 1, 0), 14, T.Text, Enum.Font.GothamBold, {RichText = true})
-text(TopBar, VERSION, UDim2.new(1, -150, 0, 0), UDim2.fromOffset(66, 46), 11, T.Faint, Enum.Font.Code, {TextXAlignment = Enum.TextXAlignment.Right})
+local TitleLabel = text(TopBar, "", UDim2.fromOffset(18, 0), UDim2.new(1, -170, 1, 0), 14, T.Text, Enum.Font.GothamBold, {
+    RichText = true, TextTruncate = Enum.TextTruncate.AtEnd,
+})
+local function setCrumb(name)
+    TitleLabel.Text = "VELOX HUB  " .. colored("COMMANDS", T.Sub) .. colored("   /   " .. name:upper(), T.Faint)
+end
+setCrumb("Home")
+text(TopBar, VERSION, UDim2.new(1, -150, 0, 0), UDim2.fromOffset(66, TOP_H), 11, T.Faint, Enum.Font.Code, {TextXAlignment = Enum.TextXAlignment.Right})
 
 local function topButton(kind, xOffset)
     local btn = make("TextButton", {
@@ -273,30 +280,44 @@ local function topButton(kind, xOffset)
         Text = "", AutoButtonColor = false, Parent = TopBar,
     }, {corner(4), stroke(T.Line, 1)})
     glass(btn, 0.2)
-    local bars = {}
+    local parts = {}
     local function addBar(width, rotation)
-        table.insert(bars, make("Frame", {
+        local bar = make("Frame", {
             Size = UDim2.fromOffset(width, 2), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
             Rotation = rotation, BackgroundColor3 = T.Sub, BorderSizePixel = 0, Parent = btn,
-        }))
+        })
+        table.insert(parts, {bar, "BackgroundColor3"})
+        return bar
     end
+    local setRestoreIcon
     if kind == "min" then
-        addBar(10, 0)
+        local line = addBar(10, 0)
+        local box = make("Frame", {
+            Size = UDim2.fromOffset(8, 8), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, Parent = btn,
+        })
+        local ring = stroke(T.Sub, 2)
+        ring.Parent = box
+        table.insert(parts, {ring, "Color"})
+        setRestoreIcon = function(restore)
+            line.Visible = not restore
+            box.Visible = restore
+        end
     else
         addBar(13, 45)
         addBar(13, -45)
     end
     btn.MouseEnter:Connect(function()
         tween(btn, 0.12, {BackgroundColor3 = T.Hover})
-        for _, bar in ipairs(bars) do tween(bar, 0.12, {BackgroundColor3 = T.Text}) end
+        for _, part in ipairs(parts) do tween(part[1], 0.12, {[part[2]] = T.Text}) end
     end)
     btn.MouseLeave:Connect(function()
         tween(btn, 0.12, {BackgroundColor3 = T.Raised})
-        for _, bar in ipairs(bars) do tween(bar, 0.12, {BackgroundColor3 = T.Sub}) end
+        for _, part in ipairs(parts) do tween(part[1], 0.12, {[part[2]] = T.Sub}) end
     end)
-    return btn
+    return btn, setRestoreIcon
 end
-local MinBtn = topButton("min", -76)
+local MinBtn, setMinIcon = topButton("min", -76)
 local CloseBtn = topButton("close", -42)
 
 do
@@ -324,7 +345,7 @@ do
         if not dragging then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
         local viewport = Gui.AbsoluteSize
-        local half = Vector2.new(WIDTH, HEIGHT) * Scale.Scale / 2
+        local half = Main.AbsoluteSize / 2
         local target = startCenter + (pointer(input) - dragStart)
         Main.Position = UDim2.fromOffset(
             math.clamp(target.X, 90 - half.X, viewport.X - 90 + half.X),
@@ -391,7 +412,9 @@ selectTab = function(name)
     for tabName, tab in pairs(Tabs) do
         tween(tab.Label, 0.2, {TextColor3 = tabName == name and T.Text or T.Sub})
         tween(tab.Num, 0.2, {TextColor3 = tabName == name and T.Sub or T.Faint})
+        tween(tab.Marker, 0.2, {BackgroundTransparency = tabName == name and 0 or 1})
     end
+    setCrumb(name)
     tween(Pill, 0.35, {Position = UDim2.fromOffset(8, tabY(Tabs[name].Order))}, Enum.EasingStyle.Quint)
     if name == "Home" and playWelcome then playWelcome() end
 end
@@ -401,9 +424,14 @@ local function newTab(name, order)
         Size = UDim2.new(1, -16, 0, TAB_H), Position = UDim2.fromOffset(8, tabY(order)), BackgroundTransparency = 1,
         Text = "", AutoButtonColor = false, Parent = Sidebar,
     })
-    local num = text(btn, string.format("%02d", order), UDim2.fromOffset(12, 0), UDim2.fromOffset(22, TAB_H), 11, T.Faint, Enum.Font.Code)
-    local label = text(btn, name, UDim2.fromOffset(38, 0), UDim2.new(1, -46, 1, 0), 13, T.Sub, Enum.Font.GothamMedium)
-    Tabs[name] = {Btn = btn, Label = label, Num = num, Order = order}
+    local marker = make("Frame", {
+        Size = UDim2.fromOffset(4, 4), Position = UDim2.new(0, 10, 0.5, -2), BackgroundColor3 = T.Accent, BackgroundTransparency = 1,
+        BorderSizePixel = 0, Parent = btn,
+    })
+    onAccent(function() marker.BackgroundColor3 = T.Accent end)
+    local num = text(btn, string.format("%02d", order), UDim2.fromOffset(22, 0), UDim2.fromOffset(22, TAB_H), 11, T.Faint, Enum.Font.Code)
+    local label = text(btn, name, UDim2.fromOffset(46, 0), UDim2.new(1, -54, 1, 0), 13, T.Sub, Enum.Font.GothamMedium)
+    Tabs[name] = {Btn = btn, Label = label, Num = num, Marker = marker, Order = order}
     btn.MouseButton1Click:Connect(function() selectTab(name) end)
     btn.MouseEnter:Connect(function()
         if CurrentTab ~= name then tween(label, 0.12, {TextColor3 = T.Text}) end
@@ -533,6 +561,14 @@ do
             execute(Active[key] and offCmd or onCmd)
         end)
     end
+
+    local ResultLabel = text(Page, "Ready.", UDim2.fromOffset(22, 388), UDim2.new(1, -44, 0, 14), 11, T.Faint, Enum.Font.Code, {
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    ResultListener = function(message, strong)
+        ResultLabel.Text = message
+        ResultLabel.TextColor3 = strong and T.Text or T.Sub
+    end
 end
 
 local Output, Input
@@ -550,6 +586,16 @@ do
         Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = T.Sub, AutoButtonColor = false, Parent = Header,
     }, {corner(4), stroke(T.Line, 1)})
     hoverable(ClearBtn, T.Raised, T.Hover)
+    local ActiveLabel = text(Header, "", UDim2.fromOffset(100, 0), UDim2.new(1, -178, 1, 0), 10, T.Faint, Enum.Font.Code, {
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    local function refreshActive()
+        local names = {}
+        for key in pairs(Active) do table.insert(names, key) end
+        table.sort(names)
+        ActiveLabel.Text = #names > 0 and ("ACTIVE   " .. table.concat(names, "  ·  ")) or ""
+    end
+    table.insert(ActiveListeners, refreshActive)
 
     Output = make("ScrollingFrame", {
         Size = UDim2.new(1, -20, 1, -90), Position = UDim2.fromOffset(10, 42), BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -573,7 +619,83 @@ do
         PlaceholderText = "type a command  (help)", PlaceholderColor3 = T.Faint, Font = Enum.Font.Code, TextSize = 14,
         TextColor3 = T.Text, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = Bar,
     })
-    Input.Focused:Connect(function() tween(BarStroke, 0.15, {Color = T.LineStrong}) end)
+
+    local Suggest = make("Frame", {
+        Size = UDim2.new(1, -20, 0, 0), AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 10, 1, -50),
+        BackgroundColor3 = T.Raised, BorderSizePixel = 0, Visible = false, ZIndex = 10, ClipsDescendants = true, Parent = Page,
+    }, {corner(4), stroke(T.LineStrong, 1), make("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder})})
+    local SuggestRows = {}
+    local MAX_SUGGEST = 5
+    local updateSuggest
+
+    for i = 1, MAX_SUGGEST do
+        local btn = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, 26), BackgroundColor3 = T.Raised, Text = "", AutoButtonColor = false,
+            LayoutOrder = i, Visible = false, Parent = Suggest,
+        })
+        hoverable(btn, T.Raised, T.Hover)
+        local usage = text(btn, "", UDim2.fromOffset(12, 0), UDim2.new(0.45, 0, 1, 0), 12, T.Text, Enum.Font.Code, {
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local desc = text(btn, "", UDim2.new(0.45, 16, 0, 0), UDim2.new(0.55, -28, 1, 0), 11, T.Sub, Enum.Font.Gotham, {
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local row = {btn = btn, usage = usage, desc = desc}
+        SuggestRows[i] = row
+        btn.MouseButton1Click:Connect(function()
+            if not row.cmd then return end
+            Input.Text = row.cmd.name .. " "
+            task.delay(0.03, function()
+                Input:CaptureFocus()
+                Input.CursorPosition = #Input.Text + 1
+                updateSuggest()
+            end)
+        end)
+    end
+
+    updateSuggest = function()
+        local typed = (Input.Text:gsub("^%s+", "")):lower()
+        local word = typed:match("^(%S*)")
+        local list = {}
+        if word ~= "" then
+            if typed:find("%s") then
+                local cmd = Commands[word] or Commands[Aliases[word]]
+                if cmd then list = {cmd} end
+            else
+                local seen = {}
+                for name, cmd in pairs(Commands) do
+                    if name:sub(1, #word) == word then
+                        seen[name] = true
+                        table.insert(list, cmd)
+                    end
+                end
+                for alias, target in pairs(Aliases) do
+                    if alias:sub(1, #word) == word and not seen[target] then
+                        seen[target] = true
+                        table.insert(list, Commands[target])
+                    end
+                end
+                table.sort(list, function(a, b) return a.name < b.name end)
+            end
+        end
+        for i, row in ipairs(SuggestRows) do
+            local cmd = list[i]
+            row.cmd = cmd
+            row.btn.Visible = cmd ~= nil
+            if cmd then
+                row.usage.Text = cmd.usage
+                row.desc.Text = cmd.desc
+            end
+        end
+        local count = math.min(#list, MAX_SUGGEST)
+        Suggest.Size = UDim2.new(1, -20, 0, count * 26)
+        Suggest.Visible = count > 0 and Input:IsFocused()
+    end
+
+    Input.Focused:Connect(function()
+        tween(BarStroke, 0.15, {Color = T.LineStrong})
+        updateSuggest()
+    end)
 
     local Lines = {}
     local lineOrder = 0
@@ -598,17 +720,24 @@ do
     end
     ClearBtn.MouseButton1Click:Connect(clearOutput)
 
+    local function report(message, strong)
+        if ResultListener then ResultListener(message, strong) end
+    end
+
     log = function(message, color)
         addLine(colored(esc(message), color or T.Text))
     end
     info = function(message)
         addLine(colored("·  " .. esc(message), T.Sub))
+        report("·  " .. message, false)
     end
     success = function(message)
         addLine(colored("✔  " .. esc(message), T.Text))
+        report("✔  " .. message, true)
     end
     fail = function(message)
         addLine("<b>" .. colored("✖  " .. esc(message), T.Text) .. "</b>")
+        report("✖  " .. message, true)
     end
     muted = function(message)
         addLine(colored(esc(message), T.Faint))
@@ -634,18 +763,26 @@ do
 
     Input.FocusLost:Connect(function(enter)
         tween(BarStroke, 0.15, {Color = T.Line})
-        if enter then
-            local line = Input.Text
-            Input.Text = ""
-            execute(line)
-            task.defer(function() Input:CaptureFocus() end)
+        task.delay(0.3, function()
+            if not Input:IsFocused() then Suggest.Visible = false end
+        end)
+        if not enter then return end
+        local line = Input.Text
+        Input.Text = ""
+        execute(line)
+        if Settings.KeepFocus and not (Active.fly or Active.freecam or Active.sprint) then
+            task.delay(0.05, function()
+                if Main.Visible and CurrentTab == "Terminal" then Input:CaptureFocus() end
+            end)
         end
     end)
 
     Input:GetPropertyChangedSignal("Text"):Connect(function()
         if Input.Text:find("\t", 1, true) then
             Input.Text = (Input.Text:gsub("\t", ""))
+            return
         end
+        updateSuggest()
     end)
 
     local function complete()
@@ -668,7 +805,6 @@ do
                 while match:sub(1, #prefix) ~= prefix do prefix = prefix:sub(1, -2) end
             end
             Input.Text = prefix
-            muted(table.concat(matches, "   "))
         end
         Input.CursorPosition = #Input.Text + 1
     end
@@ -747,12 +883,14 @@ do
         if loop then
             loop.on = false
             Loops[name] = nil
+            setActive(name, false)
         end
     end
     local function startLoop(name, interval, step)
         stopLoop(name)
         local loop = {on = true}
         Loops[name] = loop
+        setActive(name, true)
         task.spawn(function()
             while loop.on do
                 local dt
@@ -1056,13 +1194,18 @@ do
         addCmd("sprint", "sprint [speed]", "Hold Left Shift to run faster", function(args)
             sprintSpeed = tonumber(args[1]) or 32
             sprintOn = true
+            setActive("sprint", true)
             success("Sprint enabled (" .. sprintSpeed .. ")")
         end)
         addCmd("unsprint", "unsprint", "Disable sprint", function()
             sprintOn = false
+            setActive("sprint", false)
             success("Sprint disabled")
         end)
-        onReset(function() sprintOn = false end)
+        onReset(function()
+            sprintOn = false
+            setActive("sprint", false)
+        end)
 
         local airPart
         local function stopAirwalk()
@@ -1501,6 +1644,7 @@ do
         local function stopFreecam()
             if not freecam.on then return end
             freecam.on = false
+            setActive("freecam", false)
             if freecam.conn then freecam.conn:Disconnect() freecam.conn = nil end
             local cam = workspace.CurrentCamera
             cam.CameraType = Enum.CameraType.Custom
@@ -1519,6 +1663,7 @@ do
             local position = cam.CFrame.Position
             cam.CameraType = Enum.CameraType.Scriptable
             freecam.on = true
+            setActive("freecam", true)
             freecam.conn = RunService.RenderStepped:Connect(function(dt)
                 if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
                     UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
@@ -2256,6 +2401,12 @@ do
             queueSave()
             success("Tone: " .. Tones[index][1])
         end)
+        addCmd("keepfocus", "keepfocus [on|off]", "Keep the terminal focused after Enter (blocks WASD)", function(args)
+            Settings.KeepFocus = onoff(args)
+            syncSetting("KeepFocus")
+            queueSave()
+            success("Keep focus " .. (Settings.KeepFocus and "on" or "off"))
+        end)
         addCmd("exit", "exit", "Close Velox Hub Commands and undo its changes", function()
             task.spawn(function() Unload(true) end)
         end, {"close", "unload"})
@@ -2279,8 +2430,41 @@ do
     }, {corner(4), stroke(T.Line, 1), make("UIPadding", {PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12)})})
     glass(Search, 0.1)
 
+    local CategoryFilter = "All"
+    local ChipRow = make("ScrollingFrame", {
+        Size = UDim2.new(1, -40, 0, 30), Position = UDim2.fromOffset(20, 96), BackgroundTransparency = 1, BorderSizePixel = 0,
+        ScrollBarThickness = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.X,
+        ScrollingDirection = Enum.ScrollingDirection.X, Parent = Page,
+    }, {make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+        VerticalAlignment = Enum.VerticalAlignment.Center,
+    })})
+    local ChipButtons = {}
+    local applyFilter
+
+    local function refreshChips()
+        for name, chip in pairs(ChipButtons) do
+            local on = name == CategoryFilter
+            tween(chip, 0.15, {BackgroundColor3 = on and T.Accent or T.Raised, TextColor3 = on and T.OnAccent or T.Sub})
+        end
+    end
+    local function addFilterChip(name, chipOrder)
+        local chip = make("TextButton", {
+            Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.Raised, Text = name,
+            Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = T.Sub, AutoButtonColor = false, LayoutOrder = chipOrder, Parent = ChipRow,
+        }, {corner(4), stroke(T.Line, 1), make("UIPadding", {PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10)})})
+        ChipButtons[name] = chip
+        chip.MouseButton1Click:Connect(function()
+            CategoryFilter = name
+            refreshChips()
+            applyFilter()
+        end)
+    end
+    addFilterChip("All", 0)
+    onAccent(refreshChips)
+
     local Scroll = make("ScrollingFrame", {
-        Size = UDim2.new(1, -28, 1, -106), Position = UDim2.fromOffset(14, 98), BackgroundTransparency = 1, BorderSizePixel = 0,
+        Size = UDim2.new(1, -28, 1, -138), Position = UDim2.fromOffset(14, 130), BackgroundTransparency = 1, BorderSizePixel = 0,
         ScrollBarThickness = 3, ScrollBarImageColor3 = T.Accent, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = Page,
     }, {make("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder})})
     onAccent(function() Scroll.ScrollBarImageColor3 = T.Accent end)
@@ -2289,7 +2473,9 @@ do
     local order = 0
     for _, group in ipairs(listByCategory()) do
         order += 1
+        addFilterChip(group.cat, order)
         local entry = {
+            cat = group.cat,
             header = text(Scroll, group.cat:upper(), UDim2.new(), UDim2.new(1, -8, 0, 26), 10, T.Faint, Enum.Font.GothamBold, {
                 LayoutOrder = order, TextYAlignment = Enum.TextYAlignment.Bottom,
             }),
@@ -2318,13 +2504,14 @@ do
         end
     end
 
-    local function applyFilter()
+    applyFilter = function()
         local query = (Search.Text:lower():gsub("^%s+", ""):gsub("%s+$", ""))
         local visibleCount = 0
         for _, entry in ipairs(Groups) do
             local any = false
+            local inCategory = CategoryFilter == "All" or entry.cat == CategoryFilter
             for _, item in ipairs(entry.rows) do
-                local match = query == "" or item.haystack:find(query, 1, true) ~= nil
+                local match = inCategory and (query == "" or item.haystack:find(query, 1, true) ~= nil)
                 item.row.Visible = match
                 if match then
                     any = true
@@ -2336,6 +2523,7 @@ do
         CountLabel.Text = visibleCount .. (visibleCount == 1 and " command" or " commands") .. "  ·  click one to send it to the terminal"
     end
     Search:GetPropertyChangedSignal("Text"):Connect(applyFilter)
+    refreshChips()
     applyFilter()
 end
 
@@ -2380,6 +2568,33 @@ do
             hoverable(btn, T.Raised, T.Hover)
         end
         return btn
+    end
+
+    local function toggle(title, desc, key)
+        local frame = card(58)
+        text(frame, title, UDim2.fromOffset(14, 10), UDim2.new(1, -90, 0, 16), 13, T.Text, Enum.Font.GothamBold)
+        text(frame, desc, UDim2.fromOffset(14, 30), UDim2.new(1, -90, 0, 16), 11, T.Sub, Enum.Font.Gotham, {
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local track = make("TextButton", {
+            Size = UDim2.fromOffset(40, 20), Position = UDim2.new(1, -56, 0.5, -10), BackgroundColor3 = T.Line, Text = "",
+            AutoButtonColor = false, Parent = frame,
+        }, {corner(4), stroke(T.LineStrong, 1)})
+        local knob = make("Frame", {
+            Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = T.Text, BorderSizePixel = 0, Parent = track,
+        }, {corner(3)})
+        local function render()
+            local on = Settings[key] == true
+            tween(track, 0.15, {BackgroundColor3 = on and T.Accent or T.Line})
+            tween(knob, 0.15, {Position = UDim2.fromOffset(on and 23 or 3, 3), BackgroundColor3 = on and T.OnAccent or T.Text})
+        end
+        onAccent(render)
+        SettingSync[key] = render
+        track.MouseButton1Click:Connect(function()
+            Settings[key] = not Settings[key]
+            render()
+            queueSave()
+        end)
     end
 
     local bgCard = card(134)
@@ -2585,6 +2800,8 @@ do
         end
         keyBtn.Text = ToggleKey.Name
     end)
+
+    toggle("Keep Terminal Focused", "Refocus the input after Enter. Game keys like WASD stay blocked while on.", "KeepFocus")
 end
 
 do
@@ -2641,14 +2858,27 @@ Unload = function(animate)
     if Env.VeloxHubCommandsUnload == Unload then Env.VeloxHubCommandsUnload = nil end
 end
 
-local Fab = make("TextButton", {
-    Size = UDim2.fromOffset(40, 40), Position = UDim2.new(0, 14, 0.5, -20), BackgroundColor3 = T.Panel, Text = "V",
-    Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = T.Text, AutoButtonColor = false, Parent = Gui,
-}, {corner(6), stroke(T.LineStrong, 1)})
-hoverable(Fab, T.Panel, T.Hover)
-Fab.MouseButton1Click:Connect(function() setVisible(not Shown) end)
+local function setMinimized(value)
+    if value == Minimized then return end
+    Minimized = value
+    setMinIcon(value)
+    local shift = UDim2.fromOffset(0, (HEIGHT - TOP_H) / 2 * calcScale())
+    if value then
+        Sidebar.Visible = false
+        Content.Visible = false
+        tween(Main, 0.3, {Size = UDim2.fromOffset(WIDTH, TOP_H), Position = Main.Position - shift}, Enum.EasingStyle.Quint)
+    else
+        tween(Main, 0.3, {Size = UDim2.fromOffset(WIDTH, HEIGHT), Position = Main.Position + shift}, Enum.EasingStyle.Quint)
+        task.delay(0.12, function()
+            if not Minimized then
+                Sidebar.Visible = true
+                Content.Visible = true
+            end
+        end)
+    end
+end
 
-MinBtn.MouseButton1Click:Connect(function() setVisible(false) end)
+MinBtn.MouseButton1Click:Connect(function() setMinimized(not Minimized) end)
 CloseBtn.MouseButton1Click:Connect(function() Unload(true) end)
 
 bind(UserInputService.InputBegan, function(input, processed)
