@@ -14,7 +14,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 
 local Player = Players.LocalPlayer
 local GUI_NAME = "VeloxHubCommands"
-local VERSION = "v3.0"
+local VERSION = "v0.2"
 local WIDTH, HEIGHT = 760, 470
 
 local Env = (getgenv and getgenv()) or _G
@@ -38,7 +38,7 @@ local function isOwner(name)
 end
 
 local SAVE_FILE = "VeloxHubCommands_Settings.json"
-local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift", KeepFocus = false}
+local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift", KeepFocus = false, Notify = true}
 pcall(function()
     if isfile and isfile(SAVE_FILE) then
         for key, value in pairs(HttpService:JSONDecode(readfile(SAVE_FILE))) do
@@ -173,7 +173,7 @@ local CurrentCategory = "General"
 local setBackground, playWelcome, execute, selectTab, Unload
 local log, info, success, fail, muted
 local Active, ActiveListeners, SettingSync = {}, {}, {}
-local HintLabel, ResultListener
+local HintLabel, ResultListener, toast
 local ToggleKey = Enum.KeyCode.RightShift
 local ListeningForKey = false
 local Shown, Minimized = false, false
@@ -259,6 +259,55 @@ local Shade = make("Frame", {
 
 local function refreshScale()
     if Shown then tween(Scale, 0.15, {Scale = calcScale()}) end
+end
+
+local ToastHolder = make("Frame", {
+    Name = "Toasts", Size = UDim2.fromOffset(290, 240), AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -16, 1, -16),
+    BackgroundTransparency = 1, Parent = Gui,
+}, {make("UIListLayout", {
+    SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Bottom,
+    HorizontalAlignment = Enum.HorizontalAlignment.Right, Padding = UDim.new(0, 6),
+})})
+local toastOrder, toastList = 0, {}
+
+toast = function(kind, message)
+    if not Settings.Notify then return end
+    if Main.Visible and not Minimized then return end
+    toastOrder += 1
+    local holder = make("Frame", {Size = UDim2.fromOffset(280, 52), BackgroundTransparency = 1, LayoutOrder = toastOrder, Parent = ToastHolder})
+    local card = make("CanvasGroup", {
+        Size = UDim2.fromScale(1, 1), Position = UDim2.fromOffset(30, 0), BackgroundColor3 = T.Panel, BorderSizePixel = 0,
+        GroupTransparency = 1, Parent = holder,
+    }, {corner(4), stroke(T.LineStrong, 1)})
+    local glyph, badgeColor, glyphColor, title
+    if kind == "ok" then
+        glyph, badgeColor, glyphColor, title = "✔", T.Text, T.Bg, "Done"
+    elseif kind == "fail" then
+        glyph, badgeColor, glyphColor, title = "✖", T.Bg, T.Text, "Error"
+    else
+        glyph, badgeColor, glyphColor, title = "·", T.Raised, T.Sub, "Info"
+    end
+    local badge = text(card, glyph, UDim2.fromOffset(12, 12), UDim2.fromOffset(28, 28), 14, glyphColor, Enum.Font.GothamBold, {
+        BackgroundTransparency = 0, BackgroundColor3 = badgeColor, TextXAlignment = Enum.TextXAlignment.Center,
+    })
+    corner(3).Parent = badge
+    if kind == "fail" then stroke(T.Text, 1).Parent = badge end
+    text(card, title, UDim2.fromOffset(50, 8), UDim2.new(1, -62, 0, 16), 12, T.Text, Enum.Font.GothamBold)
+    text(card, message, UDim2.fromOffset(50, 26), UDim2.new(1, -62, 0, 16), 11, T.Sub, Enum.Font.Gotham, {
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    table.insert(toastList, holder)
+    if #toastList > 3 then table.remove(toastList, 1):Destroy() end
+    tween(card, 0.25, {GroupTransparency = 0, Position = UDim2.fromOffset(0, 0)}, Enum.EasingStyle.Quint)
+    task.delay(2.6, function()
+        if not holder.Parent then return end
+        local out = tween(card, 0.25, {GroupTransparency = 1, Position = UDim2.fromOffset(30, 0)})
+        out.Completed:Connect(function()
+            local index = table.find(toastList, holder)
+            if index then table.remove(toastList, index) end
+            holder:Destroy()
+        end)
+    end)
 end
 
 local TopBar = make("Frame", {Name = "TopBar", Size = UDim2.new(1, 0, 0, TOP_H), BackgroundTransparency = 1, Active = true, Parent = Main})
@@ -720,8 +769,10 @@ do
     end
     ClearBtn.MouseButton1Click:Connect(clearOutput)
 
-    local function report(message, strong)
-        if ResultListener then ResultListener(message, strong) end
+    local ResultPrefix = {info = "·  ", ok = "✔  ", fail = "✖  "}
+    local function report(kind, message)
+        if ResultListener then ResultListener(ResultPrefix[kind] .. message, kind ~= "info") end
+        toast(kind, message)
     end
 
     log = function(message, color)
@@ -729,15 +780,15 @@ do
     end
     info = function(message)
         addLine(colored("·  " .. esc(message), T.Sub))
-        report("·  " .. message, false)
+        report("info", message)
     end
     success = function(message)
         addLine(colored("✔  " .. esc(message), T.Text))
-        report("✔  " .. message, true)
+        report("ok", message)
     end
     fail = function(message)
         addLine("<b>" .. colored("✖  " .. esc(message), T.Text) .. "</b>")
-        report("✖  " .. message, true)
+        report("fail", message)
     end
     muted = function(message)
         addLine(colored(esc(message), T.Faint))
@@ -845,6 +896,114 @@ do
     local function keyDown(key)
         return UserInputService:IsKeyDown(key)
     end
+    local moveInput, showPad, hidePad
+    do
+        local controls
+        local function getControls()
+            if controls then return controls end
+            pcall(function()
+                local scripts = Player:FindFirstChild("PlayerScripts")
+                local module = scripts and scripts:FindFirstChild("PlayerModule")
+                if not module then return end
+                local ok, result = pcall(function() return require(module):GetControls() end)
+                if ok and result then
+                    controls = result
+                    return
+                end
+                local control = module:FindFirstChild("ControlModule")
+                if control then controls = require(control) end
+            end)
+            return controls
+        end
+
+        local PadState = {up = false, down = false}
+
+        moveInput = function(cf)
+            local dir = Vector3.zero
+            local ctrl = getControls()
+            if ctrl then
+                local ok, vector = pcall(function() return ctrl:GetMoveVector() end)
+                if ok and typeof(vector) == "Vector3" then
+                    dir = cf.RightVector * vector.X - cf.LookVector * vector.Z
+                end
+            end
+            local typing = UserInputService:GetFocusedTextBox() ~= nil
+            if dir.Magnitude < 0.01 then
+                local hum = getHum()
+                if hum and hum.MoveDirection.Magnitude > 0 then
+                    local rel = cf:VectorToObjectSpace(hum.MoveDirection)
+                    dir = cf.RightVector * rel.X - cf.LookVector * rel.Z
+                elseif not typing then
+                    if keyDown(Enum.KeyCode.W) then dir += cf.LookVector end
+                    if keyDown(Enum.KeyCode.S) then dir -= cf.LookVector end
+                    if keyDown(Enum.KeyCode.D) then dir += cf.RightVector end
+                    if keyDown(Enum.KeyCode.A) then dir -= cf.RightVector end
+                end
+            end
+            local vertical = 0
+            if PadState.up then vertical += 1 end
+            if PadState.down then vertical -= 1 end
+            if not typing then
+                if keyDown(Enum.KeyCode.E) or keyDown(Enum.KeyCode.Space) then vertical += 1 end
+                if keyDown(Enum.KeyCode.Q) or keyDown(Enum.KeyCode.LeftControl) then vertical -= 1 end
+            end
+            dir += Vector3.new(0, math.clamp(vertical, -1, 1), 0)
+            if dir.Magnitude > 1 then dir = dir.Unit end
+            return dir
+        end
+
+        local Pad = make("Frame", {
+            Name = "FlightPad", Size = UDim2.fromOffset(60, 156), AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -18, 0.5, 0),
+            BackgroundTransparency = 1, Visible = false, Parent = Gui,
+        })
+        local padStop
+        local padHeld, padButtons = {}, {}
+        local function padButton(label, y, key)
+            local btn = make("TextButton", {
+                Size = UDim2.fromOffset(60, 48), Position = UDim2.fromOffset(0, y), BackgroundColor3 = T.Panel, Text = label,
+                Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = T.Text, AutoButtonColor = false, Parent = Pad,
+            }, {corner(6), stroke(T.LineStrong, 1)})
+            if key then
+                padButtons[key] = btn
+                btn.InputBegan:Connect(function(input)
+                    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                        padHeld[input] = key
+                        PadState[key] = true
+                        tween(btn, 0.08, {BackgroundColor3 = T.Accent, TextColor3 = T.OnAccent})
+                    end
+                end)
+            else
+                btn.MouseButton1Click:Connect(function()
+                    if padStop then padStop() end
+                end)
+            end
+        end
+        padButton("UP", 0, "up")
+        padButton("DOWN", 54, "down")
+        padButton("OFF", 108, nil)
+        bind(UserInputService.InputEnded, function(input)
+            local key = padHeld[input]
+            if not key then return end
+            padHeld[input] = nil
+            PadState[key] = false
+            tween(padButtons[key], 0.12, {BackgroundColor3 = T.Panel, TextColor3 = T.Text})
+        end)
+        showPad = function(stopCommand)
+            padStop = function() execute(stopCommand) end
+            Pad.Visible = true
+        end
+        hidePad = function()
+            Pad.Visible = false
+            padStop = nil
+            padHeld = {}
+            PadState.up, PadState.down = false, false
+            for _, btn in pairs(padButtons) do
+                btn.BackgroundColor3 = T.Panel
+                btn.TextColor3 = T.Text
+            end
+        end
+    end
+
     local function rootOf(player)
         return player and player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     end
@@ -1003,30 +1162,25 @@ do
             if flyGyro then flyGyro:Destroy() flyGyro = nil end
             local hum = getHum()
             if hum then hum.PlatformStand = false end
+            hidePad()
             setActive("fly", false)
         end
         local function startFly()
             local root, hum = getRoot(), getHum()
             if not (root and hum) then return false end
             stopFly()
-            flyVel = make("BodyVelocity", {MaxForce = Vector3.new(9e9, 9e9, 9e9), Velocity = Vector3.zero, Parent = root})
+            flyVel = make("BodyVelocity", {MaxForce = Vector3.new(9e9, 9e9, 9e9), Velocity = Vector3.zero, P = 1e4, Parent = root})
             flyGyro = make("BodyGyro", {MaxTorque = Vector3.new(9e9, 9e9, 9e9), P = 9e4, CFrame = root.CFrame, Parent = root})
             hum.PlatformStand = true
-            flyConn = RunService.RenderStepped:Connect(function()
+            flyConn = RunService.RenderStepped:Connect(function(dt)
                 if not (flyVel and flyGyro) then return end
                 local cam = workspace.CurrentCamera
-                local dir = Vector3.zero
-                if not UserInputService:GetFocusedTextBox() then
-                    if keyDown(Enum.KeyCode.W) then dir += cam.CFrame.LookVector end
-                    if keyDown(Enum.KeyCode.S) then dir -= cam.CFrame.LookVector end
-                    if keyDown(Enum.KeyCode.D) then dir += cam.CFrame.RightVector end
-                    if keyDown(Enum.KeyCode.A) then dir -= cam.CFrame.RightVector end
-                    if keyDown(Enum.KeyCode.E) or keyDown(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
-                    if keyDown(Enum.KeyCode.Q) or keyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.new(0, 1, 0) end
-                end
-                flyVel.Velocity = dir.Magnitude > 0 and dir.Unit * FlySpeed or Vector3.zero
+                local current = getHum()
+                if current and not current.PlatformStand then current.PlatformStand = true end
+                flyVel.Velocity = flyVel.Velocity:Lerp(moveInput(cam.CFrame) * FlySpeed, math.clamp(dt * 12, 0, 1))
                 flyGyro.CFrame = cam.CFrame
             end)
+            showPad("unfly")
             setActive("fly", true)
             return true
         end
@@ -1035,7 +1189,7 @@ do
         end)
         onReset(stopFly)
 
-        addCmd("fly", "fly [speed]", "Enable flight (WASD, Space/E up, Ctrl/Q down)", function(args)
+        addCmd("fly", "fly [speed]", "Enable flight (WASD or thumbstick, on-screen UP/DOWN)", function(args)
             local n = tonumber(args[1])
             if n then FlySpeed = n end
             if startFly() then success("Fly enabled (speed " .. FlySpeed .. ")") else fail("Character not found") end
@@ -1646,6 +1800,8 @@ do
             freecam.on = false
             setActive("freecam", false)
             if freecam.conn then freecam.conn:Disconnect() freecam.conn = nil end
+            if freecam.look then freecam.look:Disconnect() freecam.look = nil end
+            hidePad()
             local cam = workspace.CurrentCamera
             cam.CameraType = Enum.CameraType.Custom
             local hum = getHum()
@@ -1654,7 +1810,7 @@ do
             if root then root.Anchored = false end
             UserInputService.MouseBehavior = Enum.MouseBehavior.Default
         end
-        addCmd("freecam", "freecam", "Detach the camera (WASD, Space/Q, hold right mouse to look, Shift = fast)", function()
+        addCmd("freecam", "freecam", "Detach the camera (move like fly, right mouse or drag to look)", function()
             stopFreecam()
             local cam = workspace.CurrentCamera
             local root = getRoot()
@@ -1674,20 +1830,18 @@ do
                     UserInputService.MouseBehavior = Enum.MouseBehavior.Default
                 end
                 local look = CFrame.fromOrientation(pitch, yaw, 0)
-                local dir = Vector3.zero
-                if not UserInputService:GetFocusedTextBox() then
-                    if keyDown(Enum.KeyCode.W) then dir += look.LookVector end
-                    if keyDown(Enum.KeyCode.S) then dir -= look.LookVector end
-                    if keyDown(Enum.KeyCode.D) then dir += look.RightVector end
-                    if keyDown(Enum.KeyCode.A) then dir -= look.RightVector end
-                    if keyDown(Enum.KeyCode.E) or keyDown(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
-                    if keyDown(Enum.KeyCode.Q) or keyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.new(0, 1, 0) end
-                end
+                local dir = moveInput(look)
                 if dir.Magnitude > 0 then
-                    position += dir.Unit * (keyDown(Enum.KeyCode.LeftShift) and 120 or 40) * dt
+                    position += dir * (keyDown(Enum.KeyCode.LeftShift) and 120 or 40) * dt
                 end
                 cam.CFrame = CFrame.new(position) * look.Rotation
             end)
+            freecam.look = UserInputService.InputChanged:Connect(function(input, processed)
+                if processed or input.UserInputType ~= Enum.UserInputType.Touch then return end
+                yaw -= input.Delta.X * 0.005
+                pitch = math.clamp(pitch - input.Delta.Y * 0.005, -1.5, 1.5)
+            end)
+            showPad("unfreecam")
             success("Freecam enabled")
         end, {"fc"})
         addCmd("unfreecam", "unfreecam", "Return the camera to your character", function()
@@ -2801,7 +2955,25 @@ do
         keyBtn.Text = ToggleKey.Name
     end)
 
+    toggle("Notifications", "Show a small notice when the window is minimized or hidden.", "Notify")
     toggle("Keep Terminal Focused", "Refocus the input after Enter. Game keys like WASD stay blocked while on.", "KeepFocus")
+
+    local resetCard = card(54)
+    text(resetCard, "Reset Settings", UDim2.fromOffset(14, 9), UDim2.new(0.6, 0, 0, 16), 13, T.Text, Enum.Font.GothamBold)
+    text(resetCard, "Restore the default look. Your toggle key is kept.", UDim2.fromOffset(14, 28), UDim2.new(0.7, 0, 0, 14), 11, T.Sub)
+    local resetBtn = button(resetCard, "Reset", UDim2.new(1, -104, 0.5, -14), UDim2.fromOffset(90, 28), false)
+    resetBtn.MouseButton1Click:Connect(function()
+        local defaults = {Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, KeepFocus = false, Notify = true}
+        for key, value in pairs(defaults) do Settings[key] = value end
+        applyTone(Settings.Tone)
+        applyGlass()
+        Shade.BackgroundTransparency = 1 - Settings.Dim
+        refreshScale()
+        for key in pairs(defaults) do syncSetting(key) end
+        setBackground("")
+        queueSave()
+        success("Settings reset")
+    end)
 end
 
 do
@@ -2879,6 +3051,20 @@ local function setMinimized(value)
 end
 
 MinBtn.MouseButton1Click:Connect(function() setMinimized(not Minimized) end)
+
+do
+    local lastClick = 0
+    TopBar.InputBegan:Connect(function(input)
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local now = os.clock()
+        if now - lastClick < 0.35 then
+            lastClick = 0
+            setMinimized(not Minimized)
+        else
+            lastClick = now
+        end
+    end)
+end
 CloseBtn.MouseButton1Click:Connect(function() Unload(true) end)
 
 bind(UserInputService.InputBegan, function(input, processed)
