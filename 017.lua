@@ -14,7 +14,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 
 local Player = Players.LocalPlayer
 local GUI_NAME = "VeloxHubCommands"
-local VERSION = "v0.2"
+local VERSION = "v0.3"
 local WIDTH, HEIGHT = 760, 470
 
 local Env = (getgenv and getgenv()) or _G
@@ -314,11 +314,18 @@ local TopBar = make("Frame", {Name = "TopBar", Size = UDim2.new(1, 0, 0, TOP_H),
 make("Frame", {
     Size = UDim2.new(1, -20, 0, 1), Position = UDim2.new(0, 10, 1, 0), BackgroundColor3 = T.Line, BorderSizePixel = 0, Parent = TopBar,
 })
+local TabInfo = {
+    Home = {"Dashboard", "Status & toggles"},
+    Terminal = {"Run Commands", "Type & run"},
+    Commands = {"All Commands", "Browse & search"},
+    Settings = {"Settings", "Look & behavior"},
+}
 local TitleLabel = text(TopBar, "", UDim2.fromOffset(18, 0), UDim2.new(1, -170, 1, 0), 14, T.Text, Enum.Font.GothamBold, {
     RichText = true, TextTruncate = Enum.TextTruncate.AtEnd,
 })
 local function setCrumb(name)
-    TitleLabel.Text = "VELOX HUB  " .. colored("COMMANDS", T.Sub) .. colored("   /   " .. name:upper(), T.Faint)
+    local title = TabInfo[name] and TabInfo[name][1] or name
+    TitleLabel.Text = "VELOX HUB  " .. colored("COMMANDS", T.Sub) .. colored("   /   " .. title:upper(), T.Faint)
 end
 setCrumb("Home")
 text(TopBar, VERSION, UDim2.new(1, -150, 0, 0), UDim2.fromOffset(66, TOP_H), 11, T.Faint, Enum.Font.Code, {TextXAlignment = Enum.TextXAlignment.Right})
@@ -407,9 +414,9 @@ local Sidebar = make("Frame", {
     Size = UDim2.new(0, 168, 1, -64), Position = UDim2.fromOffset(10, 54), BackgroundColor3 = T.Panel, BorderSizePixel = 0, Parent = Main,
 }, {corner(6), stroke(T.Line, 1)})
 glass(Sidebar, 0.1)
-text(Sidebar, "NAVIGATION", UDim2.fromOffset(16, 14), UDim2.new(1, -32, 0, 14), 10, T.Faint, Enum.Font.GothamBold)
+text(Sidebar, "MENU", UDim2.fromOffset(16, 14), UDim2.new(1, -32, 0, 14), 10, T.Faint, Enum.Font.GothamBold)
 
-local TAB_H, TAB_GAP, TAB_Y0 = 34, 4, 36
+local TAB_H, TAB_GAP, TAB_Y0 = 46, 4, 36
 local function tabY(order)
     return TAB_Y0 + (order - 1) * (TAB_H + TAB_GAP)
 end
@@ -461,6 +468,7 @@ selectTab = function(name)
     for tabName, tab in pairs(Tabs) do
         tween(tab.Label, 0.2, {TextColor3 = tabName == name and T.Text or T.Sub})
         tween(tab.Num, 0.2, {TextColor3 = tabName == name and T.Sub or T.Faint})
+        tween(tab.Caption, 0.2, {TextColor3 = tabName == name and T.Sub or T.Faint})
         tween(tab.Marker, 0.2, {BackgroundTransparency = tabName == name and 0 or 1})
     end
     setCrumb(name)
@@ -479,8 +487,12 @@ local function newTab(name, order)
     })
     onAccent(function() marker.BackgroundColor3 = T.Accent end)
     local num = text(btn, string.format("%02d", order), UDim2.fromOffset(22, 0), UDim2.fromOffset(22, TAB_H), 11, T.Faint, Enum.Font.Code)
-    local label = text(btn, name, UDim2.fromOffset(46, 0), UDim2.new(1, -54, 1, 0), 13, T.Sub, Enum.Font.GothamMedium)
-    Tabs[name] = {Btn = btn, Label = label, Num = num, Marker = marker, Order = order}
+    local info = TabInfo[name] or {name, ""}
+    local label = text(btn, info[1], UDim2.fromOffset(46, 7), UDim2.new(1, -54, 0, 18), 13, T.Sub, Enum.Font.GothamMedium)
+    local caption = text(btn, info[2], UDim2.fromOffset(46, 25), UDim2.new(1, -54, 0, 14), 10, T.Faint, Enum.Font.Gotham, {
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    Tabs[name] = {Btn = btn, Label = label, Caption = caption, Num = num, Marker = marker, Order = order}
     btn.MouseButton1Click:Connect(function() selectTab(name) end)
     btn.MouseEnter:Connect(function()
         if CurrentTab ~= name then tween(label, 0.12, {TextColor3 = T.Text}) end
@@ -506,7 +518,7 @@ do
     local NameLabel = text(Page, "", UDim2.fromOffset(22, 60), UDim2.new(1, -44, 0, 40), 32, T.Text, Enum.Font.GothamBold, {
         TextTruncate = Enum.TextTruncate.AtEnd,
     })
-    text(Page, "Open the Terminal and start typing, or use a quick action below. Type help to list every command.",
+    text(Page, "Use Run Commands to type commands, All Commands to browse them, or tap a toggle below.",
         UDim2.fromOffset(22, 102), UDim2.new(1, -44, 0, 28), 12, T.Sub, Enum.Font.Gotham, {
             TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
         })
@@ -532,7 +544,7 @@ do
         end)
     end
 
-    section("STATUS", 138)
+    section("YOUR STATUS", 138)
     local Cards = make("Frame", {
         Size = UDim2.new(1, -44, 0, 108), Position = UDim2.fromOffset(22, 164), BackgroundTransparency = 1, Parent = Page,
     }, {make("UIGridLayout", {
@@ -555,9 +567,9 @@ do
     infoCard("USER ID", Player.UserId, 1)
     infoCard("ACCOUNT AGE", Player.AccountAge .. " days", 2)
     infoCard("EXECUTOR", executor, 3)
-    local FpsLabel = infoCard("FPS", "--", 4)
+    local FpsLabel = infoCard("FRAME RATE", "--", 4)
     local PingLabel = infoCard("PING", "--", 5)
-    local PlayersLabel = infoCard("PLAYERS", #Players:GetPlayers() .. "/" .. Players.MaxPlayers, 6)
+    local PlayersLabel = infoCard("PLAYERS ONLINE", #Players:GetPlayers() .. "/" .. Players.MaxPlayers, 6)
 
     local frames, last = 0, os.clock()
     bind(RunService.RenderStepped, function()
@@ -573,7 +585,7 @@ do
         frames, last = 0, now
     end)
 
-    section("QUICK ACTIONS", 284)
+    section("QUICK TOGGLES  -  tap to switch on or off", 284)
     local Chips = make("Frame", {
         Size = UDim2.new(1, -44, 0, 72), Position = UDim2.fromOffset(22, 310), BackgroundTransparency = 1, Parent = Page,
     }, {make("UIGridLayout", {
@@ -582,18 +594,18 @@ do
 
     local chipDefs = {
         {"Fly", "fly", "unfly", "fly"},
-        {"Noclip", "noclip", "clip", "noclip"},
-        {"ESP", "esp", "unesp", "esp"},
-        {"Fullbright", "fullbright", "unfullbright", "fullbright"},
-        {"Inf Jump", "infjump", "uninfjump", "infjump"},
-        {"X-Ray", "xray", "unxray", "xray"},
-        {"Anti AFK", "antiafk", "unantiafk", "antiafk"},
-        {"Anti Fling", "antifling", "unantifling", "antifling"},
+        {"No-Clip", "noclip", "unnoclip", "noclip"},
+        {"Player ESP", "esp", "unesp", "esp"},
+        {"Full Brightness", "fullbright", "unfullbright", "fullbright"},
+        {"Infinite Jump", "infjump", "uninfjump", "infjump"},
+        {"See Through Walls", "xray", "unxray", "xray"},
+        {"Anti-AFK", "antiafk", "unantiafk", "antiafk"},
+        {"Anti-Fling", "antifling", "unantifling", "antifling"},
     }
     for index, def in ipairs(chipDefs) do
         local title, onCmd, offCmd, key = def[1], def[2], def[3], def[4]
         local chip = make("TextButton", {
-            BackgroundColor3 = T.Raised, Text = title, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = T.Sub,
+            BackgroundColor3 = T.Raised, Text = title, Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = T.Sub,
             AutoButtonColor = false, LayoutOrder = index, Parent = Chips,
         }, {corner(4), stroke(T.Line, 1)})
         local function refresh()
@@ -629,13 +641,13 @@ do
     make("Frame", {
         Size = UDim2.new(1, -20, 0, 1), Position = UDim2.new(0, 10, 1, 0), BackgroundColor3 = T.Line, BorderSizePixel = 0, Parent = Header,
     })
-    text(Header, "TERMINAL", UDim2.fromOffset(16, 0), UDim2.new(0.5, 0, 1, 0), 10, T.Faint, Enum.Font.GothamBold)
+    text(Header, "RUN COMMANDS", UDim2.fromOffset(16, 0), UDim2.new(0.5, 0, 1, 0), 10, T.Faint, Enum.Font.GothamBold)
     local ClearBtn = make("TextButton", {
         Size = UDim2.fromOffset(54, 22), Position = UDim2.new(1, -66, 0.5, -11), BackgroundColor3 = T.Raised, Text = "CLEAR",
         Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = T.Sub, AutoButtonColor = false, Parent = Header,
     }, {corner(4), stroke(T.Line, 1)})
     hoverable(ClearBtn, T.Raised, T.Hover)
-    local ActiveLabel = text(Header, "", UDim2.fromOffset(100, 0), UDim2.new(1, -178, 1, 0), 10, T.Faint, Enum.Font.Code, {
+    local ActiveLabel = text(Header, "", UDim2.fromOffset(118, 0), UDim2.new(1, -196, 1, 0), 10, T.Faint, Enum.Font.Code, {
         TextTruncate = Enum.TextTruncate.AtEnd,
     })
     local function refreshActive()
@@ -665,7 +677,7 @@ do
     text(Bar, "›", UDim2.fromOffset(12, 0), UDim2.fromOffset(14, 36), 18, T.Sub, Enum.Font.GothamBold)
     Input = make("TextBox", {
         Size = UDim2.new(1, -40, 1, 0), Position = UDim2.fromOffset(30, 0), BackgroundTransparency = 1, Text = "",
-        PlaceholderText = "type a command  (help)", PlaceholderColor3 = T.Faint, Font = Enum.Font.Code, TextSize = 14,
+        PlaceholderText = "Type a command, e.g. fly  (or help)", PlaceholderColor3 = T.Faint, Font = Enum.Font.Code, TextSize = 14,
         TextColor3 = T.Text, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = Bar,
     })
 
@@ -706,7 +718,11 @@ do
         local typed = (Input.Text:gsub("^%s+", "")):lower()
         local word = typed:match("^(%S*)")
         local list = {}
-        if word ~= "" then
+        if word == "" then
+            for _, name in ipairs({"help", "fly", "noclip", "speed", "esp"}) do
+                if Commands[name] then table.insert(list, Commands[name]) end
+            end
+        else
             if typed:find("%s") then
                 local cmd = Commands[word] or Commands[Aliases[word]]
                 if cmd then list = {cmd} end
@@ -1081,7 +1097,7 @@ do
         for name in pairs(Loops) do stopLoop(name) end
     end)
 
-    category("General")
+    category("Basics")
     do
 
         addCmd("help", "help [command]", "List all commands or show details", function(args)
@@ -1115,13 +1131,13 @@ do
             end
         end, {"find"})
 
-        addCmd("clear", "clear", "Clear the terminal", function() clearOutput() end, {"cls"})
+        addCmd("clear", "clear", "Clear everything in the output", function() clearOutput() end, {"cls"})
 
-        addCmd("echo", "echo <text>", "Print text to the terminal", function(args)
+        addCmd("echo", "echo <text>", "Print text in the output", function(args)
             log(table.concat(args, " "))
         end)
 
-        addCmd("calc", "calc <expression>", "Evaluate a math expression", function(args)
+        addCmd("calculate", "calculate <expression>", "Do a math calculation, e.g. calculate 5*(3+2)", function(args)
             local expr = table.concat(args, " ")
             if expr == "" or expr:find("[^%d%+%-%*/%%%^%(%)%.%s]") then
                 return fail("Only numbers and + - * / % ^ ( ) are allowed")
@@ -1131,17 +1147,17 @@ do
             if not fn then return fail("Invalid expression") end
             local ok, result = pcall(fn)
             if ok then success(expr .. " = " .. tostring(result)) else fail("Could not evaluate") end
-        end, {"math"})
+        end, {"calc", "math"})
 
-        addCmd("exec", "exec <lua>", "Run a line of Lua code", function(args)
+        addCmd("runlua", "runlua <code>", "Run a line of Lua code", function(args)
             local code = table.concat(args, " ")
-            if code == "" then return fail("Usage: exec <lua code>") end
+            if code == "" then return fail("Usage: runlua <code>") end
             if not loadstring then return fail("Executor does not support loadstring") end
             local fn, err = loadstring(code)
             if not fn then return fail(tostring(err)) end
             local ok, runtimeErr = pcall(fn)
             if ok then success("Executed") else fail(tostring(runtimeErr)) end
-        end, {"run"})
+        end, {"exec", "run"})
 
         addCmd("notify", "notify <text>", "Show a Roblox notification", function(args)
             local message = table.concat(args, " ")
@@ -1189,7 +1205,7 @@ do
         end)
         onReset(stopFly)
 
-        addCmd("fly", "fly [speed]", "Enable flight (WASD or thumbstick, on-screen UP/DOWN)", function(args)
+        addCmd("fly", "fly [speed]", "Fly around (WASD or thumbstick, on-screen UP/DOWN buttons)", function(args)
             local n = tonumber(args[1])
             if n then FlySpeed = n end
             if startFly() then success("Fly enabled (speed " .. FlySpeed .. ")") else fail("Character not found") end
@@ -1198,19 +1214,19 @@ do
             stopFly()
             success("Fly disabled")
         end)
-        numeric("flyspeed", "flyspeed <number>", "Set flight speed", function(n)
+        numeric("flyspeed", "flyspeed <number>", "Set how fast you fly", function(n)
             FlySpeed = n
             success("Fly speed = " .. n)
         end)
 
-        numeric("speed", "speed <number>", "Set walk speed", function(n)
+        numeric("speed", "speed <number>", "Set how fast you walk", function(n)
             withHum(function(hum)
                 hum.WalkSpeed = n
                 success("WalkSpeed = " .. n)
             end)
         end, {"ws", "walkspeed"})
 
-        numeric("jump", "jump <number>", "Set jump power", function(n)
+        numeric("jump", "jump <number>", "Set how high you jump", function(n)
             withHum(function(hum)
                 hum.UseJumpPower = true
                 hum.JumpPower = n
@@ -1232,14 +1248,14 @@ do
             end
             setActive("noclip", on)
         end
-        addCmd("noclip", "noclip", "Walk through walls", function()
+        addCmd("noclip", "noclip", "Walk through walls and objects", function()
             setNoclip(true)
             success("Noclip enabled")
         end, {"nc"})
-        addCmd("clip", "clip", "Disable noclip", function()
+        addCmd("unnoclip", "unnoclip", "Turn off noclip", function()
             setNoclip(false)
             success("Noclip disabled")
-        end, {"unnoclip"})
+        end, {"clip"})
 
         local infJump = false
         bind(UserInputService.JumpRequest, function()
@@ -1263,34 +1279,34 @@ do
             setActive("infjump", false)
         end)
 
-        addCmd("tpwalk", "tpwalk [speed]", "Speed boost by teleport walking", function(args)
+        addCmd("fastwalk", "fastwalk [boost]", "Walk faster by moving in tiny steps", function(args)
             local speed = tonumber(args[1]) or 1
-            startLoop("tpwalk", nil, function(dt)
+            startLoop("fastwalk", nil, function(dt)
                 local hum, char = getHum(), Player.Character
                 if hum and char and hum.MoveDirection.Magnitude > 0 then
                     char:TranslateBy(hum.MoveDirection * speed * dt * 10)
                 end
             end)
-            success("TPWalk enabled (" .. speed .. ")")
-        end, {"tpw"})
-        addCmd("untpwalk", "untpwalk", "Disable TPWalk", function()
-            stopLoop("tpwalk")
-            success("TPWalk disabled")
-        end)
+            success("Fast walk enabled (boost " .. speed .. ")")
+        end, {"tpwalk", "tpw"})
+        addCmd("unfastwalk", "unfastwalk", "Turn off fast walk", function()
+            stopLoop("fastwalk")
+            success("Fast walk disabled")
+        end, {"untpwalk"})
 
-        numeric("loopspeed", "loopspeed <number>", "Keep your walk speed locked", function(n)
-            startLoop("loopspeed", nil, function()
+        numeric("lockspeed", "lockspeed <number>", "Keep your walk speed fixed, even if the game changes it", function(n)
+            startLoop("lockspeed", nil, function()
                 local hum = getHum()
                 if hum then hum.WalkSpeed = n end
             end)
             success("Locked WalkSpeed = " .. n)
-        end)
-        addCmd("unloopspeed", "unloopspeed", "Unlock walk speed", function()
-            stopLoop("loopspeed")
+        end, {"loopspeed"})
+        addCmd("unlockspeed", "unlockspeed", "Let the game control your walk speed again", function()
+            stopLoop("lockspeed")
             success("WalkSpeed unlocked")
-        end)
-        numeric("loopjump", "loopjump <number>", "Keep your jump power locked", function(n)
-            startLoop("loopjump", nil, function()
+        end, {"unloopspeed"})
+        numeric("lockjump", "lockjump <number>", "Keep your jump power fixed, even if the game changes it", function(n)
+            startLoop("lockjump", nil, function()
                 local hum = getHum()
                 if hum then
                     hum.UseJumpPower = true
@@ -1298,11 +1314,11 @@ do
                 end
             end)
             success("Locked JumpPower = " .. n)
-        end)
-        addCmd("unloopjump", "unloopjump", "Unlock jump power", function()
-            stopLoop("loopjump")
+        end, {"loopjump"})
+        addCmd("unlockjump", "unlockjump", "Let the game control your jump power again", function()
+            stopLoop("lockjump")
             success("JumpPower unlocked")
-        end)
+        end, {"unloopjump"})
 
         addCmd("autojump", "autojump", "Keep jumping automatically", function()
             startLoop("autojump", 0.1, function()
@@ -1311,7 +1327,7 @@ do
             end)
             success("AutoJump enabled")
         end)
-        addCmd("unautojump", "unautojump", "Disable AutoJump", function()
+        addCmd("unautojump", "unautojump", "Stop jumping automatically", function()
             stopLoop("autojump")
             success("AutoJump disabled")
         end)
@@ -1323,7 +1339,7 @@ do
             end)
             success("AutoWalk enabled")
         end)
-        addCmd("unautowalk", "unautowalk", "Disable AutoWalk", function()
+        addCmd("unautowalk", "unautowalk", "Stop walking forward automatically", function()
             stopLoop("autowalk")
             local hum = getHum()
             if hum then hum:Move(Vector3.zero, true) end
@@ -1460,14 +1476,14 @@ do
             end)
         end)
 
-        numeric("hipheight", "hipheight <number>", "Set hip height", function(n)
+        numeric("hipheight", "hipheight <number>", "Raise or lower your character off the ground", function(n)
             withHum(function(hum)
                 hum.HipHeight = n
                 success("HipHeight = " .. n)
             end)
         end)
 
-        numeric("scale", "scale <number>", "Scale your R15 character", function(n)
+        numeric("scale", "scale <number>", "Resize your character (R15 only)", function(n)
             withHum(function(hum)
                 local changed = 0
                 for _, name in ipairs({"BodyHeightScale", "BodyWidthScale", "BodyDepthScale", "HeadScale"}) do
@@ -1537,7 +1553,7 @@ do
         end, {"thaw"})
 
         local godParts = {}
-        addCmd("god", "god", "Disable touch on nearby parts (kill bricks)", function()
+        addCmd("god", "god", "Make nearby kill bricks harmless (only for you)", function()
             withRoot(function(root)
                 local changed = 0
                 for _, part in ipairs(workspace:GetPartBoundsInRadius(root.Position, 12)) do
@@ -1558,38 +1574,38 @@ do
             end
             godParts = {}
         end
-        addCmd("ungod", "ungod", "Restore touch on the parts god changed", function()
+        addCmd("ungod", "ungod", "Make kill bricks dangerous again", function()
             restoreGod()
             success("God disabled")
         end)
         onReset(restoreGod)
 
-        addCmd("norotate", "norotate", "Stop your character from auto-rotating", function()
+        addCmd("norotate", "norotate", "Stop your character from turning by itself", function()
             withHum(function(hum)
                 hum.AutoRotate = false
                 success("AutoRotate off")
             end)
         end)
-        addCmd("rotate", "rotate", "Restore auto-rotation", function()
+        addCmd("rotate", "rotate", "Let your character turn by itself again", function()
             withHum(function(hum)
                 hum.AutoRotate = true
                 success("AutoRotate on")
             end)
         end)
-        addCmd("platformstand", "platformstand", "Enable PlatformStand", function()
+        addCmd("platformstand", "platformstand", "Make your character go limp", function()
             withHum(function(hum)
                 hum.PlatformStand = true
                 success("PlatformStand on")
             end)
         end)
-        addCmd("unplatformstand", "unplatformstand", "Disable PlatformStand", function()
+        addCmd("unplatformstand", "unplatformstand", "Make your character stand normally again", function()
             withHum(function(hum)
                 hum.PlatformStand = false
                 success("PlatformStand off")
             end)
         end)
 
-        addCmd("noanim", "noanim", "Disable the default animations", function()
+        addCmd("noanim", "noanim", "Turn off walking and jumping animations", function()
             local animate = Player.Character and Player.Character:FindFirstChild("Animate")
             if animate then
                 animate.Disabled = true
@@ -1598,7 +1614,7 @@ do
                 fail("Animate script not found")
             end
         end)
-        addCmd("anims", "anims", "Enable the default animations", function()
+        addCmd("anims", "anims", "Turn walking and jumping animations back on", function()
             local animate = Player.Character and Player.Character:FindFirstChild("Animate")
             if animate then
                 animate.Disabled = false
@@ -1644,7 +1660,7 @@ do
             success("Teleported to " .. target.Name)
         end, {"to", "tp"})
 
-        addCmd("tt", "tt <player> [seconds]", "Teleport to a player, then back after a delay", function(args)
+        addCmd("visit", "visit <player> [seconds]", "Teleport to a player and come back after a delay", function(args)
             local target = needPlayer(args)
             if not target then return end
             local root, targetRoot = getRoot(), rootOf(target)
@@ -1654,18 +1670,18 @@ do
             task.wait(tonumber(args[2]) or 1)
             root.CFrame = back
             success("Returned")
-        end)
+        end, {"tt"})
 
-        addCmd("tpto", "tpto <x> <y> <z>", "Teleport to coordinates", function(args)
+        addCmd("gotopos", "gotopos <x> <y> <z>", "Teleport to exact coordinates", function(args)
             local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3])
-            if not (x and y and z) then return fail("Usage: tpto <x> <y> <z>") end
+            if not (x and y and z) then return fail("Usage: gotopos <x> <y> <z>") end
             withRoot(function(root)
                 root.CFrame = CFrame.new(x, y, z)
                 success("Teleported")
             end)
-        end)
+        end, {"tpto", "tppos"})
 
-        addCmd("ctp", "ctp", "Give yourself a Click Teleport tool", function()
+        addCmd("clicktp", "clicktp", "Get a tool that teleports you where you click", function()
             if Player.Backpack:FindFirstChild("ClickTP") then return info("ClickTP is already in your backpack") end
             local tool = make("Tool", {Name = "ClickTP", RequiresHandle = false, Parent = Player.Backpack})
             tool.Activated:Connect(function()
@@ -1673,7 +1689,7 @@ do
                 if root and mouse.Hit then root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0)) end
             end)
             success("ClickTP tool added to your backpack")
-        end)
+        end, {"ctp"})
 
         addCmd("follow", "follow <player>", "Walk after a player", function(args)
             local target = needPlayer(args)
@@ -1698,14 +1714,14 @@ do
             success("Facing " .. target.Name)
         end)
 
-        addCmd("pos", "pos", "Show and copy your position", function()
+        addCmd("position", "position", "Show and copy your current coordinates", function()
             withRoot(function(root)
                 local p = root.Position
                 local str = string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
                 info("Position: " .. str)
                 if copy(str) then muted("Copied to clipboard") end
             end)
-        end)
+        end, {"pos"})
 
         addCmd("distance", "distance <player>", "Distance to a player", function(args)
             local target = needPlayer(args)
@@ -1716,62 +1732,62 @@ do
         end, {"dist"})
 
         local Waypoints = {}
-        addCmd("setwp", "setwp <name>", "Save your current position", function(args)
-            if not args[1] then return fail("Usage: setwp <name>") end
+        addCmd("savewaypoint", "savewaypoint <name>", "Save your current spot as a waypoint", function(args)
+            if not args[1] then return fail("Usage: savewaypoint <name>") end
             withRoot(function(root)
                 Waypoints[args[1]:lower()] = root.CFrame
                 success("Waypoint '" .. args[1] .. "' saved")
             end)
-        end)
-        addCmd("gowp", "gowp <name>", "Teleport to a saved waypoint", function(args)
+        end, {"setwp"})
+        addCmd("gotowaypoint", "gotowaypoint <name>", "Teleport to a saved waypoint", function(args)
             local cf = args[1] and Waypoints[args[1]:lower()]
             if not cf then return fail("Waypoint not found") end
             withRoot(function(root)
                 root.CFrame = cf
                 success("Teleported to '" .. args[1] .. "'")
             end)
-        end)
-        addCmd("delwp", "delwp <name>", "Delete a waypoint", function(args)
+        end, {"gowp"})
+        addCmd("deletewaypoint", "deletewaypoint <name>", "Delete one saved waypoint", function(args)
             if not (args[1] and Waypoints[args[1]:lower()]) then return fail("Waypoint not found") end
             Waypoints[args[1]:lower()] = nil
             success("Waypoint deleted")
-        end)
-        addCmd("clearwps", "clearwps", "Delete every waypoint", function()
+        end, {"delwp"})
+        addCmd("clearwaypoints", "clearwaypoints", "Delete all saved waypoints", function()
             Waypoints = {}
             success("Waypoints cleared")
-        end)
-        addCmd("wps", "wps", "List saved waypoints", function()
+        end, {"clearwps"})
+        addCmd("waypoints", "waypoints", "List your saved waypoints", function()
             local any = false
             for name, cf in pairs(Waypoints) do
                 any = true
                 log(string.format("%s  (%.0f, %.0f, %.0f)", name, cf.X, cf.Y, cf.Z))
             end
             if not any then info("No waypoints saved") end
-        end)
+        end, {"wps"})
     end
 
     category("Camera")
     do
 
-        addCmd("view", "view <player>", "Spectate a player", function(args)
+        addCmd("spectate", "spectate <player>", "Watch another player's view", function(args)
             local target = needPlayer(args)
             if not target then return end
             local hum = target.Character and target.Character:FindFirstChildOfClass("Humanoid")
             if not hum then return fail("Character missing") end
             workspace.CurrentCamera.CameraSubject = hum
             success("Viewing " .. target.Name)
-        end, {"spectate"})
-        addCmd("unview", "unview", "Stop spectating", function()
+        end, {"view"})
+        addCmd("unspectate", "unspectate", "Go back to your own view", function()
             local hum = getHum()
             if hum then workspace.CurrentCamera.CameraSubject = hum end
             success("Camera restored")
-        end, {"unspectate"})
+        end, {"unview"})
 
-        numeric("fov", "fov <number>", "Set camera field of view", function(n)
+        numeric("fov", "fov <number>", "Set the camera field of view (lens zoom)", function(n)
             workspace.CurrentCamera.FieldOfView = n
             success("FOV = " .. n)
         end)
-        numeric("zoom", "zoom <number>", "Set max camera zoom distance", function(n)
+        numeric("zoom", "zoom <number>", "Set how far you can zoom the camera out", function(n)
             Player.CameraMaxZoomDistance = n
             success("Max zoom = " .. n)
         end)
@@ -1783,7 +1799,7 @@ do
             Player.CameraMode = Enum.CameraMode.Classic
             success("Third person")
         end)
-        addCmd("fixcam", "fixcam", "Fix a broken camera", function()
+        addCmd("fixcamera", "fixcamera", "Fix a stuck or broken camera", function()
             local cam = workspace.CurrentCamera
             cam.CameraType = Enum.CameraType.Custom
             local hum = getHum()
@@ -1792,7 +1808,7 @@ do
             Player.CameraMinZoomDistance = 0.5
             Player.CameraMaxZoomDistance = 300
             success("Camera fixed")
-        end)
+        end, {"fixcam"})
 
         local freecam = {on = false}
         local function stopFreecam()
@@ -1850,7 +1866,7 @@ do
         end, {"unfc"})
         onReset(stopFreecam)
 
-        addCmd("hidegui", "hidegui", "Hide the game's GUIs", function()
+        addCmd("hideui", "hideui", "Hide the game's own interface", function()
             for _, gui in ipairs(Player.PlayerGui:GetChildren()) do
                 if gui:IsA("ScreenGui") and gui ~= Gui and gui.Enabled then
                     gui.Enabled = false
@@ -1858,7 +1874,7 @@ do
                 end
             end
             success("Game GUIs hidden")
-        end)
+        end, {"hidegui"})
         local function restoreGui()
             for _, gui in ipairs(Player.PlayerGui:GetChildren()) do
                 if gui:IsA("ScreenGui") and gui:GetAttribute("VeloxHidden") then
@@ -1867,10 +1883,10 @@ do
                 end
             end
         end
-        addCmd("showgui", "showgui", "Show the hidden GUIs", function()
+        addCmd("showui", "showui", "Bring the game's interface back", function()
             restoreGui()
             success("Game GUIs restored")
-        end)
+        end, {"showgui"})
         onReset(restoreGui)
     end
 
@@ -1893,7 +1909,7 @@ do
             setFullbright(true)
             success("Fullbright enabled")
         end, {"fb"})
-        addCmd("unfullbright", "unfullbright", "Restore lighting", function()
+        addCmd("unfullbright", "unfullbright", "Bring the normal lighting back", function()
             setFullbright(false)
             success("Lighting restored")
         end, {"unfb"})
@@ -1959,7 +1975,7 @@ do
         end)
         onReset(stopXray)
 
-        addCmd("unlock", "unlock", "Unlock every locked part in the game", function()
+        addCmd("unlockparts", "unlockparts", "Unlock every locked part in the map", function()
             local count = 0
             for _, part in ipairs(workspace:GetDescendants()) do
                 if part:IsA("BasePart") and part.Locked then
@@ -1968,7 +1984,7 @@ do
                 end
             end
             success("Unlocked " .. count .. " parts")
-        end)
+        end, {"unlock"})
 
         local function isProtected(obj)
             if obj == workspace.Terrain or obj:IsA("Camera") then return true end
@@ -1978,7 +1994,7 @@ do
             end
             return false
         end
-        addCmd("delete", "delete <name>", "Delete objects with that name (client-side)", function(args)
+        addCmd("delete", "delete <name>", "Remove objects with this name (only you see the change)", function(args)
             local name = (args[1] or ""):lower()
             if name == "" then return fail("Usage: delete <name>") end
             local count = 0
@@ -1990,8 +2006,8 @@ do
             end
             success("Deleted " .. count .. " objects")
         end)
-        addCmd("delclass", "delclass <ClassName>", "Delete every object of a class (e.g. Decal)", function(args)
-            if not args[1] then return fail("Usage: delclass <ClassName>") end
+        addCmd("deleteclass", "deleteclass <ClassName>", "Remove every object of a type, e.g. Decal", function(args)
+            if not args[1] then return fail("Usage: deleteclass <ClassName>") end
             local count = 0
             for _, obj in ipairs(workspace:GetDescendants()) do
                 local ok, match = pcall(function() return obj:IsA(args[1]) end)
@@ -2001,18 +2017,18 @@ do
                 end
             end
             success("Deleted " .. count .. " objects")
-        end)
-        addCmd("partcount", "partcount", "Count the objects in the workspace", function()
+        end, {"delclass"})
+        addCmd("countparts", "countparts", "Count the parts in the map", function()
             local parts, total = 0, 0
             for _, obj in ipairs(workspace:GetDescendants()) do
                 total += 1
                 if obj:IsA("BasePart") then parts += 1 end
             end
             success(parts .. " parts / " .. total .. " objects")
-        end)
+        end, {"partcount"})
     end
 
-    category("Visuals")
+    category("ESP & Highlights")
     do
 
         local espObjs, espConns = {}, {}
@@ -2040,7 +2056,7 @@ do
             if p.Character then task.spawn(apply, p.Character) end
             table.insert(espConns, p.CharacterAdded:Connect(apply))
         end
-        addCmd("esp", "esp", "See players through walls", function()
+        addCmd("esp", "esp", "See players through walls (outline and name)", function()
             stopESP()
             for _, p in ipairs(Players:GetPlayers()) do addESP(p) end
             table.insert(espConns, Players.PlayerAdded:Connect(addESP))
@@ -2073,15 +2089,15 @@ do
             end
             return count
         end
-        addCmd("cdesp", "cdesp", "Highlight all ClickDetectors", function() success("Highlighted " .. highlightKind("ClickDetector", true)) end)
-        addCmd("uncdesp", "uncdesp", "Remove ClickDetector highlights", function() success("Removed " .. highlightKind("ClickDetector", false)) end)
-        addCmd("ppesp", "ppesp", "Highlight all ProximityPrompts", function() success("Highlighted " .. highlightKind("ProximityPrompt", true)) end)
-        addCmd("unppesp", "unppesp", "Remove ProximityPrompt highlights", function() success("Removed " .. highlightKind("ProximityPrompt", false)) end)
-        addCmd("tiesp", "tiesp", "Highlight all touch interests", function() success("Highlighted " .. highlightKind("TouchTransmitter", true)) end)
-        addCmd("untiesp", "untiesp", "Remove touch interest highlights", function() success("Removed " .. highlightKind("TouchTransmitter", false)) end)
-        addCmd("partesp", "partesp <name>", "Highlight parts or models with a name", function(args)
+        addCmd("espclick", "espclick", "Highlight everything you can click", function() success("Highlighted " .. highlightKind("ClickDetector", true)) end, {"cdesp"})
+        addCmd("unespclick", "unespclick", "Remove the click highlights", function() success("Removed " .. highlightKind("ClickDetector", false)) end, {"uncdesp"})
+        addCmd("espprompt", "espprompt", "Highlight interaction prompts (the press-E things)", function() success("Highlighted " .. highlightKind("ProximityPrompt", true)) end, {"ppesp"})
+        addCmd("unespprompt", "unespprompt", "Remove the prompt highlights", function() success("Removed " .. highlightKind("ProximityPrompt", false)) end, {"unppesp"})
+        addCmd("esptouch", "esptouch", "Highlight parts that react when touched", function() success("Highlighted " .. highlightKind("TouchTransmitter", true)) end, {"tiesp"})
+        addCmd("unesptouch", "unesptouch", "Remove the touch highlights", function() success("Removed " .. highlightKind("TouchTransmitter", false)) end, {"untiesp"})
+        addCmd("espobject", "espobject <name>", "Highlight every object with this name", function(args)
             local name = (args[1] or ""):lower()
-            if name == "" then return fail("Usage: partesp <name>") end
+            if name == "" then return fail("Usage: espobject <name>") end
             local count = 0
             for _, obj in ipairs(workspace:GetDescendants()) do
                 if obj.Name:lower() == name and (obj:IsA("BasePart") or obj:IsA("Model")) and not obj:FindFirstChild("VeloxHL") then
@@ -2090,7 +2106,7 @@ do
                 end
             end
             success("Highlighted " .. count .. " objects")
-        end)
+        end, {"partesp"})
         local function clearHighlights()
             local count = 0
             for _, obj in ipairs(workspace:GetDescendants()) do
@@ -2101,16 +2117,16 @@ do
             end
             return count
         end
-        addCmd("unpartesp", "unpartesp", "Remove every highlight added by Velox Hub", function()
+        addCmd("clearhighlights", "clearhighlights", "Remove every highlight added by Velox Hub", function()
             success("Removed " .. clearHighlights() .. " highlights")
-        end)
+        end, {"unpartesp"})
         onReset(clearHighlights)
     end
 
-    category("Interaction")
+    category("Tools & Interaction")
     do
 
-        addCmd("fcd", "fcd", "Fire every ClickDetector in the game", function()
+        addCmd("clickall", "clickall", "Click every clickable object in the map", function()
             if not fireclickdetector then return fail("Executor does not support fireclickdetector") end
             local count = 0
             for _, obj in ipairs(workspace:GetDescendants()) do
@@ -2120,8 +2136,8 @@ do
                 end
             end
             success("Fired " .. count .. " click detectors")
-        end)
-        addCmd("fpp", "fpp", "Fire every ProximityPrompt in the game", function()
+        end, {"fcd"})
+        addCmd("promptall", "promptall", "Trigger every interaction prompt in the map", function()
             if not fireproximityprompt then return fail("Executor does not support fireproximityprompt") end
             local count = 0
             for _, obj in ipairs(workspace:GetDescendants()) do
@@ -2131,8 +2147,8 @@ do
                 end
             end
             success("Fired " .. count .. " proximity prompts")
-        end)
-        addCmd("fti", "fti", "Fire every touch interest in the game", function()
+        end, {"fpp"})
+        addCmd("touchall", "touchall", "Touch every touch-sensitive part in the map", function()
             if not firetouchinterest then return fail("Executor does not support firetouchinterest") end
             local root = getRoot()
             if not root then return fail("Character not found") end
@@ -2147,7 +2163,7 @@ do
                 end
             end
             success("Fired " .. count .. " touch interests")
-        end)
+        end, {"fti"})
 
         local function backpackTools()
             local list = {}
@@ -2191,7 +2207,7 @@ do
                 success("Grabbed dropped tools")
             end)
         end)
-        addCmd("aat", "aat", "Equip and activate all your tools", function()
+        addCmd("usetools", "usetools", "Equip and use all your tools at once", function()
             local char = Player.Character
             if not char then return fail("Character not found") end
             for _, tool in ipairs(backpackTools()) do
@@ -2199,7 +2215,7 @@ do
                 tool:Activate()
             end
             success("Activated all tools")
-        end)
+        end, {"aat"})
         addCmd("deletetools", "deletetools", "Delete your tools (client-side)", function()
             local list = backpackTools()
             for _, tool in ipairs(list) do tool:Destroy() end
@@ -2232,7 +2248,7 @@ do
             end
         end, {"plrs"})
 
-        addCmd("whois", "whois <player>", "Show info about a player", function(args)
+        addCmd("playerinfo", "playerinfo <player>", "Show details about a player", function(args)
             local target = needPlayer(args)
             if not target then return end
             info(target.Name)
@@ -2244,7 +2260,7 @@ do
             if root and targetRoot then
                 log(string.format("Distance     : %.0f studs", (root.Position - targetRoot.Position).Magnitude))
             end
-        end)
+        end, {"whois"})
 
         addCmd("userid", "userid <player>", "Show and copy a player's user ID", function(args)
             local target = needPlayer(args)
@@ -2296,7 +2312,7 @@ do
         onReset(function() setActive("antifling", false) end)
     end
 
-    category("Server")
+    category("Server & Safety")
     do
 
         local blockKick, blockTeleport, bypassTeleport, hooked = false, false, false, false
@@ -2329,7 +2345,7 @@ do
             return ok, err
         end
 
-        addCmd("antikick", "antikick", "Block client-side kick attempts", function()
+        addCmd("antikick", "antikick", "Block attempts to kick you (client-side)", function()
             if not ensureHook() then return fail("Executor does not support hookmetamethod") end
             blockKick = true
             success("AntiKick enabled")
@@ -2338,7 +2354,7 @@ do
             blockKick = false
             success("AntiKick disabled")
         end)
-        addCmd("antiteleport", "antiteleport", "Block client-side teleport attempts", function()
+        addCmd("antiteleport", "antiteleport", "Block attempts to teleport you away (client-side)", function()
             if not ensureHook() then return fail("Executor does not support hookmetamethod") end
             blockTeleport = true
             success("AntiTeleport enabled")
@@ -2352,7 +2368,7 @@ do
         end)
 
         local afkConn
-        addCmd("antiafk", "antiafk", "Prevent the AFK kick", function()
+        addCmd("antiafk", "antiafk", "Stop the game from kicking you for being idle", function()
             if afkConn then return info("AntiAFK is already enabled") end
             afkConn = Player.Idled:Connect(function()
                 VirtualUser:CaptureController()
@@ -2377,7 +2393,7 @@ do
             if not ok then fail(tostring(err)) end
         end, {"rj"})
 
-        addCmd("rejoinre", "rejoinre", "Rejoin and return to the same position", function()
+        addCmd("rejoinhere", "rejoinhere", "Rejoin the server and return to this exact spot", function()
             local queue = (syn and syn.queue_on_teleport) or queue_on_teleport
             local root = getRoot()
             if not (queue and root) then return fail("Executor does not support queue_on_teleport") end
@@ -2386,7 +2402,7 @@ do
             success("Rejoining...")
             local ok, err = teleportToServer(game.JobId)
             if not ok then fail(tostring(err)) end
-        end)
+        end, {"rejoinre"})
 
         addCmd("serverhop", "serverhop", "Join a different public server", function()
             success("Searching for a server...")
@@ -2405,12 +2421,12 @@ do
             end)
         end, {"hop"})
 
-        addCmd("join", "join <jobid>", "Join a specific server by Job ID", function(args)
-            if not args[1] then return fail("Usage: join <jobid>") end
+        addCmd("joinserver", "joinserver <jobid>", "Join a specific server by its Job ID", function(args)
+            if not args[1] then return fail("Usage: joinserver <jobid>") end
             success("Joining " .. args[1])
             local ok, err = teleportToServer(args[1])
             if not ok then fail(tostring(err)) end
-        end)
+        end, {"join"})
 
         addCmd("copyjobid", "copyjobid", "Copy the server Job ID", function()
             if copy(game.JobId) then success("Job ID copied") else fail("Executor does not support setclipboard") end
@@ -2431,7 +2447,7 @@ do
         end, {"server"})
     end
 
-    category("System")
+    category("Performance & Info")
     do
 
         local startClock = os.clock()
@@ -2493,18 +2509,18 @@ do
         end)
 
         local sound
-        addCmd("play", "play <id>", "Play an audio ID (client-side)", function(args)
+        addCmd("playsound", "playsound <id>", "Play a sound by its audio ID (only you hear it)", function(args)
             local id = args[1] and args[1]:match("^%d+$")
-            if not id then return fail("Usage: play <audio id>") end
+            if not id then return fail("Usage: playsound <audio id>") end
             if sound then sound:Destroy() end
             sound = make("Sound", {SoundId = "rbxassetid://" .. id, Volume = 1, Parent = SoundService})
             sound:Play()
             success("Playing " .. id)
-        end)
-        addCmd("stopsounds", "stopsounds", "Stop the audio started with play", function()
+        end, {"play"})
+        addCmd("stopsound", "stopsound", "Stop the sound started with playsound", function()
             if sound then sound:Destroy() sound = nil end
             success("Audio stopped")
-        end)
+        end, {"stopsounds"})
         onReset(function()
             if sound then sound:Destroy() sound = nil end
         end)
@@ -2520,27 +2536,27 @@ do
         end, {"e"})
     end
 
-    category("Panel")
+    category("Panel Settings")
     do
 
-        addCmd("bg", "bg <id|url|file>", "Set the panel background image (empty to remove)", function(args)
+        addCmd("background", "background <id|url|file>", "Set the window background image (empty to remove)", function(args)
             setBackground(table.concat(args, " "))
-        end)
-        numeric("glass", "glass <0-0.9>", "Set window transparency", function(n)
+        end, {"bg"})
+        numeric("transparency", "transparency <0-0.9>", "Set how see-through the window is", function(n)
             Settings.Glass = math.clamp(n, 0, 0.9)
             applyGlass()
             syncSetting("Glass")
             queueSave()
             success("Transparency = " .. Settings.Glass)
-        end)
-        numeric("uiscale", "uiscale <0.7-1.3>", "Set the interface scale", function(n)
+        end, {"glass"})
+        numeric("panelsize", "panelsize <0.7-1.3>", "Set the size of this window", function(n)
             Settings.UIScale = math.clamp(n, 0.7, 1.3)
             refreshScale()
             syncSetting("UIScale")
             queueSave()
             success("Interface scale = " .. Settings.UIScale)
-        end)
-        addCmd("theme", "theme <1-4|name>", "Accent tone: Snow, Silver, Steel, Ash", function(args)
+        end, {"uiscale"})
+        addCmd("theme", "theme <1-4|name>", "Choose the highlight shade: Snow, Silver, Steel or Ash", function(args)
             local query = args[1] and args[1]:lower()
             local index = tonumber(query)
             if not index and query then
@@ -2555,7 +2571,7 @@ do
             queueSave()
             success("Tone: " .. Tones[index][1])
         end)
-        addCmd("keepfocus", "keepfocus [on|off]", "Keep the terminal focused after Enter (blocks WASD)", function(args)
+        addCmd("keepfocus", "keepfocus [on|off]", "Keep the command box active after Enter (blocks WASD)", function(args)
             Settings.KeepFocus = onoff(args)
             syncSetting("KeepFocus")
             queueSave()
@@ -2567,7 +2583,7 @@ do
     end
 
     info("Velox Hub Commands " .. VERSION .. " loaded.")
-    muted("Type help to list every command. Tab completes, Up/Down browse history.")
+    muted("Type help to see every command. Tab completes, Up/Down browse your history.")
     muted("")
 end
 
@@ -2575,11 +2591,11 @@ do
     local Page = newPage("Commands")
     newTab("Commands", 3)
 
-    text(Page, "Commands", UDim2.fromOffset(20, 14), UDim2.new(1, -40, 0, 22), 18, T.Text, Enum.Font.GothamBold)
+    text(Page, "All Commands", UDim2.fromOffset(20, 14), UDim2.new(1, -40, 0, 22), 18, T.Text, Enum.Font.GothamBold)
     local CountLabel = text(Page, "", UDim2.fromOffset(20, 36), UDim2.new(1, -40, 0, 14), 11, T.Sub)
     local Search = make("TextBox", {
         Size = UDim2.new(1, -40, 0, 32), Position = UDim2.fromOffset(20, 58), BackgroundColor3 = T.Bg, Text = "",
-        PlaceholderText = "search commands...", PlaceholderColor3 = T.Faint, Font = Enum.Font.Gotham, TextSize = 12,
+        PlaceholderText = "Search by name or what it does...", PlaceholderColor3 = T.Faint, Font = Enum.Font.Gotham, TextSize = 12,
         TextColor3 = T.Text, ClearTextOnFocus = false, ClipsDescendants = true, TextXAlignment = Enum.TextXAlignment.Left, Parent = Page,
     }, {corner(4), stroke(T.Line, 1), make("UIPadding", {PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12)})})
     glass(Search, 0.1)
@@ -2674,7 +2690,7 @@ do
             end
             entry.header.Visible = any
         end
-        CountLabel.Text = visibleCount .. (visibleCount == 1 and " command" or " commands") .. "  ·  click one to send it to the terminal"
+        CountLabel.Text = visibleCount .. (visibleCount == 1 and " command" or " commands") .. "  ·  click one to place it in Run Commands"
     end
     Search:GetPropertyChangedSignal("Text"):Connect(applyFilter)
     refreshChips()
@@ -2688,7 +2704,7 @@ do
     newTab("Settings", 4)
 
     text(Page, "Settings", UDim2.fromOffset(20, 14), UDim2.new(1, -40, 0, 22), 18, T.Text, Enum.Font.GothamBold)
-    text(Page, "Changes are saved automatically.", UDim2.fromOffset(20, 36), UDim2.new(1, -40, 0, 14), 11, T.Sub)
+    text(Page, "Everything here is saved automatically.", UDim2.fromOffset(20, 36), UDim2.new(1, -40, 0, 14), 11, T.Sub)
 
     local Scroll = make("ScrollingFrame", {
         Size = UDim2.new(1, -28, 1, -68), Position = UDim2.fromOffset(14, 60), BackgroundTransparency = 1, BorderSizePixel = 0,
@@ -2704,6 +2720,13 @@ do
         }, {corner(4), stroke(T.Line, 1)})
         glass(frame, 0.15)
         return frame
+    end
+
+    local function heading(title)
+        order += 1
+        text(Scroll, title, UDim2.new(), UDim2.new(1, -8, 0, 22), 10, T.Faint, Enum.Font.GothamBold, {
+            LayoutOrder = order, TextYAlignment = Enum.TextYAlignment.Bottom,
+        })
     end
 
     local function button(parent, label, position, size, primary)
@@ -2751,6 +2774,7 @@ do
         end)
     end
 
+    heading("APPEARANCE")
     local bgCard = card(134)
     text(bgCard, "Background Image", UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 16), 13, T.Text, Enum.Font.GothamBold)
     text(bgCard, "Image ID, rbxassetid://..., a direct image URL, or a file name from your executor's workspace folder.",
@@ -2895,18 +2919,18 @@ do
         applyGlass()
         queueSave()
     end)
-    slider("Image Darkness", 0, 0.9, "Dim", 2, function(value)
+    slider("Background Darkness", 0, 0.9, "Dim", 2, function(value)
         Shade.BackgroundTransparency = 1 - value
         queueSave()
     end)
-    slider("Interface Scale", 0.7, 1.3, "UIScale", 2, function()
+    slider("Window Size", 0.7, 1.3, "UIScale", 2, function()
         refreshScale()
         queueSave()
     end)
 
     local toneCard = card(92)
-    text(toneCard, "Accent Tone", UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 16), 13, T.Text, Enum.Font.GothamBold)
-    text(toneCard, "Shade used for active elements. The theme stays monochrome.", UDim2.fromOffset(14, 28), UDim2.new(1, -28, 0, 14), 11, T.Sub)
+    text(toneCard, "Highlight Shade", UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 16), 13, T.Text, Enum.Font.GothamBold)
+    text(toneCard, "Shade used for switched-on buttons and sliders. Everything stays black and white.", UDim2.fromOffset(14, 28), UDim2.new(1, -28, 0, 14), 11, T.Sub)
     local swatches = {}
     local function refreshSwatches()
         for i, swatch in ipairs(swatches) do
@@ -2934,9 +2958,10 @@ do
     SettingSync.Tone = refreshSwatches
     refreshSwatches()
 
+    heading("BEHAVIOR")
     local keyCard = card(54)
-    text(keyCard, "Toggle Key", UDim2.fromOffset(14, 9), UDim2.new(0.6, 0, 0, 16), 13, T.Text, Enum.Font.GothamBold)
-    text(keyCard, "Press the button, then press any key.", UDim2.fromOffset(14, 28), UDim2.new(0.6, 0, 0, 14), 11, T.Sub)
+    text(keyCard, "Show / Hide Key", UDim2.fromOffset(14, 9), UDim2.new(0.6, 0, 0, 16), 13, T.Text, Enum.Font.GothamBold)
+    text(keyCard, "Click the button, then press the key you want.", UDim2.fromOffset(14, 28), UDim2.new(0.6, 0, 0, 14), 11, T.Sub)
     local keyBtn = button(keyCard, ToggleKey.Name, UDim2.new(1, -134, 0.5, -14), UDim2.fromOffset(120, 28), false)
     keyBtn.MouseButton1Click:Connect(function()
         ListeningForKey = true
@@ -2955,12 +2980,13 @@ do
         keyBtn.Text = ToggleKey.Name
     end)
 
-    toggle("Notifications", "Show a small notice when the window is minimized or hidden.", "Notify")
-    toggle("Keep Terminal Focused", "Refocus the input after Enter. Game keys like WASD stay blocked while on.", "KeepFocus")
+    toggle("Notifications", "Show a small pop-up when the window is hidden or minimized.", "Notify")
+    toggle("Stay in Command Box", "Keep typing after Enter. Game keys like WASD stay blocked while on.", "KeepFocus")
 
+    heading("RESET")
     local resetCard = card(54)
     text(resetCard, "Reset Settings", UDim2.fromOffset(14, 9), UDim2.new(0.6, 0, 0, 16), 13, T.Text, Enum.Font.GothamBold)
-    text(resetCard, "Restore the default look. Your toggle key is kept.", UDim2.fromOffset(14, 28), UDim2.new(0.7, 0, 0, 14), 11, T.Sub)
+    text(resetCard, "Put the look and behavior back to normal. Your key is kept.", UDim2.fromOffset(14, 28), UDim2.new(0.7, 0, 0, 14), 11, T.Sub)
     local resetBtn = button(resetCard, "Reset", UDim2.new(1, -104, 0.5, -14), UDim2.fromOffset(90, 28), false)
     resetBtn.MouseButton1Click:Connect(function()
         local defaults = {Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, KeepFocus = false, Notify = true}
@@ -3030,8 +3056,11 @@ Unload = function(animate)
     if Env.VeloxHubCommandsUnload == Unload then Env.VeloxHubCommandsUnload = nil end
 end
 
+local MinimizeBusy = false
 local function setMinimized(value)
-    if value == Minimized then return end
+    if value == Minimized or MinimizeBusy then return end
+    MinimizeBusy = true
+    task.delay(0.32, function() MinimizeBusy = false end)
     Minimized = value
     setMinIcon(value)
     local shift = UDim2.fromOffset(0, (HEIGHT - TOP_H) / 2 * calcScale())
