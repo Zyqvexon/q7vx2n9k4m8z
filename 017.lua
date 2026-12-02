@@ -14,7 +14,7 @@ local MarketplaceService = game:GetService("MarketplaceService")
 
 local Player = Players.LocalPlayer
 local GUI_NAME = "VeloxHubCommands"
-local VERSION = "v0.3"
+local VERSION = "v0.4"
 local WIDTH, HEIGHT = 760, 470
 
 local Env = (getgenv and getgenv()) or _G
@@ -38,7 +38,7 @@ local function isOwner(name)
 end
 
 local SAVE_FILE = "VeloxHubCommands_Settings.json"
-local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift", KeepFocus = false, Notify = true}
+local Settings = {BgImage = "", Glass = 0.25, Dim = 0.6, Tone = 1, UIScale = 1, Key = "RightShift", KeepFocus = false, Notify = true, Shortcuts = {}}
 pcall(function()
     if isfile and isfile(SAVE_FILE) then
         for key, value in pairs(HttpService:JSONDecode(readfile(SAVE_FILE))) do
@@ -195,7 +195,7 @@ end
 
 local function category(name)
     CurrentCategory = name
-    table.insert(Categories, name)
+    if not table.find(Categories, name) then table.insert(Categories, name) end
 end
 
 local function addCmd(name, usage, desc, fn, aliases)
@@ -514,12 +514,12 @@ do
     end
 
     text(Page, "VELOX HUB COMMANDS", UDim2.fromOffset(22, 18), UDim2.new(1, -44, 0, 14), 10, T.Faint, Enum.Font.GothamBold)
-    local Greeting = text(Page, "", UDim2.fromOffset(22, 38), UDim2.new(1, -44, 0, 22), 18, T.Sub, Enum.Font.GothamMedium)
-    local NameLabel = text(Page, "", UDim2.fromOffset(22, 60), UDim2.new(1, -44, 0, 40), 32, T.Text, Enum.Font.GothamBold, {
+    local Greeting = text(Page, "", UDim2.fromOffset(22, 36), UDim2.new(1, -44, 0, 20), 16, T.Sub, Enum.Font.GothamMedium)
+    local NameLabel = text(Page, "", UDim2.fromOffset(22, 56), UDim2.new(1, -44, 0, 32), 26, T.Text, Enum.Font.GothamBold, {
         TextTruncate = Enum.TextTruncate.AtEnd,
     })
     text(Page, "Use Run Commands to type commands, All Commands to browse them, or tap a toggle below.",
-        UDim2.fromOffset(22, 102), UDim2.new(1, -44, 0, 28), 12, T.Sub, Enum.Font.Gotham, {
+        UDim2.fromOffset(22, 90), UDim2.new(1, -44, 0, 26), 12, T.Sub, Enum.Font.Gotham, {
             TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
         })
 
@@ -544,18 +544,18 @@ do
         end)
     end
 
-    section("YOUR STATUS", 138)
+    section("YOUR STATUS", 122)
     local Cards = make("Frame", {
-        Size = UDim2.new(1, -44, 0, 108), Position = UDim2.fromOffset(22, 164), BackgroundTransparency = 1, Parent = Page,
+        Size = UDim2.new(1, -44, 0, 96), Position = UDim2.fromOffset(22, 148), BackgroundTransparency = 1, Parent = Page,
     }, {make("UIGridLayout", {
-        CellSize = UDim2.new(1 / 3, -6, 0, 50), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder,
+        CellSize = UDim2.new(1 / 3, -6, 0, 44), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder,
     })})
 
     local function infoCard(title, value, order)
         local card = make("Frame", {BackgroundColor3 = T.Raised, BorderSizePixel = 0, LayoutOrder = order, Parent = Cards}, {corner(4), stroke(T.Line, 1)})
         glass(card, 0.15)
-        text(card, title, UDim2.fromOffset(12, 7), UDim2.new(1, -24, 0, 12), 9, T.Faint, Enum.Font.GothamBold)
-        return text(card, tostring(value), UDim2.fromOffset(12, 21), UDim2.new(1, -24, 0, 22), 14, T.Text, Enum.Font.GothamBold, {
+        text(card, title, UDim2.fromOffset(12, 6), UDim2.new(1, -24, 0, 12), 9, T.Faint, Enum.Font.GothamBold)
+        return text(card, tostring(value), UDim2.fromOffset(12, 20), UDim2.new(1, -24, 0, 20), 13, T.Text, Enum.Font.GothamBold, {
             TextTruncate = Enum.TextTruncate.AtEnd,
         })
     end
@@ -585,11 +585,11 @@ do
         frames, last = 0, now
     end)
 
-    section("QUICK TOGGLES  -  tap to switch on or off", 284)
+    section("QUICK TOGGLES  -  tap to switch on or off", 254)
     local Chips = make("Frame", {
-        Size = UDim2.new(1, -44, 0, 72), Position = UDim2.fromOffset(22, 310), BackgroundTransparency = 1, Parent = Page,
+        Size = UDim2.new(1, -44, 0, 100), Position = UDim2.fromOffset(22, 278), BackgroundTransparency = 1, Parent = Page,
     }, {make("UIGridLayout", {
-        CellSize = UDim2.new(0.25, -6, 0, 32), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder,
+        CellSize = UDim2.new(0.25, -6, 0, 28), CellPadding = UDim2.fromOffset(8, 8), SortOrder = Enum.SortOrder.LayoutOrder,
     })})
 
     local chipDefs = {
@@ -601,6 +601,10 @@ do
         {"See Through Walls", "xray", "unxray", "xray"},
         {"Anti-AFK", "antiafk", "unantiafk", "antiafk"},
         {"Anti-Fling", "antifling", "unantifling", "antifling"},
+        {"Anti-Void", "antivoid", "unantivoid", "antivoid"},
+        {"Free Camera", "freecam", "unfreecam", "freecam"},
+        {"Screen Info", "hud", "unhud", "hud"},
+        {"Crosshair", "crosshair", "uncrosshair", "crosshair"},
     }
     for index, def in ipairs(chipDefs) do
         local title, onCmd, offCmd, key = def[1], def[2], def[3], def[4]
@@ -623,7 +627,7 @@ do
         end)
     end
 
-    local ResultLabel = text(Page, "Ready.", UDim2.fromOffset(22, 388), UDim2.new(1, -44, 0, 14), 11, T.Faint, Enum.Font.Code, {
+    local ResultLabel = text(Page, "Ready.", UDim2.fromOffset(22, 386), UDim2.new(1, -44, 0, 14), 11, T.Faint, Enum.Font.Code, {
         TextTruncate = Enum.TextTruncate.AtEnd,
     })
     ResultListener = function(message, strong)
@@ -762,7 +766,7 @@ do
         updateSuggest()
     end)
 
-    local Lines = {}
+    local Lines, PlainLines = {}, {}
     local lineOrder = 0
     local MAX_LINES = 300
 
@@ -775,13 +779,15 @@ do
         })
         tween(label, 0.2, {TextTransparency = 0})
         table.insert(Lines, label)
+        table.insert(PlainLines, (richText:gsub("<[^>]+>", ""):gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&")))
         if #Lines > MAX_LINES then table.remove(Lines, 1):Destroy() end
+        if #PlainLines > MAX_LINES then table.remove(PlainLines, 1) end
         task.delay(0.05, function() Output.CanvasPosition = Vector2.new(0, 1e6) end)
     end
 
     local function clearOutput()
         for _, label in ipairs(Lines) do label:Destroy() end
-        Lines = {}
+        Lines, PlainLines = {}, {}
     end
     ClearBtn.MouseButton1Click:Connect(clearOutput)
 
@@ -812,20 +818,50 @@ do
 
     local History, HistoryIndex = {}, 0
 
-    execute = function(raw)
+    local RAW_COMMANDS = {
+        runlua = true, exec = true, run = true, shortcut = true, ["repeat"] = true, after = true,
+        chat = true, say = true, echo = true, notify = true, background = true, bg = true,
+    }
+    local LastCommand
+    local shortcutDepth = 0
+
+    local function runOne(raw)
         raw = (raw:gsub("^%s+", ""):gsub("%s+$", ""))
         if raw == "" then return end
-        addLine(colored("›  ", T.Faint) .. colored(esc(raw), T.Text))
-        table.insert(History, raw)
-        if #History > 100 then table.remove(History, 1) end
-        HistoryIndex = #History + 1
         local args = {}
         for word in raw:gmatch("%S+") do table.insert(args, word) end
         local name = table.remove(args, 1):lower()
         local cmd = Commands[name] or Commands[Aliases[name]]
-        if not cmd then return fail("Unknown command: " .. name .. "  (type help)") end
+        if not cmd then
+            local custom = Settings.Shortcuts[name]
+            if custom and shortcutDepth < 5 then
+                shortcutDepth += 1
+                execute(custom .. (#args > 0 and (" " .. table.concat(args, " ")) or ""), true)
+                shortcutDepth -= 1
+                return
+            end
+            return fail("Unknown command: " .. name .. "  (type help)")
+        end
+        if cmd.name ~= "again" then LastCommand = raw end
         local ok, err = pcall(cmd.fn, args)
         if not ok then fail("Error: " .. tostring(err)) end
+    end
+
+    execute = function(raw, internal)
+        raw = (raw:gsub("^%s+", ""):gsub("%s+$", ""))
+        if raw == "" then return end
+        if not internal then
+            addLine(colored("›  ", T.Faint) .. colored(esc(raw), T.Text))
+            table.insert(History, raw)
+            if #History > 100 then table.remove(History, 1) end
+            HistoryIndex = #History + 1
+        end
+        local first = (raw:match("^(%S+)") or ""):lower()
+        if raw:find(";", 1, true) and not RAW_COMMANDS[first] then
+            for part in raw:gmatch("[^;]+") do runOne(part) end
+        else
+            runOne(raw)
+        end
     end
 
     Input.FocusLost:Connect(function(enter)
@@ -861,6 +897,9 @@ do
         end
         for alias in pairs(Aliases) do
             if alias:sub(1, #typed) == typed then table.insert(matches, alias) end
+        end
+        for shortcutName in pairs(Settings.Shortcuts) do
+            if shortcutName:sub(1, #typed) == typed then table.insert(matches, shortcutName) end
         end
         if #matches == 0 then return end
         table.sort(matches)
@@ -1024,6 +1063,33 @@ do
         return player and player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     end
 
+    local LastSpot
+    local function remember()
+        local root = getRoot()
+        if root then LastSpot = root.CFrame end
+    end
+
+    local function isProtected(obj)
+        if obj == workspace.Terrain or obj:IsA("Camera") then return true end
+        for _, p in ipairs(Players:GetPlayers()) do
+            local char = p.Character
+            if char and (obj == char or obj:IsDescendantOf(char)) then return true end
+        end
+        return false
+    end
+
+    local Alive = true
+    onCleanup(function() Alive = false end)
+
+    local function otherRoots()
+        local list = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            local root = p ~= Player and rootOf(p)
+            if root then table.insert(list, {player = p, root = root}) end
+        end
+        return list
+    end
+
     local function findPlayer(query)
         query = query:lower()
         local partial
@@ -1104,7 +1170,15 @@ do
             if args[1] then
                 local name = args[1]:lower()
                 local cmd = Commands[name] or Commands[Aliases[name]]
-                if not cmd then return fail("Unknown command: " .. name) end
+                if not cmd then
+                    local custom = Settings.Shortcuts[name]
+                    if custom then
+                        info(name)
+                        log("Your shortcut for: " .. custom, T.Sub)
+                        return
+                    end
+                    return fail("Unknown command: " .. name)
+                end
                 info(cmd.usage)
                 log(cmd.desc, T.Sub)
                 if #cmd.aliases > 0 then muted("aliases: " .. table.concat(cmd.aliases, ", ")) end
@@ -1346,6 +1420,9 @@ do
             success("AutoWalk disabled")
         end)
 
+    end
+
+    do
         local sprintOn, sprintSpeed, sprintBase = false, 32, nil
         bind(UserInputService.InputBegan, function(input, processed)
             if not sprintOn or processed or input.KeyCode ~= Enum.KeyCode.LeftShift then return end
@@ -1656,6 +1733,7 @@ do
             if not target then return end
             local root, targetRoot = getRoot(), rootOf(target)
             if not (root and targetRoot) then return fail("Character missing") end
+            remember()
             root.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
             success("Teleported to " .. target.Name)
         end, {"to", "tp"})
@@ -1676,6 +1754,7 @@ do
             local x, y, z = tonumber(args[1]), tonumber(args[2]), tonumber(args[3])
             if not (x and y and z) then return fail("Usage: gotopos <x> <y> <z>") end
             withRoot(function(root)
+                remember()
                 root.CFrame = CFrame.new(x, y, z)
                 success("Teleported")
             end)
@@ -1686,7 +1765,10 @@ do
             local tool = make("Tool", {Name = "ClickTP", RequiresHandle = false, Parent = Player.Backpack})
             tool.Activated:Connect(function()
                 local root, mouse = getRoot(), Player:GetMouse()
-                if root and mouse.Hit then root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0)) end
+                if root and mouse.Hit then
+                    remember()
+                    root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 3, 0))
+                end
             end)
             success("ClickTP tool added to your backpack")
         end, {"ctp"})
@@ -1743,6 +1825,7 @@ do
             local cf = args[1] and Waypoints[args[1]:lower()]
             if not cf then return fail("Waypoint not found") end
             withRoot(function(root)
+                remember()
                 root.CFrame = cf
                 success("Teleported to '" .. args[1] .. "'")
             end)
@@ -1766,7 +1849,7 @@ do
         end, {"wps"})
     end
 
-    category("Camera")
+    category("Camera & Screen")
     do
 
         addCmd("spectate", "spectate <player>", "Watch another player's view", function(args)
@@ -1986,14 +2069,6 @@ do
             success("Unlocked " .. count .. " parts")
         end, {"unlock"})
 
-        local function isProtected(obj)
-            if obj == workspace.Terrain or obj:IsA("Camera") then return true end
-            for _, p in ipairs(Players:GetPlayers()) do
-                local char = p.Character
-                if char and (obj == char or obj:IsDescendantOf(char)) then return true end
-            end
-            return false
-        end
         addCmd("delete", "delete <name>", "Remove objects with this name (only you see the change)", function(args)
             local name = (args[1] or ""):lower()
             if name == "" then return fail("Usage: delete <name>") end
@@ -2428,6 +2503,23 @@ do
             if not ok then fail(tostring(err)) end
         end, {"join"})
 
+        addCmd("smallserver", "smallserver", "Join the emptiest public server that still has players", function()
+            success("Searching for a small server...")
+            task.spawn(function()
+                local ok, result = pcall(function()
+                    return HttpService:JSONDecode(game:HttpGet("https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"))
+                end)
+                if not ok or not result or not result.data then return fail("Could not fetch the server list") end
+                for _, server in ipairs(result.data) do
+                    if server.id ~= game.JobId and server.playing >= 1 and server.playing < server.maxPlayers then
+                        local joined, err = teleportToServer(server.id)
+                        if not joined then fail(tostring(err)) end
+                        return
+                    end
+                end
+                fail("No small server found")
+            end)
+        end)
         addCmd("copyjobid", "copyjobid", "Copy the server Job ID", function()
             if copy(game.JobId) then success("Job ID copied") else fail("Executor does not support setclipboard") end
         end)
@@ -2534,6 +2626,419 @@ do
             if not args[1] then return fail("Usage: emote <name>") end
             if sendChat("/e " .. args[1]) then success("Emote: " .. args[1]) else fail("Could not send emote") end
         end, {"e"})
+    end
+
+    category("Movement")
+    do
+        addCmd("moonjump", "moonjump", "Low gravity and higher jumps", function()
+            workspace.Gravity = 60
+            withHum(function(hum)
+                hum.UseJumpPower = true
+                hum.JumpPower = 70
+                success("Moon jump on (gravity 60, jump 70)")
+            end)
+        end)
+
+        addCmd("resetstats", "resetstats", "Put gravity, walk speed and jump back to normal", function()
+            stopLoop("lockspeed")
+            stopLoop("lockjump")
+            workspace.Gravity = 196.2
+            withHum(function(hum)
+                hum.WalkSpeed = 16
+                hum.UseJumpPower = true
+                hum.JumpPower = 50
+                success("Gravity, speed and jump are back to normal")
+            end)
+        end, {"defaults"})
+
+        local safeSpot
+        addCmd("antivoid", "antivoid", "Save you from falling out of the map", function()
+            safeSpot = nil
+            startLoop("antivoid", 0.1, function()
+                local root, hum = getRoot(), getHum()
+                if not (root and hum) then return end
+                local floor = workspace.FallenPartsDestroyHeight
+                if hum.FloorMaterial ~= Enum.Material.Air and root.Position.Y > floor + 100 then
+                    safeSpot = root.CFrame
+                elseif safeSpot and root.Position.Y < floor + 60 then
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = safeSpot + Vector3.new(0, 3, 0)
+                end
+            end)
+            success("Anti-void enabled")
+        end)
+        addCmd("unantivoid", "unantivoid", "Turn off anti-void", function()
+            stopLoop("antivoid")
+            safeSpot = nil
+            success("Anti-void disabled")
+        end)
+    end
+
+    category("Teleport")
+    do
+        addCmd("back", "back", "Return to where you were before your last teleport", function()
+            if not LastSpot then return fail("No earlier position saved yet") end
+            withRoot(function(root)
+                local current = root.CFrame
+                root.CFrame = LastSpot
+                LastSpot = current
+                success("Teleported back")
+            end)
+        end)
+
+        numeric("up", "up <studs>", "Teleport straight up", function(n)
+            withRoot(function(root)
+                remember()
+                root.CFrame = root.CFrame + Vector3.new(0, n, 0)
+                success("Moved up " .. n .. " studs")
+            end)
+        end)
+        numeric("down", "down <studs>", "Teleport straight down", function(n)
+            withRoot(function(root)
+                remember()
+                root.CFrame = root.CFrame + Vector3.new(0, -n, 0)
+                success("Moved down " .. n .. " studs")
+            end)
+        end)
+        numeric("forward", "forward <studs>", "Teleport forward in the direction you face", function(n)
+            withRoot(function(root)
+                remember()
+                root.CFrame = root.CFrame * CFrame.new(0, 0, -n)
+                success("Moved forward " .. n .. " studs")
+            end)
+        end)
+
+        addCmd("tospawn", "tospawn", "Teleport to the game's spawn point", function()
+            local spawnPoint
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("SpawnLocation") and obj.Enabled then
+                    spawnPoint = obj
+                    break
+                end
+            end
+            if not spawnPoint then return fail("No spawn point found") end
+            withRoot(function(root)
+                remember()
+                root.CFrame = spawnPoint.CFrame + Vector3.new(0, 4, 0)
+                success("Teleported to the spawn point")
+            end)
+        end, {"spawn"})
+
+        addCmd("tprandom", "tprandom", "Teleport to a random player", function()
+            local list = otherRoots()
+            if #list == 0 then return fail("No other players found") end
+            local pick = list[math.random(#list)]
+            withRoot(function(root)
+                remember()
+                root.CFrame = pick.root.CFrame * CFrame.new(0, 0, 3)
+                success("Teleported to " .. pick.player.Name)
+            end)
+        end, {"randomtp"})
+
+        addCmd("gotonearest", "gotonearest", "Teleport to the closest player", function()
+            withRoot(function(root)
+                local best, bestDistance
+                for _, entry in ipairs(otherRoots()) do
+                    local distance = (entry.root.Position - root.Position).Magnitude
+                    if not bestDistance or distance < bestDistance then
+                        best, bestDistance = entry, distance
+                    end
+                end
+                if not best then return fail("No other players found") end
+                remember()
+                root.CFrame = best.root.CFrame * CFrame.new(0, 0, 3)
+                success("Teleported to " .. best.player.Name)
+            end)
+        end)
+    end
+
+    category("Camera & Screen")
+    do
+        local spectateIndex = 0
+        local function cycleSpectate(step)
+            local list = {}
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= Player and p.Character and p.Character:FindFirstChildOfClass("Humanoid") then
+                    table.insert(list, p)
+                end
+            end
+            if #list == 0 then return fail("No other players to watch") end
+            spectateIndex = ((spectateIndex - 1 + step) % #list) + 1
+            local target = list[spectateIndex]
+            workspace.CurrentCamera.CameraSubject = target.Character:FindFirstChildOfClass("Humanoid")
+            success("Watching " .. target.Name .. " (" .. spectateIndex .. "/" .. #list .. ")")
+        end
+        addCmd("spectatenext", "spectatenext", "Watch the next player in the server", function() cycleSpectate(1) end, {"snext"})
+        addCmd("spectateprev", "spectateprev", "Watch the previous player in the server", function() cycleSpectate(-1) end, {"sprev"})
+
+        local crosshair
+        local function removeCrosshair()
+            if crosshair then
+                crosshair:Destroy()
+                crosshair = nil
+            end
+            setActive("crosshair", false)
+        end
+        addCmd("crosshair", "crosshair [size]", "Show a crosshair in the middle of the screen", function(args)
+            removeCrosshair()
+            local size = math.clamp(tonumber(args[1]) or 10, 4, 40)
+            local gap = 4
+            crosshair = make("Frame", {
+                Name = "Crosshair", Size = UDim2.fromOffset(1, 1), AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.fromScale(0.5, 0.5), BackgroundTransparency = 1, Parent = Gui,
+            })
+            local function bar(width, height, x, y)
+                make("Frame", {
+                    Size = UDim2.fromOffset(width, height), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x, y),
+                    BackgroundColor3 = gray(255), BorderSizePixel = 0, Parent = crosshair,
+                }, {stroke(gray(0), 1)})
+            end
+            local offset = gap + size / 2
+            bar(2, size, 0, -offset)
+            bar(2, size, 0, offset)
+            bar(size, 2, -offset, 0)
+            bar(size, 2, offset, 0)
+            setActive("crosshair", true)
+            success("Crosshair shown")
+        end)
+        addCmd("uncrosshair", "uncrosshair", "Hide the crosshair", function()
+            removeCrosshair()
+            success("Crosshair hidden")
+        end)
+        onReset(removeCrosshair)
+
+        local hud
+        local function stopHud()
+            if hud then
+                hud.conn:Disconnect()
+                hud.frame:Destroy()
+                hud = nil
+            end
+            setActive("hud", false)
+        end
+        addCmd("hud", "hud", "Show FPS, ping and your coordinates on screen", function()
+            stopHud()
+            local frame = make("Frame", {
+                Name = "Hud", Size = UDim2.fromOffset(176, 74), Position = UDim2.fromOffset(12, 64), BackgroundColor3 = T.Panel,
+                BackgroundTransparency = 0.2, BorderSizePixel = 0, Parent = Gui,
+            }, {corner(4), stroke(T.LineStrong, 1)})
+            local label = text(frame, "", UDim2.fromOffset(10, 6), UDim2.new(1, -20, 1, -12), 12, T.Text, Enum.Font.Code, {
+                TextYAlignment = Enum.TextYAlignment.Top,
+            })
+            local frames, last = 0, os.clock()
+            local conn = RunService.RenderStepped:Connect(function()
+                frames += 1
+                local now = os.clock()
+                if now - last < 0.5 then return end
+                local fps = frames / (now - last)
+                frames, last = 0, now
+                local ok, ping = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+                local root = getRoot()
+                local position = root and root.Position or Vector3.zero
+                label.Text = string.format(
+                    "FPS      %.0f\nPING     %s\nPOS      %.0f, %.0f, %.0f\nPLAYERS  %d",
+                    fps, ok and string.format("%.0f ms", ping) or "--", position.X, position.Y, position.Z, #Players:GetPlayers()
+                )
+            end)
+            hud = {frame = frame, conn = conn}
+            setActive("hud", true)
+            success("HUD shown")
+        end)
+        addCmd("unhud", "unhud", "Hide the on-screen info", function()
+            stopHud()
+            success("HUD hidden")
+        end)
+        onReset(stopHud)
+    end
+
+    category("World")
+    do
+        numeric("ambient", "ambient <0-255>", "Set how bright the shadows are", function(n)
+            local value = math.clamp(n, 0, 255)
+            Lighting.Ambient = gray(value)
+            Lighting.OutdoorAmbient = gray(value)
+            success("Ambient light = " .. value)
+        end)
+        numeric("exposure", "exposure <number>", "Set the lighting exposure", function(n)
+            Lighting.ExposureCompensation = n
+            success("Exposure = " .. n)
+        end)
+
+        local disabledEffects = {}
+        local function restoreEffects()
+            for effect in pairs(disabledEffects) do
+                if effect.Parent then effect.Enabled = true end
+            end
+            disabledEffects = {}
+        end
+        addCmd("noeffects", "noeffects", "Turn off blur, bloom and other screen effects", function()
+            local count = 0
+            for _, container in ipairs({Lighting, workspace.CurrentCamera}) do
+                for _, obj in ipairs(container:GetChildren()) do
+                    if obj:IsA("PostEffect") and obj.Enabled then
+                        obj.Enabled = false
+                        disabledEffects[obj] = true
+                        count += 1
+                    end
+                end
+            end
+            success("Turned off " .. count .. " screen effects")
+        end)
+        addCmd("effects", "effects", "Turn the screen effects back on", function()
+            restoreEffects()
+            success("Screen effects restored")
+        end)
+        onReset(restoreEffects)
+
+        addCmd("freezetime", "freezetime [0-24]", "Keep the time of day fixed", function(args)
+            local hour = tonumber(args[1]) or Lighting.ClockTime
+            startLoop("freezetime", nil, function() Lighting.ClockTime = hour end)
+            success(string.format("Time frozen at %.1f", hour))
+        end)
+        addCmd("unfreezetime", "unfreezetime", "Let the time of day move again", function()
+            stopLoop("freezetime")
+            success("Time is moving again")
+        end)
+    end
+
+    category("Tools & Interaction")
+    do
+        addCmd("clickdelete", "clickdelete", "Get a tool that removes whatever you click (only you see it)", function()
+            if Player.Backpack:FindFirstChild("ClickDelete") then return info("ClickDelete is already in your backpack") end
+            local tool = make("Tool", {Name = "ClickDelete", RequiresHandle = false, Parent = Player.Backpack})
+            tool.Activated:Connect(function()
+                local target = Player:GetMouse().Target
+                if target and not isProtected(target) then target:Destroy() end
+            end)
+            success("ClickDelete tool added to your backpack")
+        end, {"clickdel"})
+    end
+
+    category("Players")
+    do
+        addCmd("nearby", "nearby [radius]", "List players close to you (default 100 studs)", function(args)
+            local radius = tonumber(args[1]) or 100
+            withRoot(function(root)
+                local found = {}
+                for _, entry in ipairs(otherRoots()) do
+                    local distance = (entry.root.Position - root.Position).Magnitude
+                    if distance <= radius then table.insert(found, {entry.player.Name, distance}) end
+                end
+                table.sort(found, function(a, b) return a[2] < b[2] end)
+                if #found == 0 then return info("Nobody within " .. radius .. " studs") end
+                for _, item in ipairs(found) do
+                    log(string.format("%s  -  %.0f studs", item[1], item[2]))
+                end
+            end)
+        end)
+
+        addCmd("nearest", "nearest", "Show the closest player to you", function()
+            withRoot(function(root)
+                local best, bestDistance
+                for _, entry in ipairs(otherRoots()) do
+                    local distance = (entry.root.Position - root.Position).Magnitude
+                    if not bestDistance or distance < bestDistance then
+                        best, bestDistance = entry, distance
+                    end
+                end
+                if not best then return fail("No other players found") end
+                success(string.format("%s is the closest (%.0f studs)", best.player.Name, bestDistance))
+            end)
+        end)
+
+        addCmd("copyprofile", "copyprofile <player>", "Copy a player's Roblox profile link", function(args)
+            local target = needPlayer(args)
+            if not target then return end
+            local link = "https://www.roblox.com/users/" .. target.UserId .. "/profile"
+            if copy(link) then success("Profile link copied") else info(link) end
+        end)
+    end
+
+    category("Utilities")
+    do
+        addCmd("again", "again", "Run your last command again", function()
+            if not LastCommand then return info("Nothing to repeat yet") end
+            execute(LastCommand, true)
+        end, {"!!"})
+
+        addCmd("history", "history", "Show the commands you typed recently", function()
+            if #History == 0 then return info("You have not typed any commands yet") end
+            for i = math.max(1, #History - 14), #History do
+                muted(i .. "   " .. History[i])
+            end
+        end)
+
+        addCmd("repeat", "repeat <times> <command>", "Run a command several times (up to 50)", function(args)
+            local times = tonumber(args[1])
+            if not times or #args < 2 then return fail("Usage: repeat <times> <command>") end
+            local line = table.concat(args, " ", 2)
+            for _ = 1, math.clamp(math.floor(times), 1, 50) do
+                if not Alive then return end
+                execute(line, true)
+                task.wait(0.1)
+            end
+        end)
+
+        addCmd("after", "after <seconds> <command>", "Run a command after a delay", function(args)
+            local seconds = tonumber(args[1])
+            if not seconds or #args < 2 then return fail("Usage: after <seconds> <command>") end
+            local line = table.concat(args, " ", 2)
+            task.delay(math.max(seconds, 0), function()
+                if Alive then execute(line, true) end
+            end)
+            success("Will run in " .. seconds .. "s: " .. line)
+        end, {"wait"})
+
+        addCmd("shortcut", "shortcut <name> <commands>", "Save your own shortcut, e.g. shortcut boost speed 80; fly", function(args)
+            local name = args[1] and args[1]:lower()
+            if not name or #args < 2 then return fail("Usage: shortcut <name> <commands>") end
+            if Commands[name] or Aliases[name] then return fail(name .. " is already a built-in command") end
+            Settings.Shortcuts[name] = table.concat(args, " ", 2)
+            queueSave()
+            success("Shortcut '" .. name .. "' saved")
+        end)
+        addCmd("unshortcut", "unshortcut <name>", "Delete one of your shortcuts", function(args)
+            local name = args[1] and args[1]:lower()
+            if not (name and Settings.Shortcuts[name]) then return fail("Shortcut not found") end
+            Settings.Shortcuts[name] = nil
+            queueSave()
+            success("Shortcut '" .. name .. "' deleted")
+        end)
+        addCmd("shortcuts", "shortcuts", "List your saved shortcuts", function()
+            local any = false
+            for name, line in pairs(Settings.Shortcuts) do
+                any = true
+                log(name .. "  =  " .. line)
+            end
+            if not any then info("No shortcuts yet. Try: shortcut boost speed 80; fly") end
+        end)
+
+        addCmd("copyoutput", "copyoutput", "Copy everything in the output to your clipboard", function()
+            if copy(table.concat(PlainLines, "\n")) then success("Output copied") else fail("Executor does not support setclipboard") end
+        end)
+
+        addCmd("clock", "clock", "Show your local date and time", function()
+            success(os.date("%H:%M:%S  -  %A %d %B %Y"))
+        end)
+
+        addCmd("timer", "timer <seconds> [label]", "Get a notice when the time is up", function(args)
+            local seconds = tonumber(args[1])
+            if not seconds or seconds <= 0 then return fail("Usage: timer <seconds> [label]") end
+            local label = #args > 1 and table.concat(args, " ", 2) or "Timer"
+            task.delay(seconds, function()
+                if not Alive then return end
+                success(label .. " - time is up")
+                pcall(function()
+                    StarterGui:SetCore("SendNotification", {Title = "Velox Hub", Text = label .. " - time is up", Duration = 6})
+                end)
+            end)
+            success(label .. " set for " .. seconds .. "s")
+        end)
+
+        addCmd("roll", "roll [sides]", "Roll a dice (default 6 sides)", function(args)
+            local sides = math.clamp(math.floor(tonumber(args[1]) or 6), 2, 1000)
+            success("You rolled " .. math.random(sides) .. " (1-" .. sides .. ")")
+        end, {"dice"})
     end
 
     category("Panel Settings")
@@ -2659,9 +3164,24 @@ do
                 Size = UDim2.new(1, -8, 0, 32), BackgroundColor3 = T.Raised, Text = "", AutoButtonColor = false, LayoutOrder = order, Parent = Scroll,
             }, {corner(4)})
             glass(row, 0.2)
-            text(row, cmd.usage, UDim2.fromOffset(12, 0), UDim2.new(0.44, 0, 1, 0), 12, T.Text, Enum.Font.Code, {TextTruncate = Enum.TextTruncate.AtEnd})
-            text(row, cmd.desc, UDim2.new(0.44, 16, 0, 0), UDim2.new(0.56, -28, 1, 0), 11, T.Sub, Enum.Font.Gotham, {TextTruncate = Enum.TextTruncate.AtEnd})
+            text(row, cmd.usage, UDim2.fromOffset(12, 0), UDim2.new(0.42, 0, 1, 0), 12, T.Text, Enum.Font.Code, {TextTruncate = Enum.TextTruncate.AtEnd})
+            text(row, cmd.desc, UDim2.new(0.42, 16, 0, 0), UDim2.new(0.58, -100, 1, 0), 11, T.Sub, Enum.Font.Gotham, {TextTruncate = Enum.TextTruncate.AtEnd})
             hoverable(row, T.Raised, T.Hover)
+            if cmd.usage:find("<", 1, true) then
+                text(row, "needs input", UDim2.new(1, -84, 0, 0), UDim2.fromOffset(72, 32), 10, T.Faint, Enum.Font.Gotham, {
+                    TextXAlignment = Enum.TextXAlignment.Right,
+                })
+            else
+                local runBtn = make("TextButton", {
+                    Size = UDim2.fromOffset(52, 20), Position = UDim2.new(1, -62, 0.5, -10), BackgroundColor3 = T.Bg, Text = "RUN",
+                    Font = Enum.Font.GothamBold, TextSize = 10, TextColor3 = T.Text, AutoButtonColor = false, Parent = row,
+                }, {corner(3), stroke(T.LineStrong, 1)})
+                hoverable(runBtn, T.Bg, T.Hover)
+                runBtn.MouseButton1Click:Connect(function()
+                    selectTab("Terminal")
+                    execute(name)
+                end)
+            end
             row.MouseButton1Click:Connect(function()
                 selectTab("Terminal")
                 Input.Text = name .. " "
