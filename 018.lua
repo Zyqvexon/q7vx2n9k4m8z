@@ -1,1508 +1,1379 @@
---[[
-    SKY HUB
-    Owner: LUCAC
-    ────────────────────────────
-    • Premium Auto Hunt script
-    • Modern UI with pill toggles
-    • Smooth animations
-    • Responsive Android + PC
-    Toggle: RightShift  |  round button
-]]
-local env = (getgenv and getgenv()) or _G
-if env.CW_Unload then pcall(env.CW_Unload) end
-if _G.CW_Menu then pcall(function() _G.CW_Menu:Destroy() end) end
-
 local Players = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
-local UserInputService = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local GuiService = game:GetService("GuiService")
 local CollectionService = game:GetService("CollectionService")
-local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-do
-    local old = PlayerGui:FindFirstChild("CW_Toggle")
-    if old then old:Destroy() end
+local LocalPlayer = Players.LocalPlayer
+
+local environment = getgenv()
+if type(environment.__ttk_unload) == "function" then
+    pcall(environment.__ttk_unload)
 end
 
-local VERSION = "v1.0"
-local Running = true
-local Conns = {}
-local function track(c) Conns[#Conns + 1] = c; return c end
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
--- ========== CONFIG ==========
-local Config = {
-    AutoHunt = false,
-    AutoZone = true,
-    AutoShoot = true,
-    DirectShot = true,
-    PreferBest = true,
-    AutoAim = true,
-    MaxAngle = 60,
-    MaxRange = true,
-    SendShotFx = true,
-    ExtraDelay = 1,
-    SwitchAfter = 8,
-    NoAnimation = true,
-    SkipIntro = true,
+local Modules = ReplicatedStorage:WaitForChild("Modules")
+local Registries = ReplicatedStorage:WaitForChild("Registries")
 
-    SkipTiers = {},
-    SkipSpecial = false,
-    SkipUnknownTier = false,
+local BulletController = require(Modules.Client.Controllers.BulletController)
+local GunController = require(Modules.Client.Controllers.GunController)
+local CameraPOV = require(Modules.Client.CameraPOV)
+local SpreadUtil = require(Modules.Shared.SpreadUtil)
+local WeaponCartridge = require(Modules.Shared.Weapons.WeaponCartridge)
+local Weapons = require(Registries.Weapons)
+local BulletDefs = require(Registries.BulletDefs)
+local FriendlyFire = require(Modules.Shared.Combat.FriendlyFire)
+local Hostility = require(Modules.Shared.Combat.Hostility)
+local Penetration = require(Modules.Shared.Penetration)
+local DoorLeaf = require(Modules.Shared.DoorLeaf)
+local VehicleState = require(Modules.Shared.Vehicles.VehicleState)
+local OperatorPresenter = require(Modules.Client.Character.OperatorPresenter)
 
-    AutoBoost = false,
-    BoostDelay = 3,
+local okAgent, AgentManager = pcall(require, Modules.Client.Controllers.AgentManager)
+local okZombie, ZombieHitClaim = pcall(require, Modules.Client.Controllers.ZombieHitClaim)
 
-    AutoSwitchZone = true,  -- tự chuyển zone khi hết thời gian empty
-    ProtectRare = true,     -- không chuyển zone nếu còn pet xịn trong zone
-    RareTopN = 3,           -- top N tier được coi là "xịn"
+local ESP = {
+    Enabled = true,
+    TeamCheck = true,
+    ShowPlayers = true,
+    ShowBots = true,
+    ShowZombies = true,
+    ShowChams = true,
+    ShowLabels = true,
+    ShowBoxes = true,
+    ShowTracers = true,
+    MaxDistance = 1200,
+    EnemyColor = Color3.fromRGB(255, 75, 75),
+    BotColor = Color3.fromRGB(255, 165, 40),
+    ZombieColor = Color3.fromRGB(90, 255, 130),
+    FillTransparency = 0.82,
+    OutlineTransparency = 0.1,
+    LabelSize = 12,
+    UpdateInterval = 0.06,
 }
 
--- ========== MODULE LOADER ==========
-local ClientFolder = LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("Client", 10)
-local Shared = ReplicatedStorage:WaitForChild("Shared", 10)
-local Remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+local Rage = {
+    Enabled = true,
+    AutoFire = true,
+    TeamCheck = true,
+    VisibleCheck = true,
+    PenetrationCheck = true,
+    ZeroSpread = true,
+    NoRecoil = true,
+    Prediction = true,
+    TargetPart = "Head",
+    FallbackPart = "UpperTorso",
+    TargetPlayers = true,
+    TargetBots = true,
+    TargetZombies = true,
+    MaxDistance = 800,
+    MaxTargetsPerTick = 3,
+    MinFireDelay = 0.06,
+}
 
-local function safeReq(parent, name)
-    if not parent then return nil end
-    local m = parent:FindFirstChild(name, true)
-    if not m or not m:IsA("ModuleScript") then return nil end
-    local ok, r = pcall(require, m)
-    return ok and r or nil
+environment.TTK_ESP = ESP
+environment.TTK_Rage = Rage
+
+local espGui = Instance.new("ScreenGui")
+espGui.Name = "TTK_Overlay"
+espGui.ResetOnSpawn = false
+espGui.IgnoreGuiInset = true
+espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+espGui.DisplayOrder = 20
+espGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local anchorCache = setmetatable({}, { __mode = "k" })
+
+local function getAnchorPart(rig)
+    if not rig then return nil end
+
+    local cached = anchorCache[rig]
+    if cached and cached:IsDescendantOf(rig) then
+        return cached
+    end
+
+    local head = rig:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then
+        anchorCache[rig] = head
+        return head
+    end
+
+    for _, desc in rig:GetDescendants() do
+        if desc:IsA("BasePart") and desc:GetAttribute("MercBodyPart") == "Head" then
+            anchorCache[rig] = desc
+            return desc
+        end
+    end
+
+    local root = rig:FindFirstChild("HumanoidRootPart") or rig.PrimaryPart
+    if root and root:IsA("BasePart") then
+        anchorCache[rig] = root
+        return root
+    end
+
+    local anyPart = rig:FindFirstChildWhichIsA("BasePart", true)
+    if anyPart then
+        anchorCache[rig] = anyPart
+    end
+    return anyPart
 end
 
-local ShotCutscene_m = safeReq(ClientFolder, "ShotCutscene")
-local ScreenFade_m   = safeReq(ClientFolder, "ScreenFade")
-local CatchPopup_m   = safeReq(ClientFolder, "CatchPopup")
-local Scope_m        = safeReq(ClientFolder, "Scope")
-local Eggs_m         = safeReq(Shared, "Eggs")
-local Herd_m         = safeReq(Shared, "Herd")
-local GunVisuals_m   = safeReq(Shared, "GunVisuals")
-local ScopeReach_m   = safeReq(Shared, "ScopeReach")
+local zombies = {}
 
-local HerdShoot = Remotes and Remotes:FindFirstChild("HerdShoot")
-local HerdKill  = Remotes and Remotes:FindFirstChild("HerdKill")
-local ShotFx    = Remotes and Remotes:FindFirstChild("ShotFx")
-local ScopeUse  = Remotes and Remotes:FindFirstChild("ScopeUse")
-local ScopeCfg  = GunVisuals_m and GunVisuals_m.Scope
-local ZoneCfg   = ScopeCfg and ScopeCfg.Zone
-
-local missing = {}
-local TOTAL_MODULES = 9
-for name, mod in { ShotCutscene = ShotCutscene_m, ScreenFade = ScreenFade_m, Scope = Scope_m,
-                   Eggs = Eggs_m, Herd = Herd_m, ScopeReach = ScopeReach_m,
-                   HerdShoot = HerdShoot, HerdKill = HerdKill, ScopeUse = ScopeUse } do
-    if not mod then table.insert(missing, name) end
-end
-if #missing > 0 then warn("[CW] Not found: " .. table.concat(missing, ", ")) end
-
--- ========== HOOKS ==========
-local Orig = env.CW_Orig or {}
-env.CW_Orig = Orig
-local Hooks = {}
-
-local function hook(tbl, key, id, makeWrapper)
-    if type(tbl) ~= "table" then return end
-    if Orig[id] == nil then Orig[id] = tbl[key] end
-    local orig = Orig[id]
-    if type(orig) ~= "function" then return end
-    tbl[key] = makeWrapper(orig)
-    Hooks[#Hooks + 1] = { tbl = tbl, key = key, id = id }
+for _, child in workspace:GetChildren() do
+    if child:IsA("Model") and typeof(child:GetAttribute("ZombieId")) == "number" then
+        zombies[child] = true
+    end
 end
 
-hook(ShotCutscene_m, "play", "ShotCutscene.play", function(orig)
-    return function(t, ...)
-        if Config.NoAnimation then
-            if type(t) == "table" and typeof(t.model) == "Instance" then
-                task.defer(function() pcall(function() t.model:Destroy() end) end)
+local wsAdded = workspace.ChildAdded:Connect(function(child)
+    if child:IsA("Model") and typeof(child:GetAttribute("ZombieId")) == "number" then
+        zombies[child] = true
+    end
+end)
+
+local wsRemoved = workspace.ChildRemoved:Connect(function(child)
+    zombies[child] = nil
+end)
+
+local overlays = {}
+local highlights = {}
+
+local function createOverlay()
+    local box = Instance.new("Frame")
+    box.Name = "Box"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 1
+    box.BorderColor3 = Color3.new(1, 1, 1)
+    box.Visible = false
+    box.ZIndex = 10
+    box.Parent = espGui
+
+    local tracer = Instance.new("Frame")
+    tracer.Name = "Tracer"
+    tracer.AnchorPoint = Vector2.new(0.5, 0.5)
+    tracer.BorderSizePixel = 0
+    tracer.BackgroundColor3 = Color3.new(1, 1, 1)
+    tracer.BackgroundTransparency = 0.1
+    tracer.Visible = false
+    tracer.ZIndex = 9
+    tracer.Parent = espGui
+
+    local label = Instance.new("TextLabel")
+    label.Name = "TargetInfo"
+    label.AnchorPoint = Vector2.new(0.5, 1)
+    label.Size = UDim2.fromOffset(190, 15)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamSemibold
+    label.TextSize = ESP.LabelSize
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeColor3 = Color3.new(0, 0, 0)
+    label.TextStrokeTransparency = 0.15
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextTruncate = Enum.TextTruncate.AtEnd
+    label.Visible = false
+    label.ZIndex = 11
+    label.Parent = espGui
+
+    return {
+        box = box,
+        tracer = tracer,
+        label = label,
+        lastText = nil,
+        lastColor = nil,
+    }
+end
+
+local function hideOverlay(data)
+    if not data then return end
+    data.box.Visible = false
+    data.tracer.Visible = false
+    data.label.Visible = false
+end
+
+local function destroyOverlay(data)
+    if not data then return end
+    pcall(function() data.box:Destroy() end)
+    pcall(function() data.tracer:Destroy() end)
+    pcall(function() data.label:Destroy() end)
+end
+
+local function setTracer(line, from, to, color)
+    local delta = to - from
+    local length = delta.Magnitude
+
+    if length < 1 then
+        line.Visible = false
+        return
+    end
+
+    line.Position = UDim2.fromOffset((from.X + to.X) * 0.5, (from.Y + to.Y) * 0.5)
+    line.Size = UDim2.fromOffset(length, 1)
+    line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+    line.BackgroundColor3 = color
+    line.Visible = true
+end
+
+local function getScreenBounds(rig, camera)
+    local ok, boxCFrame, boxSize = pcall(rig.GetBoundingBox, rig)
+    if not ok then return nil end
+
+    local minX, minY = math.huge, math.huge
+    local maxX, maxY = -math.huge, -math.huge
+
+    for x = -1, 1, 2 do
+        for y = -1, 1, 2 do
+            for z = -1, 1, 2 do
+                local corner = boxCFrame:PointToWorldSpace(Vector3.new(
+                    boxSize.X * 0.5 * x,
+                    boxSize.Y * 0.5 * y,
+                    boxSize.Z * 0.5 * z
+                ))
+                local point = camera:WorldToViewportPoint(corner)
+
+                if point.Z > 0 then
+                    minX = math.min(minX, point.X)
+                    minY = math.min(minY, point.Y)
+                    maxX = math.max(maxX, point.X)
+                    maxY = math.max(maxY, point.Y)
+                end
             end
+        end
+    end
+
+    if minX == math.huge then return nil end
+
+    local viewport = camera.ViewportSize
+    if maxX < 0 or maxY < 0 or minX > viewport.X or minY > viewport.Y then
+        return nil
+    end
+
+    minX = math.clamp(minX - 1, 0, viewport.X)
+    minY = math.clamp(minY - 1, 0, viewport.Y)
+    maxX = math.clamp(maxX + 1, 0, viewport.X)
+    maxY = math.clamp(maxY + 1, 0, viewport.Y)
+
+    if maxX - minX < 2 or maxY - minY < 2 then
+        return nil
+    end
+
+    return Vector2.new(minX, minY), Vector2.new(maxX, maxY)
+end
+
+local function collectTargets()
+    local active = {}
+    local myTeam = Hostility.TeamOfPlayer(LocalPlayer)
+    local mercPlayers = workspace:FindFirstChild("MercPlayers")
+    local liveMercs = {}
+    local mercByOwner = {}
+
+    if mercPlayers and (ESP.ShowPlayers or ESP.ShowBots) then
+        for _, child in mercPlayers:GetChildren() do
+            if child:IsA("Model") and child:GetAttribute("Dead") ~= true and OperatorPresenter.IsLiveBody(child) then
+                liveMercs[child] = true
+                local ownerId = child:GetAttribute("OwnerUserId")
+                if typeof(ownerId) == "number" then
+                    mercByOwner[ownerId] = child
+                end
+            end
+        end
+    end
+
+    if ESP.ShowPlayers then
+        for _, player in Players:GetPlayers() do
+            if player ~= LocalPlayer then
+                local skip = ESP.TeamCheck and not FriendlyFire.Affects("Damage", LocalPlayer, player)
+                local character = not skip and player.Character
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+                if not humanoid or humanoid.Health <= 0 then
+                    skip = true
+                end
+
+                if not skip then
+                    local rig = OperatorPresenter.RigOf(player)
+
+                    if not rig or not rig:IsDescendantOf(workspace) then
+                        rig = mercByOwner[player.UserId]
+                    end
+
+                    if rig and rig:IsDescendantOf(workspace) then
+                        active[rig] = {
+                            label = player.Name,
+                            hp = math.floor(humanoid.Health + 0.5),
+                            color = ESP.EnemyColor,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    if ESP.ShowBots and mercPlayers then
+        for _, child in mercPlayers:GetChildren() do
+            if child:IsA("Model") and liveMercs[child] and not active[child] then
+                local ownerId = child:GetAttribute("OwnerUserId")
+
+                if typeof(ownerId) == "number"
+                    and ownerId ~= LocalPlayer.UserId
+                    and Players:GetPlayerByUserId(ownerId) == nil then
+                    local hostile = not ESP.TeamCheck
+                        or Hostility.AreTeamsHostile(myTeam, Hostility.TeamOfInstance(child))
+
+                    if hostile then
+                        active[child] = {
+                            label = child.Name,
+                            hp = nil,
+                            color = ESP.BotColor,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    if ESP.ShowBots
+        and okAgent
+        and type(AgentManager) == "table"
+        and type(AgentManager.AllAgents) == "function" then
+        for _, agent in AgentManager.AllAgents() do
+            local rig = agent._char2
+
+            if rig
+                and rig:IsDescendantOf(workspace)
+                and not agent._dead
+                and not active[rig]
+                and rig:GetAttribute("Dead") ~= true then
+                local hostile = not ESP.TeamCheck
+                    or Hostility.AreTeamsHostile(myTeam, Hostility.TeamOfInstance(rig))
+
+                if hostile then
+                    active[rig] = {
+                        label = rig.Name,
+                        hp = nil,
+                        color = ESP.BotColor,
+                    }
+                end
+            end
+        end
+    end
+
+    if ESP.ShowZombies
+        and okZombie
+        and type(ZombieHitClaim) == "table"
+        and type(ZombieHitClaim.LiveRig) == "function" then
+        for child in zombies do
+            if child:IsDescendantOf(workspace) and not active[child] then
+                local anchor = getAnchorPart(child)
+
+                if anchor and ZombieHitClaim.LiveRig(anchor) then
+                    local humanoid = child:FindFirstChildOfClass("Humanoid")
+                    active[child] = {
+                        label = "Zombie",
+                        hp = humanoid and math.floor(humanoid.Health + 0.5) or nil,
+                        color = ESP.ZombieColor,
+                    }
+                end
+            else
+                zombies[child] = nil
+            end
+        end
+    end
+
+    return active
+end
+
+local espRunning = true
+local unloaded = false
+
+local function updateESP()
+    if unloaded then return end
+
+    local camera = workspace.CurrentCamera
+    if not camera or not ESP.Enabled then
+        for _, overlay in overlays do
+            hideOverlay(overlay)
+        end
+        for _, highlight in highlights do
+            if highlight.Parent then
+                highlight.Enabled = false
+            end
+        end
+        return
+    end
+
+    local cameraPosition = camera.CFrame.Position
+    local viewport = camera.ViewportSize
+    if viewport.X <= 0 or viewport.Y <= 0 then return end
+
+    local active = collectTargets()
+
+    for rig, highlight in highlights do
+        if not active[rig] or not rig:IsDescendantOf(workspace) then
+            pcall(function() highlight:Destroy() end)
+            highlights[rig] = nil
+        end
+    end
+
+    for rig, overlay in overlays do
+        if not active[rig] or not rig:IsDescendantOf(workspace) then
+            destroyOverlay(overlay)
+            overlays[rig] = nil
+        end
+    end
+
+    for rig, info in active do
+        local anchor = getAnchorPart(rig)
+        if not anchor then
+            local overlay = overlays[rig]
+            if overlay then hideOverlay(overlay) end
+            continue
+        end
+
+        local offset = anchor.Position - cameraPosition
+        local distance = offset.Magnitude
+        local inRange = distance <= ESP.MaxDistance
+        local highlight = highlights[rig]
+
+        if ESP.ShowChams and inRange then
+            if not highlight then
+                highlight = Instance.new("Highlight")
+                highlight.Name = "TTK_HL"
+                highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                highlight.Adornee = rig
+                highlight.Parent = espGui
+                highlights[rig] = highlight
+            end
+            if highlight.FillColor ~= info.color then
+                highlight.FillColor = info.color
+                highlight.OutlineColor = info.color
+            end
+            if highlight.FillTransparency ~= ESP.FillTransparency then
+                highlight.FillTransparency = ESP.FillTransparency
+            end
+            if highlight.OutlineTransparency ~= ESP.OutlineTransparency then
+                highlight.OutlineTransparency = ESP.OutlineTransparency
+            end
+            highlight.Enabled = true
+        elseif highlight then
+            highlight.Enabled = false
+        end
+
+        if not inRange then
+            local overlay = overlays[rig]
+            if overlay then hideOverlay(overlay) end
+            continue
+        end
+
+        local overlay = overlays[rig]
+        if not overlay then
+            overlay = createOverlay()
+            overlays[rig] = overlay
+        end
+
+        local minPoint, maxPoint = getScreenBounds(rig, camera)
+        if not minPoint then
+            hideOverlay(overlay)
+            continue
+        end
+
+        local width = maxPoint.X - minPoint.X
+        local height = maxPoint.Y - minPoint.Y
+        local centerX = (minPoint.X + maxPoint.X) * 0.5
+
+        if overlay.lastColor ~= info.color then
+            overlay.box.BorderColor3 = info.color
+            overlay.label.TextColor3 = info.color
+            overlay.lastColor = info.color
+        end
+
+        if ESP.ShowBoxes then
+            overlay.box.Position = UDim2.fromOffset(minPoint.X, minPoint.Y)
+            overlay.box.Size = UDim2.fromOffset(width, height)
+            overlay.box.Visible = true
+        else
+            overlay.box.Visible = false
+        end
+
+        if ESP.ShowTracers then
+            setTracer(
+                overlay.tracer,
+                Vector2.new(viewport.X * 0.5, viewport.Y - 3),
+                Vector2.new(centerX, maxPoint.Y),
+                info.color
+            )
+        else
+            overlay.tracer.Visible = false
+        end
+
+        if ESP.ShowLabels then
+            local health = info.hp and ("  " .. tostring(info.hp) .. " HP") or ""
+            local text = info.label .. health .. "  " .. tostring(math.floor(distance + 0.5)) .. " studs"
+            if overlay.lastText ~= text then
+                overlay.label.Text = text
+                overlay.lastText = text
+            end
+            overlay.label.Position = UDim2.fromOffset(centerX, math.max(minPoint.Y - 2, 14))
+            overlay.label.Visible = true
+        else
+            overlay.label.Visible = false
+        end
+    end
+end
+
+task.spawn(function()
+    while espRunning and not unloaded do
+        local ok = pcall(updateESP)
+        if not ok then
+            for _, overlay in overlays do
+                hideOverlay(overlay)
+            end
+            for _, highlight in highlights do
+                if highlight.Parent then
+                    highlight.Enabled = false
+                end
+            end
+        end
+
+        local interval = tonumber(ESP.UpdateInterval) or 0.06
+        task.wait(math.clamp(interval, 0.05, 0.25))
+    end
+end)
+
+local sharedRayParams = RaycastParams.new()
+sharedRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function resolveGlassPart(part)
+    local current = part
+
+    for _ = 1, 4 do
+        if current
+            and current:IsA("BasePart")
+            and (CollectionService:HasTag(current, "Glass") or CollectionService:HasTag(current, "Glass_Fragile")) then
+            return current
+        end
+
+        if not current then break end
+        current = current.Parent
+    end
+
+    return nil
+end
+
+local function isSolidObstruction(instance)
+    if not instance then return false end
+
+    local model = instance:FindFirstAncestorOfClass("Model")
+    if model and Players:GetPlayerFromCharacter(model) then
+        return false
+    end
+
+    local current = instance.Parent
+    while current and current ~= workspace do
+        if current:IsA("Model") and current:GetAttribute("OwnerUserId") ~= nil then
+            return false
+        end
+        current = current.Parent
+    end
+
+    return resolveGlassPart(instance) == nil
+end
+
+local function resolveMuzzle(eyePos, muzzleCF, rayParams)
+    if not muzzleCF then return eyePos end
+
+    local position = muzzleCF.Position
+    local delta = position - eyePos
+
+    if delta.Magnitude > 0.001 and workspace:Raycast(eyePos, delta, rayParams) ~= nil then
+        return (muzzleCF * CFrame.new(0, 0, 1.5)).Position
+    end
+
+    return position
+end
+
+local function simHeadSight(eyePos, muzzlePos, direction, rayParams)
+    local unit = if direction.Magnitude > 1e-4 then direction.Unit else Vector3.new(0, 0, -1)
+    local hit1 = workspace:Raycast(muzzlePos, unit * 8, rayParams)
+    local distance = if hit1 then math.max(hit1.Distance - 0.05, 0) else 8
+    local toEnd = muzzlePos + unit * distance - eyePos
+
+    if toEnd.Magnitude > 0.001 then
+        local hit2 = workspace:Raycast(eyePos, toEnd, rayParams)
+        if hit2 and isSolidObstruction(hit2.Instance) then
+            return eyePos, toEnd.Unit
+        end
+    end
+
+    return muzzlePos, direction
+end
+
+local function solvePassedDirForEye(eyePos, muzzlePos, targetPos)
+    local desired = targetPos - eyePos
+    if desired.Magnitude < 1e-4 then return nil end
+
+    local unit = desired.Unit
+    local delta = eyePos - muzzlePos
+    local b = delta:Dot(unit)
+    local c = delta:Dot(delta) - 64
+    local discriminant = b * b - c
+
+    if discriminant < 0 then return unit end
+
+    local t = -b + math.sqrt(discriminant)
+    if t <= 0 then return unit end
+
+    local endPoint = eyePos + unit * t
+    local direction = endPoint - muzzlePos
+    if direction.Magnitude < 1e-4 then return unit end
+
+    return direction.Unit
+end
+
+local cachedExclude = {}
+local cachedExcludeAt = 0
+
+local function getBaseExclude()
+    local now = os.clock()
+
+    if now - cachedExcludeAt < 0.25 and #cachedExclude > 0 then
+        return cachedExclude
+    end
+
+    cachedExcludeAt = now
+    local list = {}
+
+    for _, player in Players:GetPlayers() do
+        if player.Character then
+            table.insert(list, player.Character)
+        end
+    end
+
+    for _, name in { "MercPlayers", "Ignore", "_CosmeticProjectiles", "ServerMercs", "MercPuppets", "MockPlayers" } do
+        local child = workspace:FindFirstChild(name)
+        if child then
+            table.insert(list, child)
+        end
+    end
+
+    local camera = workspace.CurrentCamera
+    if camera then
+        table.insert(list, camera)
+    end
+
+    local activeMap = workspace:FindFirstChild("ActiveMap") or workspace:FindFirstChild("Map")
+    if activeMap then
+        local touchables = activeMap:FindFirstChild("Touchables")
+        if touchables then table.insert(list, touchables) end
+
+        local ignore = activeMap:FindFirstChild("Ignore")
+        if ignore then table.insert(list, ignore) end
+    end
+
+    if LocalPlayer then
+        local vehicleAttribute = LocalPlayer:GetAttribute(VehicleState.PLAYER_VEHICLE_ATTR)
+
+        if typeof(vehicleAttribute) == "string" and vehicleAttribute ~= "" then
+            local vehicle = VehicleState.Find(vehicleAttribute)
+            if vehicle then
+                table.insert(list, vehicle)
+            end
+        end
+    end
+
+    cachedExclude = list
+    return list
+end
+
+local function isLineClear(origin, targetPos, targetRig, weaponSpec, bulletDef)
+    local exclude = table.clone(getBaseExclude())
+
+    if targetRig and not table.find(exclude, targetRig) then
+        table.insert(exclude, targetRig)
+    end
+
+    sharedRayParams.FilterDescendantsInstances = exclude
+
+    local allowDoor = Rage.PenetrationCheck
+        and weaponSpec
+        and (not bulletDef or (bulletDef.Speed or 0) <= 0)
+    local penetrationState = if allowDoor then Penetration.NewState(weaponSpec) else nil
+    local currentOrigin = origin
+    local direction = targetPos - origin
+
+    if direction.Magnitude <= 0.05 then return true end
+    local unit = direction.Unit
+
+    for _ = 1, 10 do
+        local remaining = (targetPos - currentOrigin).Magnitude
+        if remaining <= 0.05 then return true end
+
+        local hit = workspace:Raycast(currentOrigin, unit * remaining, sharedRayParams)
+        if not hit then return true end
+
+        local glass = resolveGlassPart(hit.Instance)
+        if glass then
+            if not table.find(exclude, glass) then
+                table.insert(exclude, glass)
+                sharedRayParams.FilterDescendantsInstances = exclude
+            end
+            currentOrigin = hit.Position + unit * 0.05
+        else
+            local door = DoorLeaf.Find(hit.Instance)
+            local doorInfo = door and DoorLeaf.Of(door)
+
+            if doorInfo
+                and table.find(doorInfo.parts, hit.Instance)
+                and penetrationState
+                and Penetration.PassDoor(penetrationState) then
+                for _, doorPart in doorInfo.parts do
+                    if not table.find(exclude, doorPart) then
+                        table.insert(exclude, doorPart)
+                    end
+                end
+
+                sharedRayParams.FilterDescendantsInstances = exclude
+                currentOrigin = hit.Position + unit * 0.05
+            else
+                return false
+            end
+        end
+    end
+
+    return false
+end
+
+local hitZoneCache = setmetatable({}, { __mode = "k" })
+
+local function findHitZones(rig, preferred, fallback)
+    local cached = hitZoneCache[rig]
+
+    if cached and cached.pref == preferred and cached.fall == fallback and cached.p1 then
+        local first, second = cached.p1, cached.p2
+
+        if first:IsDescendantOf(rig) and (not second or second:IsDescendantOf(rig)) then
+            return first, second
+        end
+    end
+
+    local preferredPart, fallbackPart, anyPart
+
+    for _, desc in rig:GetDescendants() do
+        if desc:IsA("BasePart") and desc.CanQuery then
+            local bodyPart = desc:GetAttribute("MercBodyPart")
+
+            if typeof(bodyPart) == "string" then
+                if bodyPart == preferred then
+                    preferredPart = desc
+                elseif fallback and bodyPart == fallback and not fallbackPart then
+                    fallbackPart = desc
+                elseif not anyPart then
+                    anyPart = desc
+                end
+            end
+        end
+    end
+
+    local first = preferredPart or fallbackPart or anyPart
+    local second = if preferredPart then (fallbackPart or anyPart) else nil
+
+    hitZoneCache[rig] = {
+        pref = preferred,
+        fall = fallback,
+        p1 = first,
+        p2 = second,
+    }
+
+    return first, second
+end
+
+local function getRigVelocity(player, rig, part)
+    if player and player.Character then
+        local root = player.Character:FindFirstChild("HumanoidRootPart")
+        if root and root:IsA("BasePart") then
+            return root.AssemblyLinearVelocity
+        end
+    end
+
+    if rig then
+        local root = rig:FindFirstChild("HumanoidRootPart") or rig.PrimaryPart
+        if root and root:IsA("BasePart") and not root.Anchored then
+            return root.AssemblyLinearVelocity
+        end
+    end
+
+    if part and not part.Anchored then
+        return part.AssemblyLinearVelocity
+    end
+
+    return Vector3.zero
+end
+
+local function collectCandidates()
+    local out = {}
+    local seenRigs = {}
+    local myTeam = Hostility.TeamOfPlayer(LocalPlayer)
+    local mercPlayers = workspace:FindFirstChild("MercPlayers")
+    local mercByOwner = {}
+
+    if Rage.TargetPlayers and mercPlayers then
+        for _, child in mercPlayers:GetChildren() do
+            if child:IsA("Model")
+                and child:GetAttribute("Dead") ~= true
+                and OperatorPresenter.IsLiveBody(child) then
+                local ownerId = child:GetAttribute("OwnerUserId")
+                if typeof(ownerId) == "number" then
+                    mercByOwner[ownerId] = child
+                end
+            end
+        end
+    end
+
+    if Rage.TargetPlayers then
+        for _, player in Players:GetPlayers() do
+            if player ~= LocalPlayer then
+                local skip = false
+
+                if player:GetAttribute("SpawnProtected") == true or player:GetAttribute("Godmode") == true then
+                    skip = true
+                end
+
+                if not skip and Rage.TeamCheck and not FriendlyFire.Affects("Damage", LocalPlayer, player) then
+                    skip = true
+                end
+
+                local character = not skip and player.Character
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+                if not humanoid or humanoid.Health <= 0 then
+                    skip = true
+                end
+
+                if not skip then
+                    local rig = OperatorPresenter.RigOf(player)
+
+                    if not rig or not rig:IsDescendantOf(workspace) then
+                        rig = mercByOwner[player.UserId]
+                    end
+
+                    if rig and rig:IsDescendantOf(workspace) and not seenRigs[rig] then
+                        local part, altPart = findHitZones(rig, Rage.TargetPart, Rage.FallbackPart)
+
+                        if part then
+                            seenRigs[rig] = true
+                            table.insert(out, {
+                                part = part,
+                                altPart = altPart,
+                                rig = rig,
+                                player = player,
+                                velocity = getRigVelocity(player, rig, part),
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if Rage.TargetBots and mercPlayers then
+        for _, child in mercPlayers:GetChildren() do
+            if child:IsA("Model")
+                and not seenRigs[child]
+                and child:GetAttribute("Dead") ~= true
+                and OperatorPresenter.IsLiveBody(child) then
+                local ownerId = child:GetAttribute("OwnerUserId")
+
+                if typeof(ownerId) == "number"
+                    and ownerId ~= LocalPlayer.UserId
+                    and Players:GetPlayerByUserId(ownerId) == nil then
+                    local hostile = not Rage.TeamCheck
+                        or Hostility.AreTeamsHostile(myTeam, Hostility.TeamOfInstance(child))
+
+                    if hostile then
+                        local part, altPart = findHitZones(child, Rage.TargetPart, Rage.FallbackPart)
+
+                        if part then
+                            seenRigs[child] = true
+                            table.insert(out, {
+                                part = part,
+                                altPart = altPart,
+                                rig = child,
+                                player = nil,
+                                velocity = getRigVelocity(nil, child, part),
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if Rage.TargetBots
+        and okAgent
+        and type(AgentManager) == "table"
+        and type(AgentManager.AllAgents) == "function" then
+        for _, agent in AgentManager.AllAgents() do
+            local rig = agent._char2
+
+            if rig
+                and rig:IsDescendantOf(workspace)
+                and not agent._dead
+                and not seenRigs[rig]
+                and rig:GetAttribute("Dead") ~= true then
+                local hostile = not Rage.TeamCheck
+                    or Hostility.AreTeamsHostile(myTeam, Hostility.TeamOfInstance(rig))
+
+                if hostile then
+                    local part, altPart = findHitZones(rig, Rage.TargetPart, Rage.FallbackPart)
+
+                    if part then
+                        seenRigs[rig] = true
+                        table.insert(out, {
+                            part = part,
+                            altPart = altPart,
+                            rig = rig,
+                            player = nil,
+                            velocity = agent.Velocity or getRigVelocity(nil, rig, part),
+                        })
+                    end
+                end
+            end
+        end
+    end
+
+    if Rage.TargetZombies
+        and okZombie
+        and type(ZombieHitClaim) == "table"
+        and type(ZombieHitClaim.LiveRig) == "function" then
+        for _, child in workspace:GetChildren() do
+            if child:IsA("Model")
+                and typeof(child:GetAttribute("ZombieId")) == "number"
+                and not seenRigs[child] then
+                local part = child:FindFirstChild(Rage.TargetPart)
+                    or child:FindFirstChild(Rage.FallbackPart)
+                    or child:FindFirstChild("Head")
+
+                if part and part:IsA("BasePart") and ZombieHitClaim.LiveRig(part) then
+                    seenRigs[child] = true
+                    table.insert(out, {
+                        part = part,
+                        rig = child,
+                        player = nil,
+                        velocity = getRigVelocity(nil, child, part),
+                    })
+                end
+            end
+        end
+    end
+
+    return out
+end
+
+local function solveAimPosition(origin, targetPos, targetVelocity, bulletDef)
+    if not Rage.Prediction or not bulletDef or (bulletDef.Speed or 0) <= 0 then
+        return targetPos
+    end
+
+    local speed = bulletDef.Speed
+    local acceleration = bulletDef.Acceleration or Vector3.zero
+    local timeToTarget = (targetPos - origin).Magnitude / speed
+
+    for _ = 1, 5 do
+        local predicted = targetPos + targetVelocity * timeToTarget
+            - acceleration * (0.5 * timeToTarget * timeToTarget)
+        timeToTarget = (predicted - origin).Magnitude / speed
+    end
+
+    return targetPos + targetVelocity * timeToTarget
+        - acceleration * (0.5 * timeToTarget * timeToTarget)
+end
+
+local function tryPartForEntry(origin, maxDistance, part, entry, weaponSpec, bulletDef)
+    if not part then return nil, math.huge end
+
+    local position = part.Position
+    local worldDistance = (position - origin).Magnitude
+
+    if worldDistance > maxDistance then
+        return nil, math.huge
+    end
+
+    if Rage.VisibleCheck and not isLineClear(origin, position, entry.rig, weaponSpec, bulletDef) then
+        return nil, math.huge
+    end
+
+    return part, worldDistance
+end
+
+local function collectValidTargets(origin, weaponSpec, bulletDef)
+    local maxDistance = math.min(
+        (bulletDef and bulletDef.MaxDistance) or Rage.MaxDistance,
+        Rage.MaxDistance
+    )
+    local valid = {}
+
+    for _, entry in collectCandidates() do
+        local chosenPart, score = tryPartForEntry(
+            origin,
+            maxDistance,
+            entry.part,
+            entry,
+            weaponSpec,
+            bulletDef
+        )
+
+        if not chosenPart and entry.altPart then
+            chosenPart, score = tryPartForEntry(
+                origin,
+                maxDistance,
+                entry.altPart,
+                entry,
+                weaponSpec,
+                bulletDef
+            )
+        end
+
+        if chosenPart then
+            table.insert(valid, {
+                part = chosenPart,
+                rig = entry.rig,
+                player = entry.player,
+                velocity = entry.velocity,
+                score = score,
+            })
+        end
+    end
+
+    table.sort(valid, function(a, b)
+        return a.score < b.score
+    end)
+
+    return valid
+end
+
+local function computeDirForTarget(target, eyePos, muzzlePos, rayParams, bulletDef)
+    local aimPos = solveAimPosition(muzzlePos, target.part.Position, target.velocity, bulletDef)
+    local directDir = aimPos - muzzlePos
+
+    if directDir.Magnitude < 1e-4 then
+        return nil
+    end
+
+    local directUnit = directDir.Unit
+    local realOrigin = simHeadSight(eyePos, muzzlePos, directUnit, rayParams)
+
+    if realOrigin == eyePos then
+        local aimPosEye = solveAimPosition(eyePos, target.part.Position, target.velocity, bulletDef)
+        local passed = solvePassedDirForEye(eyePos, muzzlePos, aimPosEye)
+        if passed then return passed end
+    end
+
+    return directUnit
+end
+
+local function computeRageDirections(weaponId, eyePos, fireDir, muzzleCFrame, maxTargets)
+    local weaponSpec = WeaponCartridge.SpecFor(LocalPlayer, weaponId)
+
+    if not weaponSpec or weaponSpec.CastMode == "Melee" or not weaponSpec.Projectile then
+        return {}
+    end
+
+    local bulletDef = BulletDefs[weaponSpec.Projectile]
+    if not bulletDef or bulletDef.GrenadeLaunch then
+        return {}
+    end
+
+    local rayParams = BulletController.ProjectileParams(LocalPlayer)
+    local muzzlePos = resolveMuzzle(eyePos, muzzleCFrame, rayParams)
+    local targets = collectValidTargets(muzzlePos, weaponSpec, bulletDef)
+
+    if #targets == 0 and (muzzlePos - eyePos).Magnitude > 0.05 then
+        targets = collectValidTargets(eyePos, weaponSpec, bulletDef)
+    end
+
+    local directions = {}
+    local limit = if maxTargets and maxTargets > 0 then math.min(maxTargets, #targets) else #targets
+
+    for i = 1, limit do
+        local direction = computeDirForTarget(targets[i], eyePos, muzzlePos, rayParams, bulletDef)
+        if direction then
+            table.insert(directions, direction)
+        end
+    end
+
+    return directions
+end
+
+local hookedFns = {}
+
+local function safeHook(fn, replacement)
+    if type(fn) ~= "function" or type(hookfunction) ~= "function" then
+        return nil
+    end
+
+    if type(isfunctionhooked) == "function" and type(restorefunction) == "function" then
+        local checkOk, hooked = pcall(isfunctionhooked, fn)
+        if checkOk and hooked then
+            pcall(restorefunction, fn)
+        end
+    end
+
+    local ok, original = pcall(hookfunction, fn, replacement)
+    if not ok or type(original) ~= "function" then
+        return nil
+    end
+
+    table.insert(hookedFns, fn)
+    return original
+end
+
+local rageShotDepth = 0
+local lockedActive = false
+
+local origRandomCone
+origRandomCone = safeHook(SpreadUtil.RandomConeDirection, function(direction, degrees)
+    if rageShotDepth > 0 and Rage.ZeroSpread and lockedActive then
+        return direction.Unit
+    end
+    return origRandomCone(direction, degrees)
+end)
+
+if type(GunController.ApplyRecoil) == "function" then
+    local origApplyRecoil
+    origApplyRecoil = safeHook(GunController.ApplyRecoil, function(...)
+        if Rage.Enabled and Rage.NoRecoil then
             return
         end
-        return orig(t, ...)
+        return origApplyRecoil(...)
+    end)
+end
+
+if type(GunController._FireScriptedRecoil) == "function" then
+    local origScriptedRecoil
+    origScriptedRecoil = safeHook(GunController._FireScriptedRecoil, function(...)
+        if Rage.Enabled and Rage.NoRecoil then
+            return
+        end
+        return origScriptedRecoil(...)
+    end)
+end
+
+local origDischarge
+origDischarge = safeHook(BulletController.Discharge, function(self, weaponId, eyePos, fireDir, muzzleCFrame)
+    if not Rage.Enabled then
+        return origDischarge(self, weaponId, eyePos, fireDir, muzzleCFrame)
     end
+
+    local ok, directions = pcall(
+        computeRageDirections,
+        weaponId,
+        eyePos,
+        fireDir,
+        muzzleCFrame,
+        1
+    )
+    local newDirection = ok and directions and directions[1]
+
+    if newDirection then
+        rageShotDepth += 1
+        lockedActive = true
+        local runOk, err = pcall(
+            origDischarge,
+            self,
+            weaponId,
+            eyePos,
+            newDirection,
+            muzzleCFrame
+        )
+        lockedActive = false
+        rageShotDepth -= 1
+
+        if not runOk then
+            error(err)
+        end
+
+        return
+    end
+
+    return origDischarge(self, weaponId, eyePos, fireDir, muzzleCFrame)
 end)
 
-hook(ShotCutscene_m, "intro", "ShotCutscene.intro", function(orig)
-    return function(...)
-        if Config.NoAnimation and Config.SkipIntro then return end
-        return orig(...)
+local nextAutoShotAt = 0
+
+local hbConn = RunService.Heartbeat:Connect(function()
+    if unloaded or not Rage.Enabled or not Rage.AutoFire or not origDischarge then
+        return
     end
-end)
 
-for _, name in { "toBlack", "clear" } do
-    if ScreenFade_m then
-        hook(ScreenFade_m, name, "ScreenFade." .. name, function(orig)
-            return function(...)
-                if Config.NoAnimation then return end
-                return orig(...)
-            end
-        end)
+    local character = LocalPlayer and LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+    if not humanoid or humanoid.Health <= 0 then
+        return
     end
-end
 
-hook(CatchPopup_m, "show", "CatchPopup.show", function(orig)
-    return function(...)
-        if Config.NoAnimation then return end
-        return orig(...)
+    local weaponId = LocalPlayer:GetAttribute("CurrentWeapon")
+    if typeof(weaponId) ~= "string" or weaponId == "" then
+        return
     end
-end)
 
-if Scope_m and type(Scope_m.enter) == "function" then
-    hook(Scope_m, "enter", "Scope.enter", function(orig)
-        return function(...)
-            if Config.NoAnimation then return end
-            return orig(...)
-        end
-    end)
-end
-
-local function applyZoneTiming(on)
-    if not ZoneCfg then return end
-    if on then
-        ZoneCfg.EnterTime = 0
-        ZoneCfg.ExitTime = 0
-    else
-        -- restore if needed (kept simple)
-    end
-end
-
--- ========== STATS ==========
-local Stats = {
-    kills = 0,
-    last = "",
-    byTier = {},
-    history = {},
-    state = "idle",
-    target = nil,
-    targetTier = "?",
-    onKill = nil,
-}
-
--- ========== ANIMAL HELPERS ==========
-local special, weightOf, tierCache, scoreCache = {}, {}, {}, {}
-
-if Eggs_m then
-    if Eggs_m.Special then
-        for k in Eggs_m.Special do special[k] = true end
-    end
-    if Eggs_m.Weight then
-        for k, v in Eggs_m.Weight do weightOf[k] = v end
-    end
-end
-
-local function animalTierOf(name)
-    if tierCache[name] then return tierCache[name] end
-    local t = "?"
-    if Eggs_m and Eggs_m.Tier then
-        t = Eggs_m.Tier[name] or "?"
-    end
-    tierCache[name] = t
-    return t
-end
-
-local function animalScore(name)
-    if scoreCache[name] then return scoreCache[name] end
-    local tier = 0
-    if Eggs_m and Eggs_m.TierRank then
-        tier = Eggs_m.TierRank[animalTierOf(name)] or 0
-    end
-    local sp = special[name] and 1 or 0
-    local w  = weightOf[name]
-    if not w or w <= 0 then w = 0.001 end
-    local rarity = math.min(1 / w, 900000)
-    local s = sp * 1e9 + tier * 1e6 + rarity
-    scoreCache[name] = s
-    return s
-end
-
-if HerdKill then
-    track(HerdKill.OnClientEvent:Connect(function(_, killer, name, scale, mutation)
-        if killer == LocalPlayer.UserId then
-            local nm = tostring(name)
-            local tier = animalTierOf(nm)
-            Stats.kills += 1
-            Stats.last = nm .. (type(scale) == "number" and (" x" .. scale) or "")
-                .. (type(mutation) == "string" and (" " .. mutation) or "")
-            Stats.byTier[tier] = (Stats.byTier[tier] or 0) + 1
-            local entry = {
-                name = nm, tier = tier, special = special[nm] == true,
-                scale = type(scale) == "number" and scale or nil,
-                mutation = type(mutation) == "string" and mutation or nil,
-                t = os.clock(),
-            }
-            table.insert(Stats.history, 1, entry)
-            if #Stats.history > 20 then table.remove(Stats.history) end
-            if Stats.onKill then pcall(Stats.onKill, entry) end
-        end
-    end))
-end
-
-local tierList = {}
-do
-    local seen = {}
-    local function addTier(name, rank)
-        if type(name) ~= "string" or seen[name] then return end
-        seen[name] = true
-        tierList[#tierList + 1] = { name = name, rank = rank or 0 }
-    end
-    if Eggs_m and Eggs_m.TierRank then
-        for name, rank in Eggs_m.TierRank do
-            if type(name) == "string" and type(rank) == "number" then
-                addTier(name, rank)
-            end
-        end
-    end
-    table.sort(tierList, function(a, b)
-        if a.rank ~= b.rank then return a.rank > b.rank end
-        return a.name < b.name
-    end)
-end
-
-local function passesFilter(name)
-    local tier = animalTierOf(name)
-    if tier == "?" and Config.SkipUnknownTier then return false end
-    if Config.SkipTiers[tier] then return false end
-    if Config.SkipSpecial and special[name] then return false end
-    return true
-end
-
-local function allTiersSkipped()
-    if #tierList == 0 then return false end
-    for _, t in tierList do
-        if not Config.SkipTiers[t.name] then return false end
-    end
-    return true
-end
-
--- ========== ZONE / TARGET / SHOOT (restored from original) ==========
-local shotCooldown = (Herd_m and tonumber(Herd_m.ShotCooldown)) or 0.3
-local RETRY = 1.2
-local shotAt = {}
-Stats.skipped = 0
-Stats.shots = 0
-Stats.edge = "?"
-
-local function zoneHeight() return (ZoneCfg and ZoneCfg.Height) or 20 end
-
-local function zoneUnder(pos)
-    for _, z in CollectionService:GetTagged("ScopeZone") do
-        if z:IsA("BasePart") and z:IsDescendantOf(workspace) then
-            local p = z.CFrame:PointToObjectSpace(pos)
-            local h = z.Size / 2
-            if math.abs(p.X) <= h.X and math.abs(p.Z) <= h.Z and p.Y >= -h.Y and p.Y <= h.Y + zoneHeight() then
-                return z
-            end
-        end
-    end
-    return nil
-end
-
-local function zoneFacing(z)
-    local f = z:GetAttribute("ScopeFacing")
-    if typeof(f) ~= "Vector3" then f = z.CFrame.LookVector end
-    f = Vector3.new(f.X, 0, f.Z)
-    return f.Magnitude > 0.001 and f.Unit or Vector3.new(0, 0, 1)
-end
-
-local function zoneTop(z) return (z.CFrame * CFrame.new(0, z.Size.Y / 2, 0)).Position end
-
-local function canShootZ(z)
-    if type(z) ~= "number" then return true end
-    if not ScopeReach_m then return true end
-    local ok, r = pcall(function()
-        return ScopeReach_m.canShoot(ScopeReach_m.zoomOf(LocalPlayer), z)
-    end)
-    return ok and r
-end
-
-local function edgeZ()
-    if not ScopeReach_m then return nil end
-    local ok, e = pcall(function() return ScopeReach_m.edge(ScopeReach_m.zoomOf(LocalPlayer)) end)
-    return ok and e or nil
-end
-
-local function zoneList()
-    local out = {}
-    for _, z in CollectionService:GetTagged("ScopeZone") do
-        if z:IsA("BasePart") and z:IsDescendantOf(workspace) then table.insert(out, z) end
-    end
-    local edge = edgeZ()
-    local info = {}
-    for _, z in out do
-        info[z] = { reach = canShootZ(z.Position.Z), d = edge and math.abs(z.Position.Z - edge) or z.Position.Z }
-    end
-    table.sort(out, function(a, b)
-        local ia, ib = info[a], info[b]
-        if ia.reach ~= ib.reach then return ia.reach end
-        if ia.d ~= ib.d then return ia.d < ib.d end
-        return a.Position.X < b.Position.X
-    end)
-    return out
-end
-
-local function getChar()
-    local c = LocalPlayer.Character
-    local hum = c and c:FindFirstChildOfClass("Humanoid")
-    local hrp = c and c:FindFirstChild("HumanoidRootPart")
-    if hum and hrp and hum.Health > 0 then return c, hum, hrp end
-    return nil
-end
-
-local function currentFacing()
-    local _, _, hrp = getChar()
-    local z = hrp and zoneUnder(hrp.Position)
-    if z then return zoneFacing(z) end
-    local cam = workspace.CurrentCamera
-    local l = cam and cam.CFrame.LookVector or Vector3.new(0, 0, 1)
-    l = Vector3.new(l.X, 0, l.Z)
-    return l.Magnitude > 0.001 and l.Unit or Vector3.new(0, 0, 1)
-end
-
-local function isAnimal(n)
-    return type(n) == "string" and n ~= "" and n ~= "HumanoidRootPart"
-end
-
-local function targetPos(model)
-    if not model then return nil end
-    local ok, pv = pcall(function() return model:GetPivot() end)
-    if ok and pv then return pv.Position end
-    local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-    return hrp and hrp.Position
-end
-
--- Animals live under workspace.HerdView and have HerdId attribute
-local function evalAnimals(useAngle)
-    local out = {}
-    local hv = workspace:FindFirstChild("HerdView")
-    if not hv then return out end
-    local cam = workspace.CurrentCamera
-    local camPos = cam and cam.CFrame.Position or Vector3.zero
-    local facing, ca
-    if useAngle then
-        local lim = Config.MaxAngle
-        if ScopeCfg and type(ScopeCfg.YawLimit) == "number" then lim = math.min(lim, ScopeCfg.YawLimit - 2) end
-        facing, ca = currentFacing(), math.cos(math.rad(math.max(lim, 5)))
-    end
+    local weaponDef = Weapons[weaponId]
+    local fireRate = (weaponDef and weaponDef.FireRate) or 600
+    local delaySec = math.max(Rage.MinFireDelay, 60 / math.max(fireRate, 60))
     local now = os.clock()
-    local skipped = 0
-    for _, model in hv:GetChildren() do
-        if model:IsA("Model") and model:GetAttribute("HerdId") and isAnimal(model.Name) then
-            local ok, pv = pcall(function() return model:GetPivot() end)
-            if ok and pv and canShootZ(pv.Position.Z)
-                and not (shotAt[model] and now - shotAt[model] < RETRY) then
-                if not passesFilter(model.Name) then
-                    skipped += 1
-                else
-                    local pos = targetPos(model) or pv.Position
-                    local pass = true
-                    if useAngle then
-                        local flat = Vector3.new(pos.X - camPos.X, 0, pos.Z - camPos.Z)
-                        if flat.Magnitude > 1 and flat.Unit:Dot(facing) < ca then pass = false end
-                    end
-                    if pass then
-                        local dist = (pos - camPos).Magnitude
-                        local score
-                        if Config.PreferBest then
-                            score = animalScore(model.Name) - dist * 0.0001
-                        else
-                            score = -dist
-                        end
-                        out[#out + 1] = { model = model, pos = pos, dist = dist, score = score }
-                    end
-                end
-            end
-        end
+
+    if now < nextAutoShotAt then
+        return
     end
-    Stats.skipped = skipped
-    return out
-end
 
-local function bestOf(list)
-    local best
-    for _, e in list do
-        if not best or e.score > best.score then best = e end
+    local okEye, eyePos = pcall(CameraPOV.GetEyePosition)
+    if not okEye or typeof(eyePos) ~= "Vector3" then
+        return
     end
-    return best
-end
 
-local function zoneNear(pos)
-    local best, bd = nil, math.huge
-    for _, z in CollectionService:GetTagged("ScopeZone") do
-        if z:IsA("BasePart") and z:IsDescendantOf(workspace) then
-            local d = Vector3.new(z.Position.X - pos.X, 0, z.Position.Z - pos.Z).Magnitude
-            if d < bd then best, bd = z, d end
-        end
-    end
-    return best
-end
+    local okMuzzle, muzzleCF = pcall(function()
+        return GunController:GetActiveProjectileMuzzleWorldCFrame()
+    end)
+    local validMuzzle = if okMuzzle and typeof(muzzleCF) == "CFrame" then muzzleCF else nil
 
-local Hunt = { target = nil }
-local function pickTarget()
-    local list = evalAnimals(true)
-    local best = bestOf(list)
-    Hunt.target = best and best.model or nil
-    return Hunt.target
-end
+    local okDirections, directions = pcall(
+        computeRageDirections,
+        weaponId,
+        eyePos,
+        Vector3.new(0, 0, -1),
+        validMuzzle,
+        Rage.MaxTargetsPerTick
+    )
 
-local rayParams = RaycastParams.new()
-rayParams.FilterType = Enum.RaycastFilterType.Include
-local function crosshairAnimal()
-    local hv = workspace:FindFirstChild("HerdView")
-    local cam = workspace.CurrentCamera
-    if not hv or not cam then return nil end
-    rayParams.FilterDescendantsInstances = { hv }
-    local r = workspace:Raycast(cam.CFrame.Position, cam.CFrame.LookVector * 4000, rayParams)
-    if not r then return nil end
-    local m = r.Instance:FindFirstAncestorWhichIsA("Model")
-    if m and m:GetAttribute("HerdId") and isAnimal(m.Name) then return m end
-    return nil
-end
+    if okDirections and type(directions) == "table" and #directions > 0 then
+        nextAutoShotAt = now + delaySec
+        rageShotDepth += 1
+        lockedActive = true
 
-local function clickShoot()
-    if typeof(mouse1click) == "function" then
-        pcall(mouse1click)
-    else
-        local vp = workspace.CurrentCamera.ViewportSize
-        local inset = GuiService:GetGuiInset()
-        local x, y = vp.X / 2, vp.Y / 2 + inset.Y / 2
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-        task.wait()
-        VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-    end
-end
-
--- Continuous aim (when not DirectShot)
-RunService:BindToRenderStep("CW_Aim", Enum.RenderPriority.Camera.Value + 2, function()
-    if not (Config.AutoHunt and Config.AutoAim) or Config.DirectShot then return end
-    local c, _, hrp = getChar()
-    if not c or not hrp or not zoneUnder(hrp.Position) then return end
-    local model = pickTarget()
-    local cam = workspace.CurrentCamera
-    if not model or not cam then return end
-    local pos = targetPos(model)
-    if not pos then return end
-    cam.CFrame = CFrame.lookAt(cam.CFrame.Position, pos)
-end)
-
--- Shoot loop (correct HerdId remote)
-local lastFire = 0
-task.spawn(function()
-    while Running do
-        task.wait(0.05)
-        if not (Config.AutoHunt and Config.AutoShoot) then continue end
-        local gap = shotCooldown + 0.05 + (Config.ExtraDelay or 0) / 10
-        if os.clock() - lastFire < gap then continue end
-
-        local c, _, hrp = getChar()
-        if not c or not hrp then continue end
-
-        if ShotCutscene_m and ShotCutscene_m.isPlaying then
-            local ok, playing = pcall(ShotCutscene_m.isPlaying)
-            if ok and playing then continue end
+        for _, direction in directions do
+            pcall(origDischarge, BulletController, weaponId, eyePos, direction, validMuzzle)
         end
 
-        if Config.DirectShot then
-            if not HerdShoot or not zoneUnder(hrp.Position) then continue end
-            local best = bestOf(evalAnimals(false))
-            if best then
-                local id = best.model:GetAttribute("HerdId")
-                if id ~= nil then
-                    lastFire = os.clock()
-                    shotAt[best.model] = lastFire
-                    Stats.target = best.model.Name
-                    Stats.targetTier = animalTierOf(best.model.Name)
-                    Stats.shots += 1
-                    if Config.SendShotFx and ShotFx then
-                        pcall(function() ShotFx:FireServer(best.pos) end)
-                    end
-                    pcall(function() HerdShoot:FireServer(id) end)
-                end
-            else
-                Stats.target = nil
-                Stats.targetTier = "?"
-            end
-        else
-            -- Aim + click mode
-            local model = crosshairAnimal()
-            local cam = workspace.CurrentCamera
-            if model and cam then
-                local ok, pv = pcall(function() return model:GetPivot() end)
-                if ok and pv and canShootZ(pv.Position.Z) and passesFilter(model.Name) then
-                    lastFire = os.clock()
-                    shotAt[model] = lastFire
-                    Stats.target = model.Name
-                    Stats.targetTier = animalTierOf(model.Name)
-                    Stats.shots += 1
-                    clickShoot()
-                end
-            end
-        end
+        lockedActive = false
+        rageShotDepth -= 1
     end
 end)
 
-local function enterZone(z)
-    local c, hum, hrp = getChar()
-    if not c or not hum or not hrp then return end
-    local pos = zoneTop(z) + Vector3.new(0, hum.HipHeight + hrp.Size.Y / 2 + 0.5, 0)
-    c:PivotTo(CFrame.lookAt(pos, pos + zoneFacing(z)))
-    hrp.AssemblyLinearVelocity = Vector3.zero
-end
+local window = Rayfield:CreateWindow({
+    name = "TTK",
+    sidebarLayout = true,
+    theme = "cobalt",
+})
 
-local function leaveZones()
-    local c, _, hrp = getChar()
-    if not c or not hrp then return end
-    c:PivotTo(c:GetPivot() + Vector3.new(0, zoneHeight() + 30, 0))
-    hrp.AssemblyLinearVelocity = Vector3.zero
-end
+local mainTab = window:CreateTab({ name = "Main" })
 
-local function exitScope()
-    if Scope_m and type(Scope_m.exit) == "function" then pcall(Scope_m.exit) end
-end
+mainTab:CreateSection({ name = "Combat" })
 
-local function bestZone()
-    local best = bestOf(evalAnimals(false))
-    if best then return zoneNear(best.pos) end
-    return nil
-end
+mainTab:CreateToggle({
+    name = "Rage Bot",
+    flag = "RageBot",
+    value = Rage.Enabled,
+    callback = function(value)
+        Rage.Enabled = value
+    end,
+})
 
-local function nextInList(cur)
-    local list = zoneList()
-    if #list == 0 then return nil end
-    for i, z in list do
-        if z == cur then return list[i % #list + 1] end
-    end
-    return list[1]
-end
+mainTab:CreateSection({ name = "Visuals" })
 
-local function hasGun()
-    local function isGun(t)
-        return t:IsA("Tool") and t:FindFirstChild("Handle") and t:GetAttribute("GunId")
-    end
-    local char = LocalPlayer.Character
-    if char then
-        for _, t in char:GetChildren() do if isGun(t) then return true end end
-    end
-    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
-    if bp then
-        for _, t in bp:GetChildren() do if isGun(t) then return true end end
-    end
-    return false
-end
+mainTab:CreateToggle({
+    name = "Enable ESP",
+    flag = "EnableESP",
+    value = ESP.Enabled,
+    callback = function(value)
+        ESP.Enabled = value
 
-local lastUseFire = 0
-local function ensureMaxRange()
-    if not (Config.MaxRange and ScopeUse and ScopeCfg) then return false end
-    local attr = ScopeCfg.UseAttribute
-    if type(attr) ~= "string" then return false end
-    local use = LocalPlayer:GetAttribute(attr)
-    if type(use) ~= "number" then use = 1 end
-    if use < 0.999 and os.clock() - lastUseFire > 2 then
-        lastUseFire = os.clock()
-        pcall(function() ScopeUse:FireServer(1) end)
-        return true
-    end
-    return false
-end
+        if not value then
+            for _, overlay in overlays do
+                hideOverlay(overlay)
+            end
 
-local busy = false
-local function switchZone(current)
-    busy = true
-    Stats.state = "switching zone..."
-    exitScope()
-    leaveZones()
-    task.wait(0.4)
-    local c, _, hrp = getChar()
-    if hrp then hrp.AssemblyLinearVelocity = Vector3.zero end
-    local z = bestZone()
-    if not z or z == current then z = nextInList(current) end
-    if ensureMaxRange() then task.wait(0.5) end
-    if z and c then enterZone(z) end
-    task.wait(0.5)
-    busy = false
-end
+            for _, highlight in highlights do
+                highlight.Enabled = false
+            end
+        end
+    end,
+})
 
--- AFK Boost (simple)
-local function tryBoost()
-    if not Config.AutoBoost then return end
-    local gui = PlayerGui:FindFirstChild("AfkStation")
-    if not gui then return end
-    local btn = gui:FindFirstChild("Tap", true)
-    if btn and btn:IsA("GuiButton") and btn.Visible and btn.AbsoluteSize.X > 0 then
+
+local function unloadTTK()
+    if unloaded then return end
+    unloaded = true
+    espRunning = false
+
+    if wsAdded then
         pcall(function()
-            if typeof(firesignal) == "function" then
-                pcall(firesignal, btn.Activated)
-            else
-                VirtualInputManager:SendMouseButtonEvent(
-                    btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2,
-                    btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2,
-                    0, true, game, 1
-                )
-                task.wait(0.05)
-                VirtualInputManager:SendMouseButtonEvent(
-                    btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2,
-                    btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2,
-                    0, false, game, 1
-                )
-            end
+            wsAdded:Disconnect()
         end)
     end
-end
 
-local noTargetSince = nil
-
-local function huntStep()
-    local e = edgeZ()
-    Stats.edge = e and string.format("%.0f", e) or "?"
-
-    if not Config.AutoHunt then
-        Stats.state = "paused"
-        noTargetSince = nil
-        return
-    end
-    if busy then return end
-
-    local c, _, hrp = getChar()
-    if not c then
-        Stats.state = "waiting for character"
-        return
+    if wsRemoved then
+        pcall(function()
+            wsRemoved:Disconnect()
+        end)
     end
 
-    if allTiersSkipped() then
-        Stats.state = "ALL TIERS SKIPPED (Filter tab)"
-        return
+    if hbConn then
+        pcall(function()
+            hbConn:Disconnect()
+        end)
     end
 
-    if LocalPlayer:GetAttribute("AfkTraining") then
-        Stats.state = "AFK training active"
-        return
+    for _, highlight in highlights do
+        pcall(function()
+            highlight:Destroy()
+        end)
+    end
+    highlights = {}
+
+    for _, overlay in overlays do
+        destroyOverlay(overlay)
+    end
+    overlays = {}
+
+    if espGui then
+        pcall(function()
+            espGui:Destroy()
+        end)
     end
 
-    if not hasGun() then
-        Stats.state = "no gun (EQUIP A GUN)"
-        return
-    end
-
-    local inZone = zoneUnder(hrp.Position)
-
-    if Config.AutoZone and not inZone then
-        local z = bestZone() or zoneList()[1]
-        if z then
-            Stats.state = "heading to zone"
-            if ensureMaxRange() then task.wait(0.5) end
-            enterZone(z)
-        else
-            Stats.state = "zone not found"
-        end
-        return
-    end
-
-    local list = evalAnimals(false)
-    if #list > 0 then
-        noTargetSince = nil
-        local b = bestOf(list)
-        Stats.target = b.model.Name
-        Stats.targetTier = animalTierOf(b.model.Name)
-        Stats.state = string.format("zone • %d targets (best: %s)", #list, b.model.Name)
-    else
-        noTargetSince = noTargetSince or os.clock()
-        Stats.state = string.format("zone • empty %.0fs%s",
-            os.clock() - noTargetSince,
-            Stats.skipped > 0 and (" (skip " .. Stats.skipped .. ")") or "")
-        if Config.AutoZone and Config.AutoSwitchZone and os.clock() - noTargetSince >= Config.SwitchAfter then
-            local allow = true
-            if Config.ProtectRare and inZone then
-                -- còn pet top-tier trong HerdView thuộc zone hiện tại thì không chuyển
-                local hv = workspace:FindFirstChild("HerdView")
-                if hv then
-                    local top = {}
-                    for i = 1, math.min(Config.RareTopN or 3, #tierList) do
-                        top[tierList[i].name] = true
-                    end
-                    for _, model in hv:GetChildren() do
-                        if model:IsA("Model") and model:GetAttribute("HerdId") then
-                            local tname = animalTierOf(model.Name)
-                            if top[tname] or special[model.Name] then
-                                local pos = targetPos(model)
-                                if pos and zoneUnder(pos) == inZone then
-                                    allow = false
-                                    Stats.state = "protect rare: " .. model.Name
-                                    break
-                                end
-                            end
-                        end
-                    end
-                end
+    for i = #hookedFns, 1, -1 do
+        local fn = hookedFns[i]
+        if type(restorefunction) == "function" then
+            local shouldRestore = true
+            if type(isfunctionhooked) == "function" then
+                local checkOk, hooked = pcall(isfunctionhooked, fn)
+                shouldRestore = not checkOk or hooked == true
             end
-            if allow then
-                noTargetSince = nil
-                switchZone(inZone)
+            if shouldRestore then
+                pcall(restorefunction, fn)
             end
         end
+
+        hookedFns[i] = nil
+    end
+
+    pcall(function()
+        window:Unload()
+    end)
+
+    table.clear(zombies)
+    table.clear(anchorCache)
+    table.clear(hitZoneCache)
+
+    if environment.TTK_ESP == ESP then
+        environment.TTK_ESP = nil
+    end
+    if environment.TTK_Rage == Rage then
+        environment.TTK_Rage = nil
+    end
+    if environment.__ttk_unload == unloadTTK then
+        environment.__ttk_unload = nil
     end
 end
 
-task.spawn(function()
-    local lastWarn = 0
-    while Running do
-        task.wait(0.35)
-        local ok, err = pcall(huntStep)
-        if not ok and os.clock() - lastWarn > 5 then
-            lastWarn = os.clock()
-            warn("[SKY] huntStep: " .. tostring(err))
-        end
-    end
-end)
-
-task.spawn(function()
-    while Running do
-        if Config.AutoBoost then
-            pcall(tryBoost)
-        end
-        task.wait(math.max(0.4, (Config.BoostDelay or 3) * 0.12))
-    end
-end)
-
--- =====================================================================
--- =====================================================================
--- ======================== UI v2 (CLEAN REBUILD) ======================
--- =====================================================================
-
-local C = {
-	bg     = Color3.fromRGB(16, 18, 26),
-	panel  = Color3.fromRGB(22, 25, 36),
-	card   = Color3.fromRGB(30, 34, 48),
-	stroke = Color3.fromRGB(50, 56, 78),
-	text   = Color3.fromRGB(235, 238, 250),
-	sub    = Color3.fromRGB(140, 148, 170),
-	accent = Color3.fromRGB(80, 160, 255),
-	good   = Color3.fromRGB(60, 200, 140),
-	bad    = Color3.fromRGB(240, 90, 100),
-	warn   = Color3.fromRGB(255, 180, 70),
-	off    = Color3.fromRGB(60, 66, 90),
-}
-
-local FONT = Enum.Font.Gotham
-local FONT_B = Enum.Font.GothamBold
-local FONT_M = Enum.Font.GothamMedium
-
-local function mk(class, props, parent)
-	local o = Instance.new(class)
-	for k, v in pairs(props) do o[k] = v end
-	if parent then o.Parent = parent end
-	return o
-end
-local function corner(o, r) return mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o) end
-local function pad(o, l, r, t, b)
-	return mk("UIPadding", {
-		PaddingLeft = UDim.new(0, l or 8),
-		PaddingRight = UDim.new(0, r or 8),
-		PaddingTop = UDim.new(0, t or 6),
-		PaddingBottom = UDim.new(0, b or 6),
-	}, o)
-end
-local function tw(o, props, t)
-	local tr = TweenService:Create(o, TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props)
-	tr:Play()
-	return tr
-end
-
--- parent safe
-local function getGuiParent()
-	local ok, hui = pcall(function()
-		if gethui then return gethui() end
-		if get_hidden_gui then return get_hidden_gui() end
-	end)
-	if ok and hui then return hui end
-	local cg = game:GetService("CoreGui")
-	local ok2 = pcall(function()
-		local t = Instance.new("Folder"); t.Parent = cg; t:Destroy()
-	end)
-	if ok2 then return cg end
-	return PlayerGui
-end
-local guiParent = getGuiParent()
-
-local isTouch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
-local WIN_W = isTouch and 260 or 280
-local WIN_H = isTouch and 320 or 360
-
-local Gui = mk("ScreenGui", {
-	Name = "CW_Menu",
-	ResetOnSpawn = false,
-	IgnoreGuiInset = true,
-	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-	DisplayOrder = 999,
-}, guiParent)
-_G.CW_Menu = Gui
-
-local ToggleGui = mk("ScreenGui", {
-	Name = "CW_Toggle",
-	ResetOnSpawn = false,
-	IgnoreGuiInset = true,
-	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-	DisplayOrder = 1000,
-}, guiParent)
-
--- MAIN WINDOW
-local Main = mk("Frame", {
-	Name = "Main",
-	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.fromScale(0.5, 0.5),
-	Size = UDim2.fromOffset(WIN_W, WIN_H),
-	BackgroundColor3 = C.bg,
-	BorderSizePixel = 0,
-	Visible = false,
-}, Gui)
-corner(Main, 12)
-mk("UIStroke", { Color = C.stroke, Thickness = 1 }, Main)
-
--- HEADER
-local Header = mk("Frame", {
-	Size = UDim2.new(1, 0, 0, 40),
-	BackgroundColor3 = C.panel,
-	BorderSizePixel = 0,
-}, Main)
-
-local StatusDot = mk("Frame", {
-	Size = UDim2.fromOffset(8, 8),
-	Position = UDim2.fromOffset(12, 16),
-	BackgroundColor3 = C.off,
-	BorderSizePixel = 0,
-}, Header)
-corner(StatusDot, 4)
-
-mk("TextLabel", {
-	Size = UDim2.new(1, -100, 0, 18),
-	Position = UDim2.fromOffset(26, 4),
-	BackgroundTransparency = 1,
-	Text = "SKY HUB",
-	TextColor3 = C.text,
-	Font = FONT_B,
-	TextSize = 14,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, Header)
-
-mk("TextLabel", {
-	Size = UDim2.new(1, -100, 0, 14),
-	Position = UDim2.fromOffset(26, 22),
-	BackgroundTransparency = 1,
-	Text = VERSION .. "  |  LUCAC",
-	TextColor3 = C.accent,
-	Font = FONT_M,
-	TextSize = 10,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, Header)
-
-local function makeHeaderBtn(txt, x)
-	local b = mk("TextButton", {
-		Size = UDim2.fromOffset(26, 26),
-		Position = UDim2.new(1, x, 0.5, -13),
-		BackgroundColor3 = C.card,
-		BorderSizePixel = 0,
-		Text = txt,
-		TextColor3 = C.text,
-		Font = FONT_B,
-		TextSize = 14,
-		AutoButtonColor = false,
-	}, Header)
-	corner(b, 6)
-	return b
-end
-local CloseBtn = makeHeaderBtn("X", -32)
-local MinBtn = makeHeaderBtn("-", -62)
-
--- TABS
-local TabBar = mk("Frame", {
-	Position = UDim2.fromOffset(0, 40),
-	Size = UDim2.new(1, 0, 0, 32),
-	BackgroundColor3 = C.panel,
-	BorderSizePixel = 0,
-}, Main)
-mk("Frame", {
-	Size = UDim2.new(1, 0, 0, 1),
-	Position = UDim2.new(0, 0, 1, -1),
-	BackgroundColor3 = C.stroke,
-	BorderSizePixel = 0,
-}, TabBar)
-
-local tabNames = { "Hunt", "Filter", "Info", "Set" }
-local tabBtns = {}
-local pages = {}
-local curTab = 0
-
-local Indicator = mk("Frame", {
-	Size = UDim2.new(0.25, -8, 0, 2),
-	Position = UDim2.new(0, 4, 1, -2),
-	BackgroundColor3 = C.accent,
-	BorderSizePixel = 0,
-}, TabBar)
-
--- CONTENT AREA
-local Content = mk("Frame", {
-	Position = UDim2.fromOffset(0, 72),
-	Size = UDim2.new(1, 0, 1, -72),
-	BackgroundTransparency = 1,
-	ClipsDescendants = true,
-}, Main)
-
-local function makePage()
-	local sf = mk("ScrollingFrame", {
-		Size = UDim2.fromScale(1, 1),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		ScrollBarThickness = 3,
-		ScrollBarImageColor3 = C.stroke,
-		CanvasSize = UDim2.new(0, 0, 0, 0),
-		AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		ScrollingDirection = Enum.ScrollingDirection.Y,
-		Visible = false,
-	}, Content)
-	mk("UIListLayout", {
-		Padding = UDim.new(0, 6),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-		FillDirection = Enum.FillDirection.Vertical,
-	}, sf)
-	pad(sf, 8, 8, 8, 10)
-	return sf
-end
-
-for i, name in ipairs(tabNames) do
-	pages[i] = makePage()
-	local b = mk("TextButton", {
-		Size = UDim2.new(0.25, 0, 1, 0),
-		Position = UDim2.new((i - 1) * 0.25, 0, 0, 0),
-		BackgroundTransparency = 1,
-		Text = name,
-		TextColor3 = C.sub,
-		Font = FONT_M,
-		TextSize = 12,
-		AutoButtonColor = false,
-	}, TabBar)
-	tabBtns[i] = b
-end
-
-local function selectTab(i)
-	if curTab == i then return end
-	curTab = i
-	for k, p in ipairs(pages) do
-		p.Visible = (k == i)
-		tabBtns[k].TextColor3 = (k == i) and C.text or C.sub
-	end
-	Indicator.Position = UDim2.new((i - 1) * 0.25, 4, 1, -2)
-end
-
-for i, b in ipairs(tabBtns) do
-	b.MouseButton1Click:Connect(function() selectTab(i) end)
-end
-
--- ===== UI helpers =====
-local ui = {}
-local order = 0
-local function nextOrder()
-	order += 1
-	return order
-end
-
-local function addSection(parent, title)
-	local f = mk("Frame", {
-		Size = UDim2.new(1, 0, 0, 0),
-		AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundColor3 = C.card,
-		BorderSizePixel = 0,
-		LayoutOrder = nextOrder(),
-	}, parent)
-	corner(f, 8)
-	pad(f, 8, 8, 6, 6)
-	mk("UIListLayout", {
-		Padding = UDim.new(0, 4),
-		SortOrder = Enum.SortOrder.LayoutOrder,
-		FillDirection = Enum.FillDirection.Vertical,
-	}, f)
-	if title then
-		mk("TextLabel", {
-			Size = UDim2.new(1, 0, 0, 16),
-			BackgroundTransparency = 1,
-			Text = title,
-			TextColor3 = C.sub,
-			Font = FONT_M,
-			TextSize = 10,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			LayoutOrder = nextOrder(),
-		}, f)
-	end
-	return f
-end
-
-local function addToggle(parent, label, key, default)
-	if Config[key] == nil then Config[key] = default end
-	local row = mk("Frame", {
-		Size = UDim2.new(1, 0, 0, 32),
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, parent)
-
-	mk("TextLabel", {
-		Size = UDim2.new(1, -50, 1, 0),
-		BackgroundTransparency = 1,
-		Text = label,
-		TextColor3 = C.text,
-		Font = FONT_M,
-		TextSize = 12,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextYAlignment = Enum.TextYAlignment.Center,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-	}, row)
-
-	local track = mk("Frame", {
-		Size = UDim2.fromOffset(40, 22),
-		Position = UDim2.new(1, -40, 0.5, -11),
-		BackgroundColor3 = Config[key] and C.accent or C.off,
-		BorderSizePixel = 0,
-	}, row)
-	corner(track, 11)
-
-	local knob = mk("Frame", {
-		Size = UDim2.fromOffset(16, 16),
-		Position = UDim2.fromOffset(Config[key] and 21 or 3, 3),
-		BackgroundColor3 = Color3.new(1, 1, 1),
-		BorderSizePixel = 0,
-	}, track)
-	corner(knob, 8)
-
-	local btn = mk("TextButton", {
-		Size = UDim2.fromScale(1, 1),
-		BackgroundTransparency = 1,
-		Text = "",
-		AutoButtonColor = false,
-	}, row)
-
-	local function apply(on)
-		Config[key] = on
-		track.BackgroundColor3 = on and C.accent or C.off
-		knob.Position = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3)
-	end
-	btn.MouseButton1Click:Connect(function()
-		apply(not Config[key])
-	end)
-	apply(Config[key])
-end
-
-local function addSlider(parent, label, key, minV, maxV, step)
-	local box = mk("Frame", {
-		Size = UDim2.new(1, 0, 0, 44),
-		BackgroundTransparency = 1,
-		LayoutOrder = nextOrder(),
-	}, parent)
-
-	local lab = mk("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 16),
-		BackgroundTransparency = 1,
-		Text = label .. ": " .. tostring(Config[key]),
-		TextColor3 = C.text,
-		Font = FONT_M,
-		TextSize = 12,
-		TextXAlignment = Enum.TextXAlignment.Left,
-	}, box)
-
-	local bar = mk("TextButton", {
-		Size = UDim2.new(1, 0, 0, 12),
-		Position = UDim2.fromOffset(0, 24),
-		BackgroundColor3 = C.off,
-		BorderSizePixel = 0,
-		Text = "",
-		AutoButtonColor = false,
-	}, box)
-	corner(bar, 6)
-
-	local fill = mk("Frame", {
-		Size = UDim2.new(math.clamp((Config[key] - minV) / (maxV - minV), 0, 1), 0, 1, 0),
-		BackgroundColor3 = C.accent,
-		BorderSizePixel = 0,
-	}, bar)
-	corner(fill, 6)
-
-	local dragging = false
-	local function update(x)
-		local rel = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
-		local val = minV + rel * (maxV - minV)
-		if step then val = math.floor(val / step + 0.5) * step end
-		val = math.clamp(val, minV, maxV)
-		Config[key] = val
-		fill.Size = UDim2.new(rel, 0, 1, 0)
-		lab.Text = label .. ": " .. tostring(val)
-	end
-	bar.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			update(i.Position.X)
-		end
-	end)
-	track(UserInputService.InputChanged:Connect(function(i)
-		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			update(i.Position.X)
-		end
-	end))
-	track(UserInputService.InputEnded:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end))
-end
-
-local function addLabel(parent, text, bold)
-	return mk("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 18),
-		BackgroundTransparency = 1,
-		Text = text,
-		TextColor3 = bold and C.text or C.sub,
-		Font = bold and FONT_B or FONT,
-		TextSize = bold and 13 or 11,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-		LayoutOrder = nextOrder(),
-	}, parent)
-end
-
--- ========== PAGE HUNT ==========
-do
-	local p = pages[1]
-	local st = addSection(p, "STATUS")
-	ui.stateLbl = addLabel(st, "idle", true)
-	ui.targetLbl = addLabel(st, "Target: —", false)
-
-	local opts = addSection(p, "OPTIONS")
-	addToggle(opts, "Auto Hunt", "AutoHunt", false)
-	addToggle(opts, "Auto Zone", "AutoZone", true)
-	addToggle(opts, "Auto Shoot", "AutoShoot", true)
-	addToggle(opts, "Direct Shot", "DirectShot", true)
-	addToggle(opts, "Prefer Best", "PreferBest", true)
-	addToggle(opts, "Auto Aim", "AutoAim", true)
-	addToggle(opts, "Max Range", "MaxRange", true)
-end
-
--- ========== PAGE FILTER ==========
-do
-	local p = pages[2]
-	local f = addSection(p, "FILTER")
-	addToggle(f, "Skip Special", "SkipSpecial", false)
-	addToggle(f, "Skip Unknown Tier", "SkipUnknownTier", false)
-
-	local tiers = addSection(p, "SKIP TIERS")
-	for _, t in ipairs(tierList) do
-		local row = mk("Frame", {
-			Size = UDim2.new(1, 0, 0, 28),
-			BackgroundTransparency = 1,
-			LayoutOrder = nextOrder(),
-		}, tiers)
-		local dot = mk("Frame", {
-			Size = UDim2.fromOffset(8, 8),
-			Position = UDim2.fromOffset(0, 10),
-			BackgroundColor3 = Color3.fromRGB(100, 140, 255),
-			BorderSizePixel = 0,
-		}, row)
-		corner(dot, 4)
-		mk("TextLabel", {
-			Size = UDim2.new(1, -50, 1, 0),
-			Position = UDim2.fromOffset(14, 0),
-			BackgroundTransparency = 1,
-			Text = t.name,
-			TextColor3 = C.text,
-			Font = FONT_M,
-			TextSize = 12,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextYAlignment = Enum.TextYAlignment.Center,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-		}, row)
-		local track = mk("Frame", {
-			Size = UDim2.fromOffset(36, 20),
-			Position = UDim2.new(1, -36, 0.5, -10),
-			BackgroundColor3 = C.off,
-			BorderSizePixel = 0,
-		}, row)
-		corner(track, 10)
-		local knob = mk("Frame", {
-			Size = UDim2.fromOffset(14, 14),
-			Position = UDim2.fromOffset(3, 3),
-			BackgroundColor3 = Color3.new(1, 1, 1),
-			BorderSizePixel = 0,
-		}, track)
-		corner(knob, 7)
-		local btn = mk("TextButton", {
-			Size = UDim2.fromScale(1, 1),
-			BackgroundTransparency = 1,
-			Text = "",
-			AutoButtonColor = false,
-		}, row)
-		btn.MouseButton1Click:Connect(function()
-			local on = not Config.SkipTiers[t.name]
-			Config.SkipTiers[t.name] = on or nil
-			track.BackgroundColor3 = on and C.bad or C.off
-			knob.Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3)
-		end)
-	end
-end
-
--- ========== PAGE INFO ==========
-do
-	local p = pages[3]
-	local s = addSection(p, "STATS")
-	ui.killsLbl = addLabel(s, "Catches: 0", true)
-	ui.lastLbl = addLabel(s, "Last: —", false)
-
-	local h = addSection(p, "RECENT")
-	ui.histEmpty = addLabel(h, "No catches yet", false)
-	ui.histRows = {}
-	for i = 1, 6 do
-		local row = mk("TextLabel", {
-			Size = UDim2.new(1, 0, 0, 18),
-			BackgroundTransparency = 1,
-			Text = "",
-			TextColor3 = C.sub,
-			Font = FONT,
-			TextSize = 11,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-			Visible = false,
-			LayoutOrder = nextOrder(),
-		}, h)
-		ui.histRows[i] = row
-	end
-end
-
--- ========== PAGE SETTINGS ==========
-do
-	local p = pages[4]
-	local a = addSection(p, "ANIMATION")
-	addToggle(a, "No Animation", "NoAnimation", true)
-	addToggle(a, "Skip Intro", "SkipIntro", true)
-	addToggle(a, "Send Shot FX", "SendShotFx", true)
-
-	local z = addSection(p, "ZONE")
-	addToggle(z, "Auto Switch Zone", "AutoSwitchZone", true)
-	addToggle(z, "Protect Rare Pet", "ProtectRare", true)
-	addSlider(z, "Switch After (s)", "SwitchAfter", 3, 30, 1)
-	addSlider(z, "Rare Top N", "RareTopN", 1, 6, 1)
-
-	local s = addSection(p, "SHOOT")
-	addSlider(s, "Max Angle", "MaxAngle", 20, 120, 5)
-	addSlider(s, "Extra Delay", "ExtraDelay", 0, 20, 1)
-
-	local b = addSection(p, "BOOST")
-	addToggle(b, "Auto Boost", "AutoBoost", false)
-	addSlider(b, "Boost Delay", "BoostDelay", 1, 15, 1)
-
-	local u = addSection(p, nil)
-	local unloadBtn = mk("TextButton", {
-		Size = UDim2.new(1, 0, 0, 32),
-		BackgroundColor3 = Color3.fromRGB(70, 30, 35),
-		BorderSizePixel = 0,
-		Text = "Unload Script",
-		TextColor3 = C.text,
-		Font = FONT_M,
-		TextSize = 12,
-		AutoButtonColor = false,
-		LayoutOrder = nextOrder(),
-	}, u)
-	corner(unloadBtn, 8)
-	unloadBtn.MouseButton1Click:Connect(function()
-		if env.CW_Unload then env.CW_Unload() end
-	end)
-end
-
--- Toast
-local Toast = mk("TextLabel", {
-	AnchorPoint = Vector2.new(0.5, 0),
-	Position = UDim2.new(0.5, 0, 0, -50),
-	Size = UDim2.fromOffset(0, 30),
-	AutomaticSize = Enum.AutomaticSize.X,
-	BackgroundColor3 = C.panel,
-	BorderSizePixel = 0,
-	Text = "",
-	TextColor3 = C.text,
-	Font = FONT_M,
-	TextSize = 12,
-	Visible = false,
-	ZIndex = 50,
-}, ToggleGui)
-corner(Toast, 8)
-mk("UIStroke", { Color = C.accent, Thickness = 1 }, Toast)
-pad(Toast, 12, 12, 0, 0)
-
-local toastId = 0
-local function notify(msg)
-	toastId += 1
-	local id = toastId
-	Toast.Text = msg
-	Toast.Visible = true
-	Toast.Position = UDim2.new(0.5, 0, 0, -50)
-	tw(Toast, { Position = UDim2.new(0.5, 0, 0, 16) }, 0.25)
-	task.delay(1.8, function()
-		if id ~= toastId then return end
-		tw(Toast, { Position = UDim2.new(0.5, 0, 0, -50) }, 0.2)
-		task.delay(0.25, function() if id == toastId then Toast.Visible = false end end)
-	end)
-end
-
--- Floating button
-local ToggleBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(40, 40),
-	Position = UDim2.new(0, 10, 0.45, 0),
-	BackgroundColor3 = C.panel,
-	BorderSizePixel = 0,
-	Text = "SKY",
-	TextColor3 = C.text,
-	Font = FONT_B,
-	TextSize = 11,
-	AutoButtonColor = false,
-}, ToggleGui)
-corner(ToggleBtn, 20)
-mk("UIStroke", { Color = C.stroke, Thickness = 2 }, ToggleBtn)
-
--- Menu open/close
-local menuOpen = false
-local function setMenu(on)
-	menuOpen = on
-	Main.Visible = on
-end
-ToggleBtn.MouseButton1Click:Connect(function() setMenu(not menuOpen) end)
-CloseBtn.MouseButton1Click:Connect(function() setMenu(false) end)
-
-local minimized = false
-MinBtn.MouseButton1Click:Connect(function()
-	minimized = not minimized
-	Main.Size = UDim2.fromOffset(WIN_W, minimized and 40 or WIN_H)
-	MinBtn.Text = minimized and "+" or "-"
-end)
-
--- Drag
-do
-	local dragging, startIn, startPos
-	Header.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			startIn = i.Position
-			startPos = Main.Position
-		end
-	end)
-	track(UserInputService.InputChanged:Connect(function(i)
-		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			local d = i.Position - startIn
-			Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-		end
-	end))
-	track(UserInputService.InputEnded:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
-		end
-	end))
-end
-
-track(UserInputService.InputBegan:Connect(function(i, gpe)
-	if gpe then return end
-	if i.KeyCode == Enum.KeyCode.RightShift then
-		setMenu(not menuOpen)
-	end
-end))
-
--- Status colors
-local function statusColor()
-	if not Config.AutoHunt then return C.off end
-	local s = Stats.state or ""
-	if s:find("protect") or s:find("targets") or s:find("hunting") then return C.good end
-	if s:find("no gun") or s:find("character") then return C.bad end
-	if s:find("empty") or s:find("no target") then return C.warn end
-	return C.accent
-end
-
-local function tierColor(name)
-	return C.accent
-end
-
-local function refreshUI()
-	local col = statusColor()
-	StatusDot.BackgroundColor3 = col
-	ui.stateLbl.Text = Stats.state or "idle"
-	ui.stateLbl.TextColor3 = col
-	if Stats.target and Stats.target ~= "" and Stats.target ~= "-" then
-		ui.targetLbl.Text = "Target: " .. tostring(Stats.target) .. " [" .. tostring(Stats.targetTier or "?") .. "]"
-	else
-		ui.targetLbl.Text = "Target: —"
-	end
-	ui.killsLbl.Text = "Catches: " .. tostring(Stats.kills or 0)
-	ui.lastLbl.Text = "Last: " .. (Stats.last ~= "" and Stats.last or "—")
-
-	local h = Stats.history or {}
-	ui.histEmpty.Visible = #h == 0
-	for i, row in ipairs(ui.histRows) do
-		local e = h[i]
-		if e then
-			row.Visible = true
-			row.Text = (e.special and "★ " or "") .. e.name .. "  ·  " .. e.tier
-		else
-			row.Visible = false
-		end
-	end
-end
-
-task.spawn(function()
-	while Running do
-		pcall(refreshUI)
-		task.wait(0.25)
-	end
-end)
-
-track(RunService.RenderStepped:Connect(function()
-	if Config.AutoHunt then
-		local p = 0.5 + 0.5 * math.sin(os.clock() * 4)
-		StatusDot.BackgroundTransparency = 0.35 * p
-	else
-		StatusDot.BackgroundTransparency = 0
-	end
-end))
-
-Stats.onKill = function(e)
-	local top = {}
-	for i = 1, math.min(2, #tierList) do
-		top[tierList[i].name] = true
-	end
-	if e.special or top[e.tier] then
-		notify("★ " .. e.tier .. "  " .. e.name)
-	end
-end
-
--- UNLOAD
-env.CW_Unload = function()
-	Running = false
-	Stats.onKill = nil
-	for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
-	table.clear(Conns)
-	pcall(function() RunService:UnbindFromRenderStep("CW_Aim") end)
-	for _, h in ipairs(Hooks) do
-		if Orig[h.id] ~= nil then pcall(function() h.tbl[h.key] = Orig[h.id] end) end
-	end
-	pcall(function() applyZoneTiming(false) end)
-	pcall(function() Gui:Destroy() end)
-	pcall(function() ToggleGui:Destroy() end)
-end
-
-track(LocalPlayer.CharacterAdded:Connect(function()
-	task.defer(function()
-		if Gui and Gui.Parent == nil then Gui.Parent = guiParent end
-		if ToggleGui and ToggleGui.Parent == nil then ToggleGui.Parent = guiParent end
-	end)
-end))
-
--- START
-selectTab(1)
-setMenu(true)
-task.delay(0.4, function()
-	notify("SKY HUB " .. VERSION .. "  |  LUCAC")
-	if #missing > 0 then
-		task.delay(1.8, function()
-			notify("Missing: " .. table.concat(missing, ", "))
-		end)
-	end
-end)
+environment.__ttk_unload = unloadTTK
