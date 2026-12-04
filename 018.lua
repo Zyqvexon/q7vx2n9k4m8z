@@ -1260,7 +1260,7 @@ local hbConn = RunService.Heartbeat:Connect(function()
 end)
 
 local window = Rayfield:CreateWindow({
-    name = "TTK",
+    name = "TTK Testing [INFECTED]",
     sidebarLayout = true,
     theme = "cobalt",
 })
@@ -1277,8 +1277,6 @@ mainTab:CreateToggle({
         Rage.Enabled = value
     end,
 })
-
-mainTab:CreateSection({ name = "Visuals" })
 
 mainTab:CreateToggle({
     name = "Enable ESP",
