@@ -1,17 +1,3 @@
-local PlaceId = 73547227876007
-
-if game.PlaceId ~= PlaceId then
-    if type(getgenv) == "function" then
-        local env = getgenv()
-        if type(env.__HPHubStop) == "function" then
-            pcall(env.__HPHubStop)
-            env.__HPHubStop = nil
-        end
-    end
-    warn(("[Avellé] Wrong game. This hub only runs on PlaceId %d (current: %d)."):format(PlaceId, game.PlaceId))
-    return
-end
-
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService        = game:GetService("RunService")
@@ -663,8 +649,8 @@ local noClipConn = RunService.Stepped:Connect(function()
 end)
 
 local Window = Rayfield:CreateWindow({
-    name = "Avellé",
-    subtitle = "HalfPunch",
+    name = "HALF PUNCH",
+    subtitle = "by Ovei",
     sidebarLayout = true,
     theme = "cobalt",
 })
