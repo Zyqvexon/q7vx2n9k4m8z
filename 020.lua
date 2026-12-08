@@ -1,180 +1,163 @@
-local URL = "https://raw.githubusercontent.com/Zyqvexon/q7vx2n9k4m8z/refs/heads/main/020.lua"
 
-local function log(message)
-    print("[SFA DEBUG] " .. tostring(message))
-end
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
-local function fail(message)
-    warn("[SFA DEBUG] " .. tostring(message))
-end
+local Window = Rayfield:CreateWindow({
+    name = "Catch a Sandworm",
+    subtitle = "by Ovei",
+    sidebarLayout = true,
+})
 
-local function replaceOnce(source, oldText, newText, label)
-    local first, last = string.find(source, oldText, 1, true)
-    if not first then
-        return nil, "Could not find patch target: " .. label
+local MainTab = Window:CreateTab({
+    name = "Main",
+    icon = "house",
+})
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+
+local LOOP_DELAY = 0.25
+local Enabled = {}
+local Running = {}
+
+local function getActionRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local action = remotes and remotes:FindFirstChild("Action")
+
+    if action and action:IsA("RemoteEvent") then
+        return action
     end
 
-    return string.sub(source, 1, first - 1)
-        .. newText
-        .. string.sub(source, last + 1)
+    return nil
 end
 
-log("Starting loader")
-log("Current PlaceId: " .. tostring(game.PlaceId))
+local function getBonusTapButton()
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local hud = playerGui and playerGui:FindFirstChild("Hud")
+    local bonus = hud and hud:FindFirstChild("Bonus")
 
-if type(loadstring) ~= "function" then
-    fail("loadstring is unavailable in this executor")
-    return
+    return bonus and bonus:FindFirstChild("Tap")
 end
 
-log("Downloading full script")
-local downloadOk, source = pcall(function()
-    return game:HttpGet(URL)
-end)
-
-if not downloadOk then
-    fail("Download failed: " .. tostring(source))
-    return
-end
-
-if type(source) ~= "string" or source == "" then
-    fail("Downloaded source is empty or invalid")
-    return
-end
-
-source = source:gsub("\r\n", "\n")
-log("Download complete: " .. tostring(#source) .. " characters")
-
-local patches = {
-    {
-        "PlaceId field",
-        "    PlaceId = 134649509355224,\n",
-        ""
-    },
-    {
-        "IsCorrectPlace function",
-        [[function AutoTapX2.IsCorrectPlace(placeId)
-    return (tonumber(placeId) or game.PlaceId) == AutoTapX2.PlaceId
-end
-]],
-        ""
-    },
-    {
-        "PlaceId check inside Attach",
-        [[    if not AutoTapX2.IsCorrectPlace(ctx.placeId) then
-        return nil, "Wrong game place. Expected PlaceId " .. tostring(AutoTapX2.PlaceId)
-    end
-]],
-        ""
-    },
-    {
-        "Attach start diagnostic",
-        [[function AutoTapX2.Attach(ctx)
-    ctx = type(ctx) == "table" and ctx or {}
-]],
-        [[function AutoTapX2.Attach(ctx)
-    ctx = type(ctx) == "table" and ctx or {}
-    __SFA_DEBUG("Attach started")
-]]
-    },
-    {
-        "Rayfield load diagnostic",
-        [[        local ok, library = pcall(function()
-            return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
-        end)
-]],
-        [[        __SFA_DEBUG("Loading Rayfield library")
-        local ok, library = pcall(function()
-            return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
-        end)
-]]
-    },
-    {
-        "Rayfield loaded diagnostic",
-        [[        Rayfield = library
+local function fireGuiButton(button)
+    if not button then
+        return false
     end
 
-    local window = Rayfield:CreateWindow({]],
-        [[        Rayfield = library
-        __SFA_DEBUG("Rayfield library loaded")
-    end
+    return pcall(function()
+        if type(firesignal) == "function" then
+            if button:IsA("GuiButton") then
+                for _, signalName in ipairs({
+                    "Activated",
+                    "MouseButton1Click",
+                    "MouseButton1Down"
+                }) do
+                    local signal = button[signalName]
 
-    __SFA_DEBUG("Creating Rayfield window")
-    local window = Rayfield:CreateWindow({]]
-    },
-    {
-        "Window created diagnostic",
-        [[    })
-
-    local mainTab = window:CreateTab("Main")]],
-        [[    })
-    __SFA_DEBUG("Rayfield window created")
-
-    local mainTab = window:CreateTab("Main")]]
-    },
-    {
-        "Protected final Attach call",
-        [[local attached, attachError = AutoTapX2.Attach()
-if not attached then
-    warn("Snipe For Animal: " .. tostring(attachError))
+                    if signal then
+                        pcall(firesignal, signal)
+                    end
+                end
+            end
+        elseif button:IsA("GuiButton") then
+            button:Activate()
+        end
+    end)
 end
 
-return AutoTapX2]],
-        [[local attachOk, attached, attachError = pcall(AutoTapX2.Attach)
+local function runLoop(name, state, callback)
+    Enabled[name] = state
 
-if not attachOk then
-    warn("[SFA DEBUG] Attach crashed: " .. tostring(attached))
-elseif not attached then
-    warn("[SFA DEBUG] Attach failed: " .. tostring(attachError))
-else
-    __SFA_DEBUG("UI attached successfully")
-end
-
-return AutoTapX2]]
-    }
-}
-
-for _, patch in ipairs(patches) do
-    local updated, err = replaceOnce(source, patch[2], patch[3], patch[1])
-    if not updated then
-        fail(err)
-        fail("No code was executed because the downloaded file did not match the expected version")
+    if not state or Running[name] then
         return
     end
-    source = updated
-    log("Patched: " .. patch[1])
+
+    Running[name] = true
+
+    task.spawn(function()
+        while Enabled[name] do
+            pcall(callback)
+            task.wait(LOOP_DELAY)
+        end
+
+        Running[name] = false
+    end)
 end
 
-local debugHeader = [[
-local function __SFA_DEBUG(message)
-    print("[SFA DEBUG] " .. tostring(message))
-end
-__SFA_DEBUG("Script body entered")
-__SFA_DEBUG("PlaceId guard removed; current PlaceId=" .. tostring(game.PlaceId))
-]]
+local function instantWorm()
+    local remote = getActionRemote()
 
-source = debugHeader .. source
-log("All patches applied")
-log("Compiling script")
-
-local compileOk, chunk, compileError = pcall(loadstring, source)
-if not compileOk then
-    fail("Compiler call failed: " .. tostring(chunk))
-    return
+    if remote then
+        remote:FireServer("Land", math.huge, false, 1)
+    end
 end
 
-if type(chunk) ~= "function" then
-    fail("Compilation failed: " .. tostring(compileError or chunk))
-    return
+local function equipBest()
+    local remote = getActionRemote()
+
+    if remote then
+        remote:FireServer("EquipBest")
+    end
 end
 
-log("Compilation successful")
-log("Executing full script")
+local function upgradeAll()
+    local remote = getActionRemote()
 
-local executeOk, result = pcall(chunk)
-if not executeOk then
-    fail("Runtime error: " .. tostring(result))
-    return
+    if remote then
+        remote:FireServer("UpgradeRack")
+        remote:FireServer("UpgradePen")
+    end
 end
 
-log("Script execution returned successfully")
+local function trainBonus()
+    fireGuiButton(getBonusTapButton())
+end
+
+MainTab:CreateSection({
+    name = "Sandworm",
+})
+
+MainTab:CreateToggle({
+    name = "Instant Worm",
+    flag = "InstantWormToggle",
+    value = false,
+    callback = function(value)
+        runLoop("InstantWorm", value, instantWorm)
+    end,
+})
+
+MainTab:CreateSection({
+    name = "Equipment & Upgrades",
+})
+
+MainTab:CreateToggle({
+    name = "Equip Best",
+    flag = "EquipBestToggle",
+    value = false,
+    callback = function(value)
+        runLoop("EquipBest", value, equipBest)
+    end,
+})
+
+MainTab:CreateToggle({
+    name = "Upgrade All",
+    flag = "UpgradeAllToggle",
+    value = false,
+    callback = function(value)
+        runLoop("UpgradeAll", value, upgradeAll)
+    end,
+})
+
+MainTab:CreateSection({
+    name = "Bonus",
+})
+
+MainTab:CreateToggle({
+    name = "Train Bonus",
+    flag = "TrainBonusToggle",
+    value = false,
+    callback = function(value)
+        runLoop("TrainBonus", value, trainBonus)
+    end,
+})
