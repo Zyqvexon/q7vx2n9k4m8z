@@ -481,9 +481,9 @@ local function SetAutoUpgradePriority(value)
     end
 end
 local AutoPlacementRunning = false
-local SelectedPlacementUnit = nil
+local SelectedPlacementUnits = {}
 
-local function GetLoadoutUnitIds()
+local function GetLoadoutUnitIds(selectedOnly)
     if type(State.ownedLoadout) ~= "function" then
         return {}, "ownedLoadout helper is unavailable"
     end
@@ -503,7 +503,8 @@ local function GetLoadoutUnitIds()
             id = entry.id or entry.unit or entry.tower or entry[1]
         end
 
-        if type(id) == "string" and Towers[id] and (not SelectedPlacementUnit or id == SelectedPlacementUnit) then
+        if type(id) == "string" and Towers[id]
+            and (not selectedOnly or SelectedPlacementUnits[id]) then
             table.insert(ids, id)
         end
     end
@@ -607,7 +608,7 @@ local function AutoPlaceEquippedUnits()
         return
     end
 
-    local unitIds, loadoutError = GetLoadoutUnitIds()
+    local unitIds, loadoutError = GetLoadoutUnitIds(true)
     if #unitIds == 0 then
         Notify("Auto Place", loadoutError or "No equipped units were found.", "alert-circle")
         return
@@ -709,30 +710,137 @@ local function GetRunKey()
         tostring(G.runMode),
         tostring(G.runMap),
         tostring(G.runAct),
+        tostring(G.runDifficulty),
         tostring(G.runVariant),
-        tostring(G.state)
+        tostring(G.runWeek),
+        tostring(G.runModifier)
     }, "|")
 end
 
-local function ActivateEndButton(buttonName)
-    local button = State[buttonName]
-    if not button then
-        return false, buttonName .. " is unavailable"
+local function GetNextRunStage()
+    local catalog = State.ModeCatalog
+    local modeData = type(catalog) == "table" and catalog[G.runMode]
+    local maps = type(modeData) == "table" and modeData.maps
+    if type(maps) ~= "table" then
+        return nil, nil
     end
 
-    local ok, visible = pcall(function()
-        return button.Visible
-    end)
-
-    if not ok or not visible then
-        return false, buttonName .. " is not visible"
+    for index, mapData in ipairs(maps) do
+        if type(mapData) == "table" and mapData.id == G.runMap then
+            local currentAct = tonumber(G.runAct) or 1
+            local maxActs = tonumber(mapData.acts) or 1
+            if currentAct < maxActs then
+                return mapData, currentAct + 1
+            end
+            local nextMap = maps[index + 1]
+            if nextMap then
+                return nextMap, 1
+            end
+            return nil, nil
+        end
     end
 
-    local activated, err = pcall(function()
-        button:Activate()
-    end)
+    return nil, nil
+end
 
-    return activated, err
+local function GetNativeRunLoadout(isRetry)
+    local isConveyor = false
+    if type(Config.isConveyor) == "function" then
+        local ok, result = pcall(Config.isConveyor, G.runMode, G.runMap)
+        isConveyor = ok and result == true
+    end
+
+    if isRetry and isConveyor then
+        return {}, nil, true
+    end
+
+    if type(State.ownedLoadout) ~= "function" then
+        return nil, "The equipped unit list is unavailable.", isConveyor
+    end
+
+    local ok, loadout = pcall(State.ownedLoadout)
+    if not ok or type(loadout) ~= "table" then
+        return nil, "Could not read the equipped units.", isConveyor
+    end
+
+    return loadout, nil, isConveyor
+end
+
+local function StartNativeRun(loadout, allowEmpty)
+    if type(loadout) ~= "table" then
+        return false, "The run loadout is invalid."
+    end
+
+    if #loadout == 0 and not allowEmpty then
+        if type(State.showMenu) ~= "function" then
+            return false, "The game's menu handler is unavailable."
+        end
+        local shown, showError = pcall(State.showMenu)
+        return shown, showError
+    end
+
+    if type(State.startGame) ~= "function" then
+        return false, "The game's start handler is unavailable."
+    end
+
+    return pcall(State.startGame, loadout, false)
+end
+
+local function RunNextStage()
+    if G.runVariant then
+        return false, "The Next action is unavailable for this run type."
+    end
+
+    if State.squad then
+        if type(State.squadSend) ~= "function" then
+            return false, "The squad vote handler is unavailable."
+        end
+        return pcall(State.squadSend, "vote", "next")
+    end
+
+    local nextMap, nextAct = GetNextRunStage()
+    if not nextMap then
+        return true, "There is no following stage in this mode."
+    end
+
+    local loadout, loadoutError = GetNativeRunLoadout(false)
+    if not loadout then
+        return false, loadoutError
+    end
+
+    if #loadout == 0 then
+        return StartNativeRun(loadout, false)
+    end
+
+    local previousMap = G.runMap
+    local previousAct = G.runAct
+    G.runMap = nextMap.id
+    G.runAct = nextAct
+
+    local started, startError = StartNativeRun(loadout, false)
+    if not started then
+        G.runMap = previousMap
+        G.runAct = previousAct
+        return false, startError
+    end
+
+    return true
+end
+
+local function RunRetryStage()
+    if State.squad then
+        if type(State.squadSend) ~= "function" then
+            return false, "The squad vote handler is unavailable."
+        end
+        return pcall(State.squadSend, "vote", "retry")
+    end
+
+    local loadout, loadoutError, isConveyor = GetNativeRunLoadout(true)
+    if not loadout then
+        return false, loadoutError
+    end
+
+    return StartNativeRun(loadout, isConveyor)
 end
 
 local function StartAutoEndWatcher()
@@ -747,6 +855,7 @@ local function StartAutoEndWatcher()
                 task.wait(0.2)
                 continue
             end
+
             local stateName = G.state
             local runKey = GetRunKey()
             if stateName ~= "won" then
@@ -756,36 +865,26 @@ local function StartAutoEndWatcher()
                 LastAutoRetryKey = nil
             end
 
-            if stateName == "won" and AutoNextEnabled then
-                if LastAutoNextKey ~= runKey then
-                    task.wait(AutoNextDelay)
-
-                    if AutoNextEnabled
-                        and G.state == "won"
-                        and GetRunKey() == runKey then
-                        local ok, err = ActivateEndButton("nextButton")
-                        if ok then
-                            LastAutoNextKey = runKey
-                            Notify("Auto Next", "Activated the game's Next button.", "skip-forward")
-                        elseif err then
-                            warn("[PixelTD HUD] Auto Next: " .. tostring(err))
-                        end
+            if stateName == "won" and AutoNextEnabled and LastAutoNextKey ~= runKey then
+                task.wait(AutoNextDelay)
+                if AutoNextEnabled and G.state == "won" and GetRunKey() == runKey then
+                    local ok, err = RunNextStage()
+                    if ok then
+                        LastAutoNextKey = runKey
+                        Notify("Auto Next", err or "The next stage action was started.", err and "info" or "skip-forward")
+                    else
+                        warn("[PixelTD HUD] Auto Next: " .. tostring(err))
                     end
                 end
-            elseif stateName == "lost" and AutoRetryEnabled then
-                if LastAutoRetryKey ~= runKey then
-                    task.wait(AutoRetryDelay)
-
-                    if AutoRetryEnabled
-                        and G.state == "lost"
-                        and GetRunKey() == runKey then
-                        local ok, err = ActivateEndButton("retryButton")
-                        if ok then
-                            LastAutoRetryKey = runKey
-                            Notify("Auto Retry", "Activated the game's Retry button.", "refresh-cw")
-                        elseif err then
-                            warn("[PixelTD HUD] Auto Retry: " .. tostring(err))
-                        end
+            elseif stateName == "lost" and AutoRetryEnabled and LastAutoRetryKey ~= runKey then
+                task.wait(AutoRetryDelay)
+                if AutoRetryEnabled and G.state == "lost" and GetRunKey() == runKey then
+                    local ok, err = RunRetryStage()
+                    if ok then
+                        LastAutoRetryKey = runKey
+                        Notify("Auto Retry", "The current stage retry was started.", "refresh-cw")
+                    else
+                        warn("[PixelTD HUD] Auto Retry: " .. tostring(err))
                     end
                 end
             else
@@ -1064,53 +1163,85 @@ local PlacementSection = PlacementTab:Section({
 })
 
 local function GetPlacementUnitOptions()
-    local ids = GetLoadoutUnitIds()
-    local values = {}
-    for _, id in ipairs(ids) do
-        table.insert(values, id)
+    local ids = GetLoadoutUnitIds(false)
+    if #ids == 0 then
+        return {"No equipped units"}
     end
-    if #values == 0 then
-        values = {"No equipped units"}
+    return ids
+end
+
+local PlacementOptions = GetPlacementUnitOptions()
+for _, unitId in ipairs(PlacementOptions) do
+    if Towers[unitId] then
+        SelectedPlacementUnits[unitId] = true
     end
-    return values
 end
 
 local PlacementUnitDropdown = PlacementSection:Dropdown({
-    Title = "Unit To Place",
-    Desc = "Choose an equipped unit for automatic placement.",
-    Values = GetPlacementUnitOptions(),
-    Value = GetPlacementUnitOptions()[1],
-    Callback = function(value)
-        if Towers[value] then
-            SelectedPlacementUnit = value
-        else
-            SelectedPlacementUnit = nil
+    Title = "Units To Place",
+    Desc = "Select one or more equipped units for automatic placement.",
+    Values = PlacementOptions,
+    Value = PlacementOptions[1] and Towers[PlacementOptions[1]] and PlacementOptions or {},
+    Multi = true,
+    AllowNone = true,
+    Callback = function(values)
+        local selected = {}
+        if type(values) == "table" then
+            for _, unitId in ipairs(values) do
+                if type(unitId) == "string" and Towers[unitId] then
+                    selected[unitId] = true
+                end
+            end
+        elseif type(values) == "string" and Towers[values] then
+            selected[values] = true
         end
+        SelectedPlacementUnits = selected
     end
 })
 
 PlacementSection:Button({
     Title = "Refresh Unit List",
-    Desc = "Refresh the available equipped units.",
+    Desc = "Refresh the equipped units while keeping the current selection.",
     Icon = "refresh-cw",
     Callback = function()
         local values = GetPlacementUnitOptions()
-        pcall(function() PlacementUnitDropdown:Refresh(values) end)
-        if values[1] and Towers[values[1]] then
-            SelectedPlacementUnit = values[1]
+        local available = {}
+        for _, unitId in ipairs(values) do
+            if Towers[unitId] then
+                available[unitId] = true
+            end
         end
+
+        local retained = {}
+        local selectedValues = {}
+        for unitId in pairs(SelectedPlacementUnits) do
+            if available[unitId] then
+                retained[unitId] = true
+                table.insert(selectedValues, unitId)
+            end
+        end
+
+        SelectedPlacementUnits = retained
+        pcall(function()
+            PlacementUnitDropdown:Refresh(values)
+            PlacementUnitDropdown:Select(selectedValues)
+        end)
     end
 })
 
 local AutoPlaceToggleRunning = false
-PlacementSection:Toggle({
-    Title = "Auto Place Selected Unit",
-    Desc = "Repeatedly place the selected equipped unit while placement is possible. Turn off to stop.",
+local AutoPlaceToggle
+AutoPlaceToggle = PlacementSection:Toggle({
+    Title = "Auto Place Selected Units",
+    Desc = "Repeatedly place the selected equipped units while placement is possible. Turn off to stop.",
     Value = false,
     Callback = function(enabled)
         if enabled then
-            if not SelectedPlacementUnit then
-                Notify("Auto Place", "Choose an equipped unit first.", "alert-circle")
+            if next(SelectedPlacementUnits) == nil then
+                Notify("Auto Place", "Select at least one equipped unit first.", "alert-circle")
+                task.defer(function()
+                    pcall(function() AutoPlaceToggle:Set(false) end)
+                end)
                 return
             end
             if AutoPlaceToggleRunning then return end
@@ -1138,14 +1269,16 @@ PlacementSection:Button({
     Title = "Cancel Auto Placement",
     Icon = "x-circle",
     Callback = function()
+        AutoPlaceToggleRunning = false
         CancelAutoPlacement()
+        pcall(function() AutoPlaceToggle:Set(false) end)
         Notify("Auto Place", "Placement stopped.", "pause")
     end
 })
 
 PlacementSection:Paragraph({
     Title = "Placement Rules",
-    Desc = "The placement search checks the game's legal placement zones, route clearance, gate clearance, tower spacing, placement limits, available cash, and hill-only requirement when the helper is available. The native tryPlace function performs the final placement checks."
+    Desc = "The placement search checks legal zones, route clearance, tower spacing, placement limits, available cash, and hill-only requirements. The game's placement handler performs the final checks."
 })
 local DiagnosticsSection = SettingsTab:Section({
     Title = "Runtime Status",
@@ -2207,19 +2340,19 @@ local function OpenSelectedLobby()
     if type(State.openLobby) ~= "function" then
         Notify(
             "Lobby Unavailable",
-            "The game's State.openLobby function is not available. Make sure ModeSelect has loaded.",
+            "The game's lobby handler is not available.",
             "alert-circle"
         )
-        return
+        return false
     end
 
     if type(State.party) == "table" then
         Notify(
             "Party Already Open",
-            "Leave the current party before opening another lobby.",
+            "The current lobby will be used by Auto Start.",
             "info"
         )
-        return
+        return true
     end
 
     local selected = SelectStage(
@@ -2231,30 +2364,33 @@ local function OpenSelectedLobby()
     )
 
     if not selected then
-        return
+        return false
     end
+
     LastLaunchPartyKey = nil
     PendingLaunchPartyKey = nil
 
     local opened, openError = pcall(State.openLobby)
     if not opened then
         Notify("Open Lobby Failed", tostring(openError), "alert-circle")
-        return
+        return false
     end
 
     if type(State.party) == "table" then
         Notify(
             "Party Lobby Opened",
-            "The selected stage lobby is open. Auto Start will launch it after the configured delay if you are the host.",
+            "The selected stage lobby is open. Auto Start will launch it after the configured delay.",
             "users"
         )
     else
         Notify(
-            "Game Start Flow Requested",
-            "The game's native openLobby flow was called, but no party state was exposed. Auto Party Launch cannot run without a host party.",
+            "Lobby Request Sent",
+            "The lobby request was sent. Auto Start will begin when the host lobby appears.",
             "info"
         )
     end
+
+    return true
 end
 
 PartySection:Dropdown({
@@ -2340,15 +2476,28 @@ local function StartAutoStartWatcher()
     end)
 end
 
-local AutoStartToggle = PartySection:Toggle({
+local AutoStartToggle
+AutoStartToggle = PartySection:Toggle({
     Title = "Auto Start Stage Run",
-    Desc = "Automatically start the selected stage run after the lobby is ready and you are the host.",
+    Desc = "Select the configured stage, open its lobby, and start the run when you are the host.",
     Value = false,
 
     Callback = function(value)
         AutoStartEnabled = value == true
 
         if AutoStartEnabled then
+            if type(State.party) ~= "table" then
+                local opened = OpenSelectedLobby()
+                if not opened then
+                    AutoStartEnabled = false
+                    AutoStartToken += 1
+                    task.defer(function()
+                        pcall(function() AutoStartToggle:Set(false) end)
+                    end)
+                    return
+                end
+            end
+
             StartAutoStartWatcher()
             task.delay(0.3, function()
                 if AutoStartEnabled and not AutoStartWorkerRunning then
@@ -2357,13 +2506,13 @@ local AutoStartToggle = PartySection:Toggle({
             end)
             Notify(
                 "Auto Start Enabled",
-                "Waiting for a party hosted by you.",
+                "Stage selected. Waiting for your host lobby to be ready.",
                 "play-circle"
             )
         else
             AutoStartToken += 1
             PendingLaunchPartyKey = nil
-            Notify("Auto Start Disabled", "No automatic party launches will be sent.", "pause-circle")
+            Notify("Auto Start Disabled", "Automatic stage starts are disabled.", "pause-circle")
         end
     end
 })
