@@ -1,8 +1,4 @@
---[[
-    Pixel TD | Unified Automation Hub
-    One WindUI window for match, inventory, mode, trait, and reward tools.
-    Built from the supplied PixelTDClient decompiles and user-provided reward scripts.
-]]
+
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -25,10 +21,10 @@ if not WindUILoaded or not WindUI then
 end
 
 local HubWindow = WindUI:CreateWindow({
-    Title = "Pixel TD Hub",
-    Author = "Unified Automation",
+    Title = "Anime Pixel Defense",
+    Author = "Over",
     Icon = "gamepad-2",
-    Folder = "PixelTD_Unified",
+    Folder = "AnimePixelDefense",
     Theme = "Dark",
     Size = UDim2.fromOffset(390, 540),
     ToggleKey = Enum.KeyCode.RightShift,
@@ -84,7 +80,7 @@ end
 local SharedState, SharedClientFolder, SharedStateError = LoadClientState()
 if not SharedState then
     WindUI:Notify({
-        Title = "Pixel TD Hub",
+        Title = "Anime Pixel Defense",
         Content = SharedStateError or "ClientState unavailable.",
         Icon = "x",
         Duration = 6,
@@ -104,8 +100,6 @@ local function EnsureClientModule(name)
     end
     return false
 end
-
--- Ensure the game's own helpers are initialized before the tabs use them.
 EnsureClientModule("Inventory")
 EnsureClientModule("ModeSelect")
 EnsureClientModule("QuickPlace")
@@ -123,45 +117,13 @@ local function HubNotify(title, content, icon, duration)
         })
     end)
 end
-
-
-
--- ================= MATCH AND HUD AUTOMATION =================
 do
---[[
-    Pixel TD | HUD Automation
-    UI: WindUI
-    Based on the uploaded QuickPlace, Hud, and Screens decompiles.
-
-    Features:
-      - Auto Place Equipped Units using State.startPlacing / State.canPlace / State.tryPlace
-      - Auto Start and Auto Skip using the game's existing settings
-      - Game Speed control using the game's speed rules and SetSetting remote
-      - Auto Upgrade Placed Units using the game's autoUp priority system
-      - Quick Place setting toggle
-      - Auto Next after a verified victory screen
-      - Auto Retry after a defeat screen
-      - Confirmed manual Forfeit using State.confirmFirst / State.forfeit
-
-    Notes:
-      - This script uses the game's ClientState helpers. It does not invent
-        RunAction payloads or send arbitrary placement/upgrade remotes.
-      - Auto Place searches only positions accepted by the game's canPlace
-        helper, then lets tryPlace perform its normal checks and RunAction.
-      - Auto Next / Retry activate the game's existing end-screen buttons.
-]]
-
---// Services
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Player = Players.LocalPlayer
-
--- Clean up a prior copy if this script is executed again.
 if type(_G.PixelTDHudAutomationCleanup) == "function" then
     pcall(_G.PixelTDHudAutomationCleanup)
 end
-
---// Find ClientState
 local PlayerScripts = Player:WaitForChild("PlayerScripts")
 local ClientFolder = PlayerScripts:WaitForChild("PixelTDClient", 15)
 
@@ -182,9 +144,6 @@ if not StateLoaded or type(State) ~= "table" then
     warn("[PixelTD HUD] ClientState could not be loaded: " .. tostring(State))
     return
 end
-
--- The source separates QuickPlace, Hud, and Screens into client modules.
--- Requiring them is safe when already loaded because require is cached.
 local function EnsureClientModule(name)
     local module = ClientFolder:FindFirstChild(name)
     if module and module:IsA("ModuleScript") then
@@ -211,8 +170,6 @@ if type(State.Data) ~= "table" or type(G) ~= "table" then
     warn("[PixelTD HUD] ClientState.Data or ClientState.G is unavailable.")
     return
 end
-
---// Helpers
 local function Notify(title, content, icon)
     pcall(function()
         WindUI:Notify({
@@ -223,7 +180,6 @@ local function Notify(title, content, icon)
         })
     end)
 end
-
 
 local function IsPlaying()
     return G.state == "playing" and not G.tutorial and not G.testMode
@@ -239,7 +195,6 @@ local function Allowed(action, ...)
 end
 
 local function FindRemote(remoteName)
-    -- Build this list without nil holes: ipairs stops at the first nil slot.
     local roots = {}
     if State.Remotes then
         table.insert(roots, State.Remotes)
@@ -324,9 +279,6 @@ end
 
 local function ApplyBuiltInSetting(settingName, value, helperName, permission)
     value = value == true
-
-    -- Disabling a saved preference should remain possible from the lobby or
-    -- after a mode change. Enabling still follows the game's in-match gates.
     if value then
         if not IsPlaying() then
             Notify("Match Required", "Enable this setting while a match is active.", "alert-circle")
@@ -423,8 +375,6 @@ local function SetGameSpeed(requestedSpeed)
     Notify("Game Speed", "Changed to x" .. tostring(speed) .. ".", "zap")
     return true
 end
-
---// Auto-upgrade manager
 local AutoUpgradeEnabled = false
 local AutoUpgradePriority = 1
 local ManagedAutoUp = {}
@@ -455,7 +405,6 @@ local function ApplyAutoUpgradeToTower(tower)
 
     local record = ManagedAutoUp[tower]
     if record then
-        -- Stop managing this tower if the player changed its priority manually.
         if tower.autoUp ~= record.applied then
             ManagedAutoUp[tower] = nil
             return
@@ -467,8 +416,6 @@ local function ApplyAutoUpgradeToTower(tower)
         end
         return
     end
-
-    -- Preserve any priority already assigned through the game's own UI.
     if tower.autoUp == nil then
         tower.autoUp = AutoUpgradePriority
         ManagedAutoUp[tower] = {
@@ -533,9 +480,8 @@ local function SetAutoUpgradePriority(value)
         end
     end
 end
-
---// Auto placement
 local AutoPlacementRunning = false
+local SelectedPlacementUnit = nil
 
 local function GetLoadoutUnitIds()
     if type(State.ownedLoadout) ~= "function" then
@@ -557,7 +503,7 @@ local function GetLoadoutUnitIds()
             id = entry.id or entry.unit or entry.tower or entry[1]
         end
 
-        if type(id) == "string" and Towers[id] then
+        if type(id) == "string" and Towers[id] and (not SelectedPlacementUnit or id == SelectedPlacementUnit) then
             table.insert(ids, id)
         end
     end
@@ -581,8 +527,6 @@ local function GetPlacementCandidate(unitId)
     local pathDistance = State.distToPath
     local pathHalfWidth = tonumber(Config.PathHalfWidth) or 0
     local range = tonumber(stats.range) or 0
-
-    -- These bounds match the game's own canPlace() function.
     for x = 16, math.floor(width - 16), 10 do
         for y = 40, 216, 10 do
             local placeOK, canPlace = pcall(State.canPlace, x, y, true)
@@ -607,9 +551,6 @@ local function GetPlacementCandidate(unitId)
                             distance = tonumber(value)
                         end
                     end
-
-                    -- Prefer legal positions near the route and within range
-                    -- when the unit definition exposes a range value.
                     local score = distance
                     if distance == math.huge then
                         score = (x - width / 2) ^ 2 + (y - 135) ^ 2
@@ -755,8 +696,6 @@ local function CancelAutoPlacement()
         pcall(State.cancelPlacing)
     end
 end
-
---// Automatic end-screen progression
 local AutoNextEnabled = false
 local AutoRetryEnabled = false
 local AutoNextDelay = 3
@@ -810,9 +749,6 @@ local function StartAutoEndWatcher()
             end
             local stateName = G.state
             local runKey = GetRunKey()
-
-            -- Reset the one-shot guard between runs so the same stage can be
-            -- advanced/retried again on a later attempt.
             if stateName ~= "won" then
                 LastAutoNextKey = nil
             end
@@ -862,8 +798,6 @@ local function StartAutoEndWatcher()
         AutoEndWorkerRunning = false
     end)
 end
-
---// Forfeit with the game's own confirmation modal
 local function ConfirmForfeit()
     if not IsPlaying() then
         Notify("Forfeit", "There is no active match to forfeit.", "alert-circle")
@@ -889,8 +823,6 @@ local function ConfirmForfeit()
             if G.state ~= "playing" then
                 return
             end
-
-            -- Match the game's own HUD behavior for squad votes.
             if State.squad and type(State.squadSend) == "function" then
                 State.squadSend("vote", "forfeit")
             elseif type(State.forfeit) == "function" then
@@ -903,10 +835,7 @@ local function ConfirmForfeit()
         Notify("Forfeit Error", tostring(err), "alert-circle")
     end
 end
-
---// WindUI window
 local Window = HubWindow
-
 
 local MainTab = Window:Tab({
     Title = "Match",
@@ -922,8 +851,6 @@ local SettingsTab = Window:Tab({
     Title = "Match Info",
     Icon = "settings"
 })
-
---// Match flow controls
 local MatchSection = MainTab:Section({
     Title = "Match Flow",
     Opened = true
@@ -1030,8 +957,6 @@ MatchSection:Dropdown({
         AutoRetryDelay = tonumber(tostring(value):match("%d+")) or 3
     end
 })
-
---// Game speed
 local SpeedSection = MainTab:Section({
     Title = "Game Speed",
     Opened = true
@@ -1071,8 +996,6 @@ SpeedSection:Button({
         Notify("Game Speed", "Available speed options refreshed.", "check-circle")
     end
 })
-
---// Upgrade units
 local UpgradeSection = MainTab:Section({
     Title = "Upgrade Units",
     Opened = true
@@ -1108,8 +1031,6 @@ UpgradeSection:Button({
         end)
     end
 })
-
---// Forfeit
 local ForfeitSection = MainTab:Section({
     Title = "Manual Controls",
     Opened = true
@@ -1137,18 +1058,80 @@ ForfeitSection:Button({
         end
     end
 })
-
---// Placement controls
 local PlacementSection = PlacementTab:Section({
     Title = "Auto Place Units",
     Opened = true
 })
 
+local function GetPlacementUnitOptions()
+    local ids = GetLoadoutUnitIds()
+    local values = {}
+    for _, id in ipairs(ids) do
+        table.insert(values, id)
+    end
+    if #values == 0 then
+        values = {"No equipped units"}
+    end
+    return values
+end
+
+local PlacementUnitDropdown = PlacementSection:Dropdown({
+    Title = "Unit To Place",
+    Desc = "Choose an equipped unit for automatic placement.",
+    Values = GetPlacementUnitOptions(),
+    Value = GetPlacementUnitOptions()[1],
+    Callback = function(value)
+        if Towers[value] then
+            SelectedPlacementUnit = value
+        else
+            SelectedPlacementUnit = nil
+        end
+    end
+})
+
 PlacementSection:Button({
-    Title = "Auto Place Equipped Loadout",
-    Desc = "Place each equipped unit at a valid position found with the game's own placement validator.",
-    Icon = "map-pin",
-    Callback = AutoPlaceEquippedUnits
+    Title = "Refresh Unit List",
+    Desc = "Refresh the available equipped units.",
+    Icon = "refresh-cw",
+    Callback = function()
+        local values = GetPlacementUnitOptions()
+        pcall(function() PlacementUnitDropdown:Refresh(values) end)
+        if values[1] and Towers[values[1]] then
+            SelectedPlacementUnit = values[1]
+        end
+    end
+})
+
+local AutoPlaceToggleRunning = false
+PlacementSection:Toggle({
+    Title = "Auto Place Selected Unit",
+    Desc = "Repeatedly place the selected equipped unit while placement is possible. Turn off to stop.",
+    Value = false,
+    Callback = function(enabled)
+        if enabled then
+            if not SelectedPlacementUnit then
+                Notify("Auto Place", "Choose an equipped unit first.", "alert-circle")
+                return
+            end
+            if AutoPlaceToggleRunning then return end
+            AutoPlaceToggleRunning = true
+            task.spawn(function()
+                while AutoPlaceToggleRunning and RuntimeActive do
+                    if not IsPlaying() then
+                        task.wait(1)
+                    elseif not AutoPlacementRunning then
+                        AutoPlaceEquippedUnits()
+                        task.wait(1.25)
+                    else
+                        task.wait(0.25)
+                    end
+                end
+            end)
+        else
+            AutoPlaceToggleRunning = false
+            CancelAutoPlacement()
+        end
+    end
 })
 
 PlacementSection:Button({
@@ -1164,8 +1147,6 @@ PlacementSection:Paragraph({
     Title = "Placement Rules",
     Desc = "The placement search checks the game's legal placement zones, route clearance, gate clearance, tower spacing, placement limits, available cash, and hill-only requirement when the helper is available. The native tryPlace function performs the final placement checks."
 })
-
---// Settings / diagnostics
 local DiagnosticsSection = SettingsTab:Section({
     Title = "Runtime Status",
     Opened = true
@@ -1208,8 +1189,6 @@ SettingsTab:Paragraph({
     Title = "Source-Based Behavior",
     Desc = "Auto Start, Auto Skip, Game Speed, Quick Place, auto-upgrade priorities, forfeit confirmation, and Next/Retry controls follow functions and state fields found in the supplied QuickPlace/Hud/Screens decompile."
 })
-
---// Shutdown cleanup
 local function Cleanup()
     RuntimeActive = false
     CancelAutoPlacement()
@@ -1227,1154 +1206,10 @@ _G.PixelTDHudAutomationCleanup = Cleanup
 
 RegisterCleanup(Cleanup)
 end
-
-
--- ================= INVENTORY AUTOMATION =================
 do
---[[
-    Pixel TD | Inventory Automation
-    UI: WindUI
-    Based on the uploaded PixelTDClient.Inventory decompile.
-
-    Included:
-      - Auto Evolve Units
-      - Auto Equip Best
-      - Unequip All (two-click confirmation)
-      - Multi-select unit selling
-      - Auto Sell selected entries (two-click confirmation for protected units)
-
-    Team selection is intentionally not included:
-    the supplied Inventory decompile contains no team data or team remote.
-]]
-
---// Services
-local Players = game:GetService("Players")
-local Player = Players.LocalPlayer
-
---// ClientState
-local PlayerScripts = Player:WaitForChild("PlayerScripts")
-local ClientFolder = PlayerScripts:WaitForChild("PixelTDClient", 15)
-
-if not ClientFolder then
-    warn("[PixelTD Inventory] PixelTDClient was not found.")
-    return
-end
-
-local ClientModule = ClientFolder:WaitForChild("ClientState", 15)
-
-if not ClientModule then
-    warn("[PixelTD Inventory] ClientState was not found.")
-    return
-end
-
-local StateLoaded, State = pcall(require, ClientModule)
-
-if not StateLoaded or type(State) ~= "table" then
-    warn("[PixelTD Inventory] ClientState could not be loaded.")
-    return
-end
-
-local Config = State.Config
-local Towers = State.Towers
-
--- This game build exposes remotes in ReplicatedStorage.PixelTDRemotes.
--- The Inventory module's ClientState wrapper may not expose State.Remotes.
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RemoteFolder = ReplicatedStorage:FindFirstChild("PixelTDRemotes")
-    or ReplicatedStorage:WaitForChild("PixelTDRemotes", 8)
-
-local function ResolveRemote(name)
-    local clientRemotes = State.Remotes
-
-    if type(clientRemotes) == "table" then
-        local remote = clientRemotes[name]
-        if remote then
-            return remote
-        end
-    elseif typeof(clientRemotes) == "Instance" then
-        local remote = clientRemotes:FindFirstChild(name)
-        if remote then
-            return remote
-        end
-    end
-
-    if RemoteFolder then
-        return RemoteFolder:FindFirstChild(name)
-    end
-
-    return nil
-end
-
-local EvolveRemote = ResolveRemote("Evolve")
-local SellUnitsRemote = ResolveRemote("SellUnits")
-local SetEquippedRemote = ResolveRemote("SetEquipped")
-
--- Check the callable member used by the decompiled game client.
-local function SupportsInvokeServer(remote)
-    if remote == nil then
-        return false
-    end
-
-    local ok, method = pcall(function()
-        return remote.InvokeServer
-    end)
-
-    return ok and type(method) == "function"
-end
-
-local function SupportsFireServer(remote)
-    if remote == nil then
-        return false
-    end
-
-    local ok, method = pcall(function()
-        return remote.FireServer
-    end)
-
-    return ok and type(method) == "function"
-end
-
--- Only block startup for shared ClientState APIs. Remote access is resolved
--- independently from State.Remotes or ReplicatedStorage.PixelTDRemotes.
-local CoreChecks = {
-    {"State.Data", type(State.Data) == "table"},
-    {"State.Config", type(Config) == "table"},
-    {"State.Towers", type(Towers) == "table"},
-    {"State.ownedEntries", type(State.ownedEntries) == "function"},
-    {"State.adoptData", type(State.adoptData) == "function"}
-}
-
-local MissingCore = {}
-
-for _, check in ipairs(CoreChecks) do
-    if not check[2] then
-        table.insert(MissingCore, check[1])
-    end
-end
-
-if #MissingCore > 0 then
-    warn(
-        "[PixelTD Inventory] ClientState is missing: "
-        .. table.concat(MissingCore, ", ")
-    )
-    return
-end
-
-local CanEvolve = SupportsInvokeServer(EvolveRemote)
-local CanSell = SupportsInvokeServer(SellUnitsRemote)
-local CanUnequip = type(State.setEquipped) == "function"
-
--- SetEquipped is detected for diagnostics, but its complete argument contract
--- is not inferred from a single observed call. Unequip uses the game's
--- State.setEquipped wrapper when available rather than guessing extra args.
-local HasSetEquippedRemote = SupportsFireServer(SetEquippedRemote)
-
-if not CanEvolve then
-    warn("[PixelTD Inventory] Evolve remote is unavailable; Auto Evolve will be disabled.")
-end
-
-if not CanSell then
-    warn("[PixelTD Inventory] SellUnits remote is unavailable; Auto Sell will be disabled.")
-end
-
-if not CanUnequip then
-    if HasSetEquippedRemote then
-        warn("[PixelTD Inventory] SetEquipped RemoteEvent was found, but State.setEquipped is unavailable. Unequip All is disabled because the complete event argument contract is not confirmed.")
-    else
-        warn("[PixelTD Inventory] State.setEquipped and PixelTDRemotes.SetEquipped are unavailable; Unequip All will be disabled.")
-    end
-end
-
--- Wait briefly for Inventory to register equipBestFor.
-for _ = 1, 40 do
-    if type(State.equipBestFor) == "function" then
-        break
-    end
-    task.wait(0.25)
-end
-
---// Helpers
-local function Notify(title, content, icon)
-    pcall(function()
-        WindUI:Notify({
-            Title = title,
-            Content = content,
-            Icon = icon or "info",
-            Duration = 4
-        })
-    end)
-end
-
-local function RefreshInventory()
-    if type(State.refreshInventory) == "function" then
-        pcall(State.refreshInventory)
-    end
-
-    if type(State.onDataChanged) == "function" then
-        pcall(State.onDataChanged)
-    end
-end
-
-local function GetOwnedEntries()
-    local ok, entries = pcall(State.ownedEntries)
-
-    if not ok or type(entries) ~= "table" then
-        return {}
-    end
-
-    return entries
-end
-
-local function GetUnitStats(unitId)
-    local tower = Towers[unitId]
-    return tower and tower.stats or nil
-end
-
-local function GetSellQuantity(entry)
-    -- Matches the quantity rule in Inventory's multi-sell picker.
-    if entry.uid and (not entry.shiny or entry.traits) then
-        return 1
-    end
-
-    return math.max(1, tonumber(entry.count) or 1)
-end
-
-local function StableSerialize(value, depth)
-    depth = depth or 0
-
-    if type(value) ~= "table" then
-        return tostring(value)
-    end
-
-    if depth >= 4 then
-        return "{...}"
-    end
-
-    local keys = {}
-
-    for key in pairs(value) do
-        if type(key) == "string" or type(key) == "number" then
-            table.insert(keys, key)
-        end
-    end
-
-    table.sort(keys, function(a, b)
-        return tostring(a) < tostring(b)
-    end)
-
-    local parts = {}
-
-    for _, key in ipairs(keys) do
-        table.insert(
-            parts,
-            tostring(key) .. "=" .. StableSerialize(value[key], depth + 1)
-        )
-    end
-
-    return "{" .. table.concat(parts, ";") .. "}"
-end
-
-local function GetEquipSignature()
-    local data = State.Data or {}
-
-    return StableSerialize({
-        owned = data.owned,
-        traited = data.traited,
-        equipped = data.equipped,
-        equippedCopy = data.equippedCopy,
-        questClaims = data.questClaims,
-        exp = data.exp
-    })
-end
-
---// Window
-local Window = HubWindow
-
-
-local MainTab = Window:Tab({
-    Title = "Inventory",
-    Icon = "zap"
-})
-
-local SellTab = Window:Tab({
-    Title = "Auto Sell",
-    Icon = "trash-2"
-})
-
-local InfoTab = Window:Tab({
-    Title = "Inventory Info",
-    Icon = "info"
-})
-
---// Auto Evolve
-local EvolveSection = MainTab:Section({
-    Title = "Evolution",
-    Opened = true
-})
-
-local EvolveEnabled = false
-local EvolveToken = 0
-local EvolveToggle
-
-local BranchPolicy = "Skip multiple routes"
-
-EvolveSection:Dropdown({
-    Title = "Multiple Evolution Routes",
-    Desc = "Avoids choosing an evolution branch without your selection.",
-    Values = {
-        "Skip multiple routes",
-        "Use first configured route"
-    },
-    Value = "Skip multiple routes",
-    Callback = function(value)
-        BranchPolicy = value
-    end
-})
-
-local function GetEvolutionRoutes(unitId)
-    local stats = GetUnitStats(unitId)
-
-    if not stats then
-        return {}
-    end
-
-    local routes = stats.evolutions
-
-    if not routes then
-        if type(stats.evolution) == "table" then
-            routes = {stats.evolution}
-        else
-            routes = {}
-        end
-    end
-
-    if type(routes) ~= "table" then
-        return {}
-    end
-
-    local validRoutes = {}
-
-    for _, route in ipairs(routes) do
-        if type(route) == "table"
-            and type(route.to) == "string"
-            and Towers[route.to]
-        then
-            table.insert(validRoutes, route)
-        end
-    end
-
-    return validRoutes
-end
-
-local function HasEvolutionMaterials(route)
-    local requirements = route.requirements or {}
-    local items = (State.Data and State.Data.items) or {}
-
-    if type(requirements) ~= "table" then
-        return false
-    end
-
-    for _, requirement in ipairs(requirements) do
-        if type(requirement) ~= "table"
-            or requirement.item == nil
-            or type(requirement.count) ~= "number"
-        then
-            return false
-        end
-
-        local owned = tonumber(items[requirement.item]) or 0
-
-        if owned < requirement.count then
-            return false
-        end
-    end
-
-    return true
-end
-
-local function FindEvolutionCandidate(policy)
-    local entries = GetOwnedEntries()
-    local ambiguousCount = 0
-    local lockedByMaterials = 0
-
-    for _, entry in ipairs(entries) do
-        if type(entry) == "table" and entry.id then
-            local routes = GetEvolutionRoutes(entry.id)
-
-            if #routes > 0 then
-                local route = nil
-
-                if #routes == 1 then
-                    route = routes[1]
-                elseif policy == "Use first configured route" then
-                    route = routes[1]
-                else
-                    ambiguousCount += 1
-                end
-
-                if route then
-                    if HasEvolutionMaterials(route) then
-                        return entry, route, ambiguousCount, lockedByMaterials
-                    else
-                        lockedByMaterials += 1
-                    end
-                end
-            end
-        end
-    end
-
-    return nil, nil, ambiguousCount, lockedByMaterials
-end
-
-local function SetEvolveToggle(value)
-    if EvolveToggle then
-        pcall(function()
-            EvolveToggle:Set(value)
-        end)
-    end
-end
-
-local function StopAutoEvolve(token, reason, evolvedCount)
-    if token ~= EvolveToken then
-        return
-    end
-
-    EvolveEnabled = false
-    SetEvolveToggle(false)
-
-    Notify(
-        "Auto Evolve Finished",
-        string.format("%s\nUnits evolved: %d", reason, evolvedCount),
-        "check-circle"
-    )
-end
-
-local function StartAutoEvolve()
-    if EvolveEnabled then
-        return
-    end
-
-    if not CanEvolve then
-        Notify("Unavailable", "The Evolve remote is not callable in this client build.", "alert-circle")
-        SetEvolveToggle(false)
-        return
-    end
-
-    EvolveEnabled = true
-    EvolveToken += 1
-
-    local token = EvolveToken
-    local policyAtStart = BranchPolicy
-
-    Notify(
-        "Auto Evolve",
-        "Checking owned units and their configured evolution requirements.",
-        "play"
-    )
-
-    task.spawn(function()
-        local evolvedCount = 0
-        local skippedBranches = 0
-        local insufficientMaterials = 0
-        local reason = "No eligible evolution was found."
-
-        while EvolveEnabled and token == EvolveToken and evolvedCount < 100 do
-            local entry, route, ambiguous, insufficient = FindEvolutionCandidate(policyAtStart)
-
-            skippedBranches = math.max(skippedBranches, ambiguous or 0)
-            insufficientMaterials = math.max(
-                insufficientMaterials,
-                insufficient or 0
-            )
-
-            if not entry or not route then
-                if skippedBranches > 0 and policyAtStart == "Skip multiple routes" then
-                    reason = "Finished. Some units have multiple evolution paths; those were skipped."
-                elseif insufficientMaterials > 0 then
-                    reason = "Finished. Evolution materials are insufficient for the remaining units."
-                else
-                    reason = "No eligible evolution routes remain."
-                end
-                break
-            end
-
-            if not EvolveEnabled or token ~= EvolveToken then
-                reason = "Stopped by user."
-                break
-            end
-
-            local wasEquipped = false
-
-            if type(State.isEquipped) == "function" then
-                local equippedOK, equippedResult = pcall(
-                    State.isEquipped,
-                    entry.id
-                )
-
-                wasEquipped = equippedOK and equippedResult == true
-            end
-
-            State.evoAnimating = true
-
-            local callOK, result = pcall(function()
-                return EvolveRemote:InvokeServer(
-                    entry.id,
-                    entry.uid,
-                    route.to
-                )
-            end)
-
-            State.evoAnimating = false
-
-            if not callOK then
-                reason = "Evolution request failed: " .. tostring(result)
-                break
-            end
-
-            if type(result) ~= "table" or not result.ok then
-                reason = type(result) == "table"
-                    and tostring(result.reason or "Evolution was rejected.")
-                    or "Invalid evolution response."
-                break
-            end
-
-            if type(result.data) ~= "table" or not result.to then
-                reason = "The server returned an incomplete evolution result."
-                break
-            end
-
-            local adoptOK, adoptError = pcall(
-                State.adoptData,
-                result.data
-            )
-
-            if not adoptOK then
-                reason = "Could not update client data: " .. tostring(adoptError)
-                break
-            end
-
-            -- Preserve equipped status using the same update used by Inventory.
-            if wasEquipped and type(State.setEquipped) == "function" then
-                pcall(
-                    State.setEquipped,
-                    result.to,
-                    true,
-                    result.uid
-                )
-            end
-
-            evolvedCount += 1
-            RefreshInventory()
-
-            task.wait(0.35)
-        end
-
-        State.evoAnimating = false
-
-        if evolvedCount >= 100 then
-            reason = "Stopped at the 100-evolution safety limit."
-        end
-
-        if token == EvolveToken then
-            StopAutoEvolve(token, reason, evolvedCount)
-        end
-    end)
-end
-
-EvolveToggle = EvolveSection:Toggle({
-    Title = "Auto Evolve Units",
-    Desc = "Evolves owned units when the configured route and required materials are available.",
-    Value = false,
-    Callback = function(enabled)
-        if enabled then
-            StartAutoEvolve()
-        elseif EvolveEnabled then
-            EvolveEnabled = false
-            EvolveToken += 1
-            State.evoAnimating = false
-            Notify("Auto Evolve", "Stopping after any active server request completes.", "square")
-        end
-    end
-})
-
-EvolveSection:Paragraph({
-    Title = "Evolution safety",
-    Desc = "Units with multiple evolution routes are skipped by default. Select the first-route option only when you are comfortable using the first route configured by the game."
-})
-
---// Auto Equip Best
-local EquipSection = MainTab:Section({
-    Title = "Equipment",
-    Opened = true
-})
-
-local EquipEnabled = false
-local EquipToken = 0
-RegisterCleanup(function()
-    EvolveEnabled = false
-    EvolveToken += 1
-    EquipEnabled = false
-    EquipToken += 1
-end)
-local EquipToggle
-
-local function ApplyBestEquipment()
-    if type(State.equipBestFor) ~= "function" then
-        return false, "Inventory has not registered equipBestFor yet."
-    end
-
-    local ok, changed, selected = pcall(State.equipBestFor)
-
-    if not ok then
-        return false, tostring(changed)
-    end
-
-    return true, tonumber(changed) or 0, selected
-end
-
-local function SetEquipToggle(value)
-    if EquipToggle then
-        pcall(function()
-            EquipToggle:Set(value)
-        end)
-    end
-end
-
-local function StopAutoEquip(token, reason)
-    if token ~= EquipToken then
-        return
-    end
-
-    EquipEnabled = false
-    SetEquipToggle(false)
-
-    Notify("Auto Equip Best", reason, "check-circle")
-end
-
-local function StartAutoEquip()
-    if EquipEnabled then
-        return
-    end
-
-    EquipEnabled = true
-    EquipToken += 1
-
-    local token = EquipToken
-
-    task.spawn(function()
-        local registered = false
-
-        for _ = 1, 40 do
-            if not EquipEnabled or token ~= EquipToken then
-                return
-            end
-
-            if type(State.equipBestFor) == "function" then
-                registered = true
-                break
-            end
-
-            task.wait(0.25)
-        end
-
-        if not registered then
-            StopAutoEquip(token, "The game's equip-best function was not found.")
-            return
-        end
-
-        local ok, changedOrError = ApplyBestEquipment()
-
-        if not ok then
-            StopAutoEquip(token, "Could not equip best units: " .. tostring(changedOrError))
-            return
-        end
-
-        local lastSignature = GetEquipSignature()
-
-        while EquipEnabled and token == EquipToken do
-            task.wait(1)
-
-            if not EquipEnabled or token ~= EquipToken then
-                break
-            end
-
-            local signature = GetEquipSignature()
-
-            if signature ~= lastSignature then
-                local applyOK, result = ApplyBestEquipment()
-
-                if not applyOK then
-                    StopAutoEquip(token, "Could not refresh best equipment: " .. tostring(result))
-                    return
-                end
-
-                lastSignature = GetEquipSignature()
-            end
-        end
-    end)
-end
-
-EquipToggle = EquipSection:Toggle({
-    Title = "Auto Equip Best",
-    Desc = "Applies the game's own DPS-based best-unit selection when owned units, traits, or equipment change.",
-    Value = false,
-    Callback = function(enabled)
-        if enabled then
-            StartAutoEquip()
-        elseif EquipEnabled then
-            EquipEnabled = false
-            EquipToken += 1
-        end
-    end
-})
-
-EquipSection:Button({
-    Title = "Equip Best Now",
-    Icon = "award",
-    Callback = function()
-        local ok, changedOrError = ApplyBestEquipment()
-
-        if not ok then
-            Notify("Equip Best", tostring(changedOrError), "alert-circle")
-            return
-        end
-
-        Notify(
-            "Equip Best",
-            tostring(changedOrError) .. " equipment changes applied.",
-            "check-circle"
-        )
-    end
-})
-
-local UnequipConfirmUntil = 0
-
-EquipSection:Button({
-    Title = "Unequip All",
-    Icon = "shield-off",
-    Callback = function()
-        local now = os.clock()
-
-        if now > UnequipConfirmUntil then
-            UnequipConfirmUntil = now + 3
-            Notify(
-                "Confirm Unequip",
-                "Press Unequip All again within 3 seconds to continue.",
-                "alert-triangle"
-            )
-            return
-        end
-
-        UnequipConfirmUntil = 0
-
-        if not CanUnequip then
-            Notify("Unequip All", "The game's setEquipped function is unavailable.", "alert-circle")
-            return
-        end
-
-        -- Avoid Auto Equip Best immediately re-equipping the same units.
-        if EquipEnabled then
-            EquipEnabled = false
-            EquipToken += 1
-            SetEquipToggle(false)
-        end
-
-        local data = State.Data or {}
-        local owned = data.owned or {}
-        local equipped = data.equipped or {}
-        local toUnequip = {}
-
-        for unitId, isEquipped in pairs(equipped) do
-            if isEquipped
-                and (tonumber(owned[unitId]) or 0) > 0
-                and Towers[unitId]
-            then
-                table.insert(toUnequip, unitId)
-            end
-        end
-
-        if #toUnequip == 0 then
-            Notify("Unequip All", "No owned units are equipped.", "info")
-            return
-        end
-
-        local failures = 0
-
-        for _, unitId in ipairs(toUnequip) do
-            local ok = pcall(State.setEquipped, unitId, false)
-
-            if not ok then
-                failures += 1
-            end
-        end
-
-        RefreshInventory()
-
-        Notify(
-            "Unequip All",
-            string.format(
-                "Processed %d units. Failed updates: %d.",
-                #toUnequip,
-                failures
-            ),
-            failures == 0 and "check-circle" or "alert-circle"
-        )
-    end
-})
-
---// Multi-select Auto Sell
-local SellSection = SellTab:Section({
-    Title = "Select Units",
-    Opened = true
-})
-
-local SellDropdown
-local SellOptions = {}
-local SellEntryByLabel = {}
-local SelectedSellLabels = {}
-local SellConfirmUntil = 0
-local SellBusy = false
-
-local function BuildSellLabel(entry, stats, quantity)
-    local name = stats.name or entry.id
-    local rarity = stats.rarity or "Unknown"
-    local markers = {}
-
-    if entry.traits then
-        table.insert(markers, "TRAITED")
-    end
-
-    if entry.shiny then
-        table.insert(markers, "SHINY")
-    end
-
-    local markerText = #markers > 0
-        and (" | " .. table.concat(markers, " "))
-        or ""
-
-    local identity = entry.uid
-        and ("UID " .. tostring(entry.uid))
-        or tostring(entry.key or entry.id)
-
-    return string.format(
-        "%s | %s | x%d%s | %s",
-        tostring(name),
-        tostring(rarity),
-        quantity,
-        markerText,
-        identity
-    )
-end
-
-local function GetSellableEntries()
-    local entries = GetOwnedEntries()
-    local sellable = {}
-
-    for _, entry in ipairs(entries) do
-        if type(entry) == "table" and entry.id and not entry.eq then
-            local stats = GetUnitStats(entry.id)
-            local sellExp = stats
-                and type(Config.SellExp) == "table"
-                and (tonumber(Config.SellExp[stats.rarity]) or 0)
-                or 0
-
-            if stats and sellExp > 0 then
-                local quantity = GetSellQuantity(entry)
-                local label = BuildSellLabel(entry, stats, quantity)
-
-                table.insert(sellable, {
-                    label = label,
-                    entry = entry,
-                    quantity = quantity,
-                    rarity = stats.rarity,
-                    shiny = entry.shiny == true,
-                    traited = entry.traits ~= nil
-                })
-            end
-        end
-    end
-
-    table.sort(sellable, function(a, b)
-        return a.label < b.label
-    end)
-
-    return sellable
-end
-
-local function RefreshSellOptions()
-    local previous = SelectedSellLabels
-    local sellable = GetSellableEntries()
-
-    local values = {}
-    local map = {}
-
-    for _, item in ipairs(sellable) do
-        local label = item.label
-
-        -- Keep display values unique if two inventory entries share a label.
-        if map[label] then
-            label = label .. " | " .. tostring(item.entry.key or item.entry.uid or #values + 1)
-            item.label = label
-        end
-
-        table.insert(values, label)
-        map[label] = item
-    end
-
-    if #values == 0 then
-        values = {"No sellable units"}
-    end
-
-    SellOptions = values
-    SellEntryByLabel = map
-
-    local kept = {}
-
-    for label in pairs(previous) do
-        if map[label] then
-            table.insert(kept, label)
-        end
-    end
-
-    SelectedSellLabels = {}
-
-    for _, label in ipairs(kept) do
-        SelectedSellLabels[label] = true
-    end
-
-    if SellDropdown then
-        SellDropdown:Refresh(values)
-
-        task.defer(function()
-            if SellDropdown then
-                SellDropdown:Select(kept)
-            end
-        end)
-    end
-
-    return #sellable
-end
-
-SellDropdown = SellSection:Dropdown({
-    Title = "Select Units To Sell",
-    Desc = "Multi-select only the copies you intend to sell. Equipped units and units the game marks unsellable are excluded.",
-    Values = {"Loading inventory..."},
-    Value = {},
-    Multi = true,
-    AllowNone = true,
-    SearchBarEnabled = true,
-    Callback = function(selected)
-        SelectedSellLabels = {}
-
-        if type(selected) == "table" then
-            for _, label in ipairs(selected) do
-                if SellEntryByLabel[label] then
-                    SelectedSellLabels[label] = true
-                end
-            end
-        end
-
-        SellConfirmUntil = 0
-    end
-})
-
-SellSection:Button({
-    Title = "Refresh Sell List",
-    Icon = "refresh-cw",
-    Callback = function()
-        local count = RefreshSellOptions()
-
-        Notify(
-            "Sell List",
-            tostring(count) .. " sellable entries found.",
-            "check-circle"
-        )
-    end
-})
-
-local function IsProtectedSellEntry(item)
-    local ranks = Config.RarityRank or {}
-    local rarityRank = tonumber(ranks[item.rarity]) or 0
-    local mythicRank = tonumber(ranks.MYTHIC)
-
-    local highRarity = mythicRank ~= nil
-        and rarityRank >= mythicRank
-
-    return item.traited or item.shiny or highRarity
-end
-
-local function GetSelectedSellPayload()
-    local selected = {}
-
-    for label in pairs(SelectedSellLabels) do
-        local item = SellEntryByLabel[label]
-
-        if item and item.entry and not item.entry.eq then
-            local entry = item.entry
-            local stats = GetUnitStats(entry.id)
-
-            local sellExp = stats
-                and type(Config.SellExp) == "table"
-                and (tonumber(Config.SellExp[stats.rarity]) or 0)
-                or 0
-
-            if stats and sellExp > 0 then
-                table.insert(selected, item)
-            end
-        end
-    end
-
-    table.sort(selected, function(a, b)
-        return a.label < b.label
-    end)
-
-    local payload = {}
-    local hasProtected = false
-
-    for _, item in ipairs(selected) do
-        local entry = item.entry
-
-        table.insert(payload, {
-            entry.id,
-            entry.uid,
-            item.quantity
-        })
-
-        if IsProtectedSellEntry(item) then
-            hasProtected = true
-        end
-    end
-
-    return payload, hasProtected, #selected
-end
-
-SellSection:Button({
-    Title = "Auto Sell Selected",
-    Icon = "trash-2",
-    Callback = function()
-        if not CanSell then
-            Notify("Auto Sell", "The SellUnits remote is unavailable in this client build.", "alert-circle")
-            return
-        end
-
-        if SellBusy then
-            return
-        end
-
-        local payload, hasProtected, selectedCount = GetSelectedSellPayload()
-
-        if selectedCount == 0 then
-            Notify("Auto Sell", "Select at least one sellable unit first.", "alert-circle")
-            return
-        end
-
-        if hasProtected and os.clock() > SellConfirmUntil then
-            SellConfirmUntil = os.clock() + 3
-
-            Notify(
-                "Confirm Protected Units",
-                "Your selection includes traited, shiny, or Mythic+ units. Press Auto Sell Selected again within 3 seconds to confirm.",
-                "alert-triangle"
-            )
-
-            return
-        end
-
-        SellConfirmUntil = 0
-        SellBusy = true
-
-        local callOK, result = pcall(function()
-            return SellUnitsRemote:InvokeServer(payload)
-        end)
-
-        SellBusy = false
-
-        if callOK and type(result) == "table" and type(result.data) == "table" then
-            pcall(State.adoptData, result.data)
-        end
-
-        if callOK and type(result) == "table" and result.ok then
-            SelectedSellLabels = {}
-            RefreshInventory()
-            RefreshSellOptions()
-
-            Notify(
-                "Auto Sell Complete",
-                string.format(
-                    "Sold %s units for %s EXP. Failed/kept: %s.",
-                    tostring(result.sold or 0),
-                    tostring(result.exp or 0),
-                    tostring(result.failed or 0)
-                ),
-                "check-circle"
-            )
-        else
-            RefreshSellOptions()
-
-            local reason = not callOK
-                and tostring(result)
-                or (type(result) == "table" and tostring(result.reason or "Sell request failed."))
-                or "Sell request failed."
-
-            Notify("Auto Sell Failed", reason, "alert-circle")
-        end
-    end
-})
-
-SellSection:Paragraph({
-    Title = "Selling protection",
-    Desc = "Equipped units and units with zero sell EXP are excluded. Selling traited, shiny, or Mythic+ units requires a second confirmation."
-})
-
---// Info
-InfoTab:Paragraph({
-    Title = "Source-verified functions",
-    Desc = "Uses the game's ownedEntries(), equipBestFor() and setEquipped() APIs. Evolve and SellUnits are resolved from State.Remotes when present, otherwise from ReplicatedStorage.PixelTDRemotes."
-})
-
-InfoTab:Paragraph({
-    Title = "Team controls",
-    Desc = "Team selection and team activation are not included because the supplied Inventory source does not define team data or a team remote."
-})
-
---// Initial inventory list
-task.defer(function()
-    local count = RefreshSellOptions()
-
-    Notify(
-        "Pixel TD Inventory",
-        "Loaded. " .. tostring(count) .. " sellable entries found.",
-        "check-circle"
-    )
-end)
-end
-
-
--- ================= MODE AND PARTY AUTOMATION =================
-do
---[[
-    Pixel TD | Mode Select Automation
-    UI: WindUI
-    Based on the uploaded PixelTDClient.ModeSelect decompile.
-
-    Included:
-      - Story / Raid / Dungeon selector
-      - Map, unlocked Act, and Difficulty selectors
-      - Select Stage using the game's State.goToStage()
-      - Auto Next Uncompleted Stage using Data.progression
-      - Refresh progression summary
-      - Optional AFK Chamber selection through State.afkSelect()
-      - Open the selected stage through the native State.openLobby() flow
-      - Auto Start through the verified PixelTDRemotes.PartyLaunch RemoteEvent
-      - PartyLaunch is sent with no arguments, and only by the party host
-]]
-
---// Services
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Player = Players.LocalPlayer
-
---// Client modules
 local PlayerScripts = Player:WaitForChild("PlayerScripts")
 local ClientFolder = PlayerScripts:WaitForChild("PixelTDClient", 15)
 
@@ -2396,10 +1231,6 @@ if not StateLoaded or type(State) ~= "table" then
     warn("[PixelTD Mode Select] ClientState could not be loaded.")
     return
 end
-
--- ModeSelect populates State.ModeCatalog and registers goToStage/openLobby.
--- Requiring it only when the shared catalog has not been initialized avoids
--- guessing mode/map data or duplicating an already-loaded module.
 if type(State.ModeCatalog) ~= "table" then
     local ModeModule = ClientFolder:FindFirstChild("ModeSelect")
 
@@ -2445,8 +1276,6 @@ if type(State.Data) ~= "table" then
     warn("[PixelTD Mode Select] State.Data is unavailable.")
     return
 end
-
---// Helpers
 local function Notify(title, content, icon)
     pcall(function()
         WindUI:Notify({
@@ -2627,8 +1456,6 @@ local function GetModeLockReason(modeName)
 
     return nil
 end
-
---// Initial selection
 local ModeOptions = GetModes()
 
 if #ModeOptions == 0 then
@@ -2704,10 +1531,7 @@ if SelectedDifficulty == "insane"
     and (not SelectedMap or not SelectedMap.insane) then
     SelectedDifficulty = "easy"
 end
-
---// Window
 local Window = HubWindow
-
 
 local MainTab = Window:Tab({
     Title = "Modes",
@@ -2718,8 +1542,6 @@ local ProgressTab = Window:Tab({
     Title = "Stage Progress",
     Icon = "chart-no-axes-column"
 })
-
---// Dropdown references
 local ModeDropdown
 local MapDropdown
 local ActDropdown
@@ -2929,8 +1751,6 @@ local function SetSelectedMode(modeName)
     UpdateMapControls(SelectedMap and SelectedMap.id, SelectedAct)
     UpdatingUI = false
 end
-
---// Selection section
 local SelectionSection = MainTab:Section({
     Title = "Stage Selection",
     Opened = true
@@ -3031,13 +1851,9 @@ DifficultyDropdown = SelectionSection:Dropdown({
         SelectedDifficulty = difficulty
     end
 })
-
--- Populate dependent dropdowns after all control objects exist.
 UpdatingUI = true
 UpdateMapControls(SelectedMap and SelectedMap.id, SelectedAct)
 UpdatingUI = false
-
---// Stage actions
 local ActionSection = MainTab:Section({
     Title = "Automation",
     Opened = true
@@ -3284,10 +2100,8 @@ ActionSection:Paragraph({
     Title = "Stage Selection",
     Desc = "Stage selection uses the game's own goToStage function. Open Lobby uses the native State.openLobby flow after applying your selected mode, map, act, and difficulty."
 })
-
---// Party lobby and verified Auto Start
 local PartySection = MainTab:Section({
-    Title = "Party & Auto Start",
+    Title = "Auto Start Stage Run",
     Opened = true
 })
 
@@ -3366,9 +2180,6 @@ local function SendPartyLaunch(party, source)
         Notify("Launch Remote Missing", remoteError, "alert-circle")
         return false
     end
-
-    -- Verified from ModeSelect: PartyLaunch is invoked with FireServer()
-    -- and receives no arguments. The source UI sends it only as party host.
     local sent, sendError = pcall(function()
         remote:FireServer()
     end)
@@ -3416,14 +2227,12 @@ local function OpenSelectedLobby()
         SelectedMap,
         SelectedAct,
         SelectedDifficulty,
-        true -- Do not route party lobby selection through AFK Chamber selection.
+        true
     )
 
     if not selected then
         return
     end
-
-    -- A new lobby is a new launch opportunity, even if it uses the same stage.
     LastLaunchPartyKey = nil
     PendingLaunchPartyKey = nil
 
@@ -3516,9 +2325,6 @@ local function StartAutoStartWatcher()
                         and type(currentParty) == "table"
                         and currentParty.host == Player.Name
                         and GetPartyKey(currentParty) == key then
-
-                        -- Record the attempt even if lookup/send fails, to avoid
-                        -- repeatedly firing the same launch while in one lobby.
                         LastLaunchPartyKey = key
                         SendPartyLaunch(currentParty, "Auto Start")
                     end
@@ -3535,8 +2341,8 @@ local function StartAutoStartWatcher()
 end
 
 local AutoStartToggle = PartySection:Toggle({
-    Title = "Auto Start Party",
-    Desc = "When a party appears and you are its host, send the verified PartyLaunch remote once after the selected delay.",
+    Title = "Auto Start Stage Run",
+    Desc = "Automatically start the selected stage run after the lobby is ready and you are the host.",
     Value = false,
 
     Callback = function(value)
@@ -3570,8 +2376,8 @@ PartySection:Button({
 })
 
 PartySection:Button({
-    Title = "Launch Current Party Now",
-    Desc = "Send PartyLaunch immediately. Only works when you are the party host.",
+    Title = "Start Current Stage Run",
+    Desc = "Start the currently selected stage run immediately when you are the host.",
     Icon = "rocket",
     Callback = function()
         local party = State.party
@@ -3583,11 +2389,9 @@ PartySection:Button({
 })
 
 PartySection:Paragraph({
-    Title = "Party Launch Details",
+    Title = "Stage Run Details",
     Desc = "The game's ModeSelect source uses ReplicatedStorage.PixelTDRemotes.PartyLaunch:FireServer() with no arguments, and checks that the local player is the party host. Auto Start follows that same host check and launch signature. It does not attempt to start another player's party."
 })
-
---// Progress tab
 local ProgressSection = ProgressTab:Section({
     Title = "Mode Progress",
     Opened = true
@@ -3646,13 +2450,7 @@ ProgressSection:Button({
         )
     end
 })
-
---// Initialize visible selection labels
 end
-
--- ============================================================
--- TRAIT AUTOMATION
--- ============================================================
 do
     local State = SharedState
     local Traits = State.Traits
@@ -3974,10 +2772,6 @@ do
 
     RefreshTraitUnits()
 end
-
--- ============================================================
--- REWARDS: CODE REDEMPTION, PLAYTIME GIFTS, ADVENT
--- ============================================================
 do
     local CODES = {
         "PATCH1!",
@@ -4015,8 +2809,6 @@ do
         end
         return #parts > 0 and table.concat(parts, ", ") or "nothing"
     end
-
-    -- Code redemption remote can be exposed under ReplicatedStorage or player UI containers.
     local function FindRedeemRemote()
         local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
         local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -4115,8 +2907,6 @@ do
         Icon = "ticket",
         Callback = RunRedeem,
     })
-
-    -- Gifts and Advent follow the supplied ClientState/ReplicatedStorage modules.
     local GiftsState = SharedState
     local GiftsRemote
     local AdventRemote
@@ -4140,8 +2930,6 @@ do
         local adventOK, adventValue = pcall(function() return remotesRoot:WaitForChild("Advent", 5) end)
         if adventOK then AdventRemote = adventValue end
     end
-
-    -- Some releases expose the rewards remotes in PixelTDRemotes instead.
     if not GiftsRemote and SharedRemoteFolder then GiftsRemote = SharedRemoteFolder:FindFirstChild("Gifts") end
     if not AdventRemote and SharedRemoteFolder then AdventRemote = SharedRemoteFolder:FindFirstChild("Advent") end
 
@@ -4381,28 +3169,20 @@ do
         adventToken += 1
     end)
 end
-
--- ============================================================
--- CHANGELOG
--- ============================================================
 do
-    local ChangelogTab = HubWindow:Tab({ Title = "Changelog", Icon = "scroll-text" })
-    local Latest = ChangelogTab:Section({ Title = "Unified Hub", Opened = true })
+    local ChangelogTab = HubWindow:Tab({ Title = "Updates", Icon = "scroll-text" })
+    local Latest = ChangelogTab:Section({ Title = "Updates", Opened = true })
     Latest:Paragraph({
         Title = "Unified Interface",
-        Desc = "All available Pixel TD tools are now organized in one WindUI window with separate tabs.",
+        Desc = "Anime Pixel Defense automation tools are organized in one WindUI window.",
     })
     Latest:Paragraph({
         Title = "Battle & Placement",
         Desc = "Auto start, auto skip, speed control, automatic upgrades, quick placement, unit placement, forfeit, and automatic next or retry.",
     })
     Latest:Paragraph({
-        Title = "Inventory & Traits",
-        Desc = "Unit evolution, best-unit equipment, unequip all, multi-select selling, and automatic trait rerolling.",
-    })
-    Latest:Paragraph({
-        Title = "Modes & Party",
-        Desc = "Story, Raid, and Dungeon selection, stage progression, lobby controls, and party auto start.",
+        Title = "Modes & Stage Runs",
+        Desc = "Story, Raid, and Dungeon selection, stage progression, lobby controls, and automatic stage launch.",
     })
     Latest:Paragraph({
         Title = "Rewards",
@@ -4414,4 +3194,4 @@ do
     })
 end
 
-HubNotify("Pixel TD Hub", "Unified automation loaded. Press RightShift to show or hide the window.", "check-circle", 5)
+HubNotify("Anime Pixel Defense", "Unified automation loaded. Press RightShift to show or hide the window.", "check-circle", 5)
