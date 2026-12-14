@@ -22,7 +22,7 @@ end
 
 local HubWindow = WindUI:CreateWindow({
     Title = "Anime Pixel Defense",
-    Author = "Over",
+    Author = "by Ovei",
     Icon = "gamepad-2",
     Folder = "AnimePixelDefense",
     Theme = "Dark",
