@@ -2016,12 +2016,15 @@ RebirthAutoMaxToggle = RebirthTab:Toggle({
     end,
 })
 
-MainTab:Divider()
+local MachineTab = Window:Tab({ Title = "Machine", Icon = "lucide:factory" })
+if not MachineTab then
+    error("[Climb] Failed to create Machine tab.")
+end
 
 local GoldenOptions, GoldenOptionMap = BuildPetOptions("golden")
 PetOptionMaps.golden = GoldenOptionMap
 
-PetDropdowns.golden = MainTab:Dropdown({
+PetDropdowns.golden = MachineTab:Dropdown({
     Title = "Golden Machine Pet",
     Desc = Features.Machines and "Choose an owned pet type accepted by the Golden machine." or "Machines module not loaded.",
     Values = GoldenOptions,
@@ -2033,7 +2036,7 @@ PetDropdowns.golden = MainTab:Dropdown({
     end,
 })
 
-AmountInputs.golden = MainTab:Input({
+AmountInputs.golden = MachineTab:Input({
     Title = "Golden Pets per Roll",
     Desc = "Number of copies to use in one Golden machine roll.",
     Value = "1",
@@ -2044,7 +2047,7 @@ AmountInputs.golden = MainTab:Input({
     end,
 })
 
-MainTab:Toggle({
+MachineTab:Toggle({
     Title = "Auto Craft Golden",
     Desc = "Runs after snowflake collection when selected pets are available.",
     Icon = "lucide:sparkles",
@@ -2064,12 +2067,12 @@ MainTab:Toggle({
     end,
 })
 
-MainTab:Divider()
+MachineTab:Divider()
 
 local RainbowOptions, RainbowOptionMap = BuildPetOptions("rainbow")
 PetOptionMaps.rainbow = RainbowOptionMap
 
-PetDropdowns.rainbow = MainTab:Dropdown({
+PetDropdowns.rainbow = MachineTab:Dropdown({
     Title = "Rainbow Machine Pet",
     Desc = Features.Machines and "Choose an owned Golden pet type accepted by the Rainbow machine." or "Machines module not loaded.",
     Values = RainbowOptions,
@@ -2081,7 +2084,7 @@ PetDropdowns.rainbow = MainTab:Dropdown({
     end,
 })
 
-AmountInputs.rainbow = MainTab:Input({
+AmountInputs.rainbow = MachineTab:Input({
     Title = "Rainbow Pets per Roll",
     Desc = "Number of Golden copies to use in one Rainbow machine roll.",
     Value = "1",
@@ -2092,7 +2095,7 @@ AmountInputs.rainbow = MainTab:Input({
     end,
 })
 
-MainTab:Toggle({
+MachineTab:Toggle({
     Title = "Auto Craft Rainbow",
     Desc = "Runs after snowflake collection when selected pets are available.",
     Icon = "lucide:sparkles",
@@ -2112,7 +2115,7 @@ MainTab:Toggle({
     end,
 })
 
-MainTab:Toggle({
+MachineTab:Toggle({
     Title = "Include Higher-Level Pets",
     Desc = "Off by default to protect pets above level 1.",
     Icon = "lucide:layers",
@@ -2129,7 +2132,7 @@ MainTab:Toggle({
     end,
 })
 
-MainTab:Button({
+MachineTab:Button({
     Title = "Refresh Pet Lists",
     Desc = "Update the available pets and their inventory counts.",
     Icon = "lucide:refresh-cw",
