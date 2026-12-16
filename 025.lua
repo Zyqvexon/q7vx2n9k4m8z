@@ -2036,6 +2036,16 @@ PetDropdowns.golden = MachineTab:Dropdown({
     end,
 })
 
+MachineTab:Button({
+    Title = "Refresh Golden Pets",
+    Desc = "Reload owned Golden-compatible pets and inventory counts.",
+    Icon = "lucide:refresh-cw",
+    Callback = function()
+        RefreshPetDropdown("golden")
+        Notify("Golden Pets", "Golden machine pet list refreshed.")
+    end,
+})
+
 AmountInputs.golden = MachineTab:Input({
     Title = "Golden Pets per Roll",
     Desc = "Number of copies to use in one Golden machine roll.",
@@ -2084,6 +2094,16 @@ PetDropdowns.rainbow = MachineTab:Dropdown({
     end,
 })
 
+MachineTab:Button({
+    Title = "Refresh Rainbow Pets",
+    Desc = "Reload owned Rainbow-compatible pets and inventory counts.",
+    Icon = "lucide:refresh-cw",
+    Callback = function()
+        RefreshPetDropdown("rainbow")
+        Notify("Rainbow Pets", "Rainbow machine pet list refreshed.")
+    end,
+})
+
 AmountInputs.rainbow = MachineTab:Input({
     Title = "Rainbow Pets per Roll",
     Desc = "Number of Golden copies to use in one Rainbow machine roll.",
@@ -2129,17 +2149,6 @@ MachineTab:Toggle({
         if callbacksReady then
             Notify("Auto Craft", Value and "Higher-level pets allowed" or "Only level 1 pets will be used")
         end
-    end,
-})
-
-MachineTab:Button({
-    Title = "Refresh Pet Lists",
-    Desc = "Update the available pets and their inventory counts.",
-    Icon = "lucide:refresh-cw",
-    Callback = function()
-        RefreshPetDropdown("golden")
-        RefreshPetDropdown("rainbow")
-        Notify("Auto Craft", "Pet lists refreshed.")
     end,
 })
 
