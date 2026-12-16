@@ -2221,21 +2221,6 @@ RebirthAutoMaxToggle = RebirthTab:Toggle({
 
 local MachinesTab = Window:Tab({ Title = "Machines", Icon = "lucide:star" })
 
-local GoldenSection = MachinesTab:Section({
-    Title = "Golden Machine",
-    TextSize = 16,
-})
-
-local RainbowSection = MachinesTab:Section({
-    Title = "Rainbow Machine",
-    TextSize = 16,
-})
-
-local MachineOptionsSection = MachinesTab:Section({
-    Title = "Options",
-    TextSize = 16,
-})
-
 local GoldenOptions, GoldenOptionMap = BuildPetOptions("golden")
 PetOptionMaps.golden = GoldenOptionMap
 
