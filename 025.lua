@@ -8,6 +8,8 @@ local TweenService = game:GetService("TweenService")
 local LocalPlayer = Players.LocalPlayer
 local ClimbClient = ReplicatedStorage:WaitForChild("ClimbClient", 15)
 local ClimbShared = ReplicatedStorage:WaitForChild("ClimbShared", 15)
+local ClimbRemotes = ReplicatedStorage:FindFirstChild("ClimbRemotes") or ReplicatedStorage:WaitForChild("ClimbRemotes", 15)
+local ActionRemote = ClimbRemotes and ClimbRemotes:FindFirstChild("Action")
 
 local function SafeRequire(module, name)
     if not module then
@@ -22,14 +24,18 @@ local function SafeRequire(module, name)
     return result
 end
 
-local Tap = SafeRequire(ClimbClient:FindFirstChild("Tap"), "Tap")
-local State = SafeRequire(ClimbClient:FindFirstChild("State"), "State")
-local Config = SafeRequire(ClimbShared:FindFirstChild("Config"), "Config")
-local Hatch = SafeRequire(ClimbClient:FindFirstChild("Hatch"), "Hatch")
-local Index = SafeRequire(ClimbClient:FindFirstChild("Index"), "Index")
-local Net = SafeRequire(ClimbShared:FindFirstChild("Net"), "Net")
+local function FindChild(parent, name)
+    return parent and parent:FindFirstChild(name) or nil
+end
+
+local Tap = SafeRequire(FindChild(ClimbClient, "Tap"), "Tap")
+local State = SafeRequire(FindChild(ClimbClient, "State"), "State")
+local Config = SafeRequire(FindChild(ClimbShared, "Config"), "Config")
+local Hatch = SafeRequire(FindChild(ClimbClient, "Hatch"), "Hatch")
+local Index = SafeRequire(FindChild(ClimbClient, "Index"), "Index")
+local Net = SafeRequire(FindChild(ClimbShared, "Net"), "Net")
 local Calc = nil
-local CalcModule = ClimbShared:FindFirstChild("Calc")
+local CalcModule = FindChild(ClimbShared, "Calc")
 if CalcModule then
     local ok, r = pcall(require, CalcModule)
     if ok and type(r) == "table" then Calc = r end
@@ -94,10 +100,7 @@ local Features = {
         and type(State) == "table"
         and type(State.action) == "function"
         and type(Config.MACHINES) == "table",
-    PetEquip = State and Config
-        and type(State) == "table"
-        and type(State.action) == "function"
-        and type(Config.PETS) == "table",
+    PetEquip = ActionRemote ~= nil and ActionRemote:IsA("RemoteFunction"),
 }
 
 local AutoTap = false
@@ -234,7 +237,6 @@ local HatchLastNotice = 0
 local HatchLastErrorNotice = 0
 local HatchCooldown = 0.10
 
--- Shared automation/teleport controller.
 local StartUnifiedAutomation = nil
 local HasLiveSnowflakes = nil
 local GetMachineWorkState = nil
@@ -971,11 +973,8 @@ end
 local AutoGolden = false
 local AutoRainbow = false
 local AutoEquipBest = false
-local AutoEquipBusy = false
-local AutoEquipLastRun = 0
-local AutoEquipRetryAfter = 0
-local AutoEquipLastFailureNotice = 0
-local AutoEquipLastFailure = nil
+local AutoEquipWorkerRunning = false
+local AutoEquipFailureNotice = 0
 local IncludeHigherLevels = false
 local SelectedPet = { golden = nil, rainbow = nil }
 local AmountPerRoll = { golden = 1, rainbow = 1 }
@@ -1275,8 +1274,6 @@ local function BuildPetOptions(Category)
         return Options, OptionMap, LabelByPetId
     end
 
-    -- Show every owned pet type that this machine accepts, including equipped
-    -- and higher-level copies. Ready count still follows the safety filters.
     local Inventory = GetPetDropdownInventory(Definition)
     local PetIds = {}
 
@@ -1427,220 +1424,39 @@ local function SetAmountPerRoll(Category, Text)
     end
 end
 
-local function GetPetVariantRank(Pet)
-    if Pet.r == true then return 3 end
-    if Pet.g == true then return 2 end
-    return 1
-end
-
-local function GetPetPowerScore(Pet)
-    local PetDefinition = Config.PETS and Config.PETS[Pet.id]
-    local Variant = Pet.r == true and "r" or (Pet.g == true)
-
-    local CandidatePower = tonumber(Pet.power or Pet.Power)
-    if not CandidatePower and type(Calc) == "table" and type(Calc.petPower) == "function" then
-        local Success, Result = pcall(Calc.petPower, Pet.id, Variant)
-        if Success and type(Result) == "number" then
-            CandidatePower = Result
-        end
-        if not CandidatePower then
-            local BaseSuccess, BaseResult = pcall(Calc.petPower, Pet.id, false)
-            if BaseSuccess and type(BaseResult) == "number" then
-                CandidatePower = BaseResult
-            end
-        end
+local function StartAutoEquipBestWorker()
+    if AutoEquipWorkerRunning or not AutoEquipBest or not Features.PetEquip then
+        return
     end
 
-    if not CandidatePower and type(PetDefinition) == "table" then
-        CandidatePower = tonumber(
-            PetDefinition.power or PetDefinition.Power
-            or PetDefinition.basePower or PetDefinition.BasePower
-            or PetDefinition.value or PetDefinition.Value
-        )
-    end
+    AutoEquipWorkerRunning = true
+    task.spawn(function()
+        while AutoEquipBest do
+            local Success, Result = pcall(function()
+                return ActionRemote:InvokeServer("equipBest")
+            end)
 
-    return CandidatePower or 0
-end
-
-local function GetEquipCapacity(Data)
-    local Keys = {
-        "maxEquipped", "maxEq", "eqMax", "equipSlots", "petSlots",
-        "maxPetSlots", "petEquipSlots", "maxPetsEquipped"
-    }
-
-    local function ReadCapacity(Source)
-        if type(Source) ~= "table" then return nil end
-        for _, Key in ipairs(Keys) do
-            local Value = tonumber(Source[Key])
-            if Value and Value >= 1 then return math.floor(Value) end
-        end
-        return nil
-    end
-
-    local Capacity = ReadCapacity(Data)
-    if not Capacity then Capacity = ReadCapacity(Data and Data.passes) end
-    if not Capacity then
-        Capacity = tonumber(
-            Config.PET_SLOTS or Config.MAX_EQUIPPED_PETS
-            or Config.EQUIP_SLOTS or Config.PET_EQUIP_SLOTS
-            or Config.MAX_PET_SLOTS
-        )
-    end
-    if not Capacity and LocalPlayer then
-        for _, Attribute in ipairs({ "PetSlots", "MaxPetSlots", "EquipSlots", "MaxEquippedPets" }) do
-            local Value = tonumber(LocalPlayer:GetAttribute(Attribute))
-            if Value and Value >= 1 then
-                Capacity = Value
-                break
-            end
-        end
-    end
-
-    local Equipped = type(Data) == "table" and type(Data.eq) == "table" and #Data.eq or 0
-    Capacity = math.max(tonumber(Capacity) or 3, Equipped)
-    return math.max(1, math.floor(Capacity))
-end
-
-local function IsReservedForMachine(Pet)
-    if AutoGolden and SelectedPet.golden == Pet.id then
-        local _, Definition = GetCategoryMachineDefinition("golden")
-        if Definition and IsPetAcceptedByMachine(Pet, Definition) then return true end
-    end
-    if AutoRainbow and SelectedPet.rainbow == Pet.id then
-        local _, Definition = GetCategoryMachineDefinition("rainbow")
-        if Definition and IsPetAcceptedByMachine(Pet, Definition) then return true end
-    end
-    return false
-end
-
-local function BuildBestEquipPlan()
-    local Data = State and State.data
-    if type(Data) ~= "table" or type(Data.pets) ~= "table" then
-        return {}, {}, 0
-    end
-
-    local Candidates = {}
-    for InventoryKey, Pet in pairs(Data.pets) do
-        if type(Pet) == "table" and type(Pet.id) == "string"
-            and type(Config.PETS and Config.PETS[Pet.id]) == "table"
-            and not IsReservedForMachine(Pet) then
-            table.insert(Candidates, {
-                Key = InventoryKey,
-                Power = GetPetPowerScore(Pet),
-                Level = math.max(1, math.floor(tonumber(Pet.lv) or 1)),
-                Variant = GetPetVariantRank(Pet),
-                Id = Pet.id,
-            })
-        end
-    end
-
-    table.sort(Candidates, function(A, B)
-        if A.Power ~= B.Power then return A.Power > B.Power end
-        if A.Level ~= B.Level then return A.Level > B.Level end
-        if A.Variant ~= B.Variant then return A.Variant > B.Variant end
-        return tostring(A.Key) < tostring(B.Key)
-    end)
-
-    local Capacity = GetEquipCapacity(Data)
-    local Targets, TargetSet = {}, {}
-    for Index = 1, math.min(Capacity, #Candidates) do
-        local Key = Candidates[Index].Key
-        Targets[#Targets + 1] = Key
-        TargetSet[tostring(Key)] = true
-    end
-
-    local CurrentSet = GetEquippedKeySet(Data)
-    local Changes = {}
-    for _, Key in ipairs(type(Data.eq) == "table" and Data.eq or {}) do
-        if not TargetSet[tostring(Key)] then
-            Changes[#Changes + 1] = Key
-        end
-    end
-    for _, Key in ipairs(Targets) do
-        if not CurrentSet[tostring(Key)] then
-            Changes[#Changes + 1] = Key
-        end
-    end
-
-    return Changes, TargetSet, Capacity
-end
-
-local function HasBestEquipWork()
-    if not AutoEquipBest or not Features.PetEquip or State.loaded ~= true
-        or os.clock() < AutoEquipRetryAfter then
-        return false
-    end
-    local Changes = BuildBestEquipPlan()
-    return #Changes > 0
-end
-
-local function TryEquipBestPets()
-    if not AutoEquipBest or AutoEquipBusy or not Features.PetEquip or State.loaded ~= true then
-        return false, "Pet inventory is not ready."
-    end
-
-    if os.clock() - AutoEquipLastRun < 2 or os.clock() < AutoEquipRetryAfter then
-        return false, "Equip cooldown."
-    end
-
-    local Changes = BuildBestEquipPlan()
-    if #Changes == 0 then return false, "Your best pets are already equipped." end
-
-    AutoEquipBusy = true
-    AutoEquipLastRun = os.clock()
-    local Changed = 0
-
-    for _, InventoryKey in ipairs(Changes) do
-        if not AutoEquipBest then break end
-
-        local BeforeSet = GetEquippedKeySet(State.data)
-        local WasEquipped = BeforeSet[tostring(InventoryKey)] == true
-        local ShouldBeEquipped = not WasEquipped
-        local CallSuccess, ActionSuccess, Result, ActionError = pcall(
-            State.action,
-            "equip",
-            InventoryKey
-        )
-
-        local Updated = false
-        if CallSuccess and ActionSuccess == true then
-            for _ = 1, 6 do
-                task.wait(0.12)
-                local CurrentSet = GetEquippedKeySet(State.data)
-                if (CurrentSet[tostring(InventoryKey)] == true) == ShouldBeEquipped then
-                    Updated = true
-                    break
+            if not Success then
+                warn("[Auto Equip Best] Request failed: " .. tostring(Result))
+                if os.clock() - AutoEquipFailureNotice > 8 then
+                    AutoEquipFailureNotice = os.clock()
+                    Notify("Auto Equip Best", "The equipBest request failed. Check the output.")
                 end
             end
-        end
 
-        if CallSuccess and ActionSuccess == true and Updated then
-            Changed = Changed + 1
-        else
-            local Reason = tostring(
-                ActionError or Result or ActionSuccess
-                or "The equipped-pet list did not update after the request."
-            )
-            AutoEquipRetryAfter = os.clock() + 20
-            if os.clock() - AutoEquipLastFailureNotice > 8 or AutoEquipLastFailure ~= Reason then
-                AutoEquipLastFailureNotice = os.clock()
-                AutoEquipLastFailure = Reason
-                warn("[Auto Equip Best] Equip request was rejected or not confirmed: " .. Reason)
-                Notify("Auto Equip Best", "The game did not confirm the equip change. Check the output.")
+            for _ = 1, 40 do
+                if not AutoEquipBest then
+                    break
+                end
+                task.wait(0.25)
             end
-            break
         end
-    end
 
-    AutoEquipBusy = false
-    if Changed > 0 then
-        AutoEquipRetryAfter = 0
-        AutoEquipLastFailure = nil
-        RefreshPetDropdown("golden")
-        RefreshPetDropdown("rainbow")
-        return true, "Updated " .. tostring(Changed) .. " pet slot(s)."
-    end
-    return false, "No equip changes were accepted."
+        AutoEquipWorkerRunning = false
+        if AutoEquipBest then
+            StartAutoEquipBestWorker()
+        end
+    end)
 end
 
 HasLiveSnowflakes = function()
@@ -1729,7 +1545,7 @@ GetMachineWorkState = function(Category)
 end
 
 local function AnyPriorityAutomationEnabled()
-    return AutoHatch or AutoSnow or AutoGolden or AutoRainbow or AutoEquipBest
+    return AutoHatch or AutoSnow or AutoGolden or AutoRainbow
 end
 
 local function AnyTeleportAutomationEnabled()
@@ -1766,7 +1582,6 @@ local function RunUnifiedAutomation()
         if teleportInProgress or UnifiedTeleportBusy then
             task.wait(0.1)
         elseif AutoSnow and HasLiveSnowflakes() then
-            -- Priority 1: collect every live snowflake before other travel tasks.
             local Success, Result = pcall(CollectNextSnowflake)
             if not Success then
                 warn("[Climb] Unified snowflake task failed: " .. tostring(Result))
@@ -1777,7 +1592,6 @@ local function RunUnifiedAutomation()
             local RainbowPending, RainbowReady = GetMachineWorkState("rainbow")
 
             if GoldenPending and GoldenReady then
-                -- Priority 2: Golden machine.
                 local Success, Result = pcall(CraftCategory, "golden")
                 if not Success then
                     warn("[Climb] Golden machine task failed: " .. tostring(Result))
@@ -1786,7 +1600,6 @@ local function RunUnifiedAutomation()
                     task.wait(Result and 0.12 or 0.25)
                 end
             elseif RainbowPending and RainbowReady then
-                -- Priority 2: Rainbow machine.
                 local Success, Result = pcall(CraftCategory, "rainbow")
                 if not Success then
                     warn("[Climb] Rainbow machine task failed: " .. tostring(Result))
@@ -1795,22 +1608,8 @@ local function RunUnifiedAutomation()
                     task.wait(Result and 0.12 or 0.25)
                 end
             elseif GoldenPending or RainbowPending then
-                -- A machine has eligible pets but is still in its request cooldown.
                 task.wait(0.15)
-            elseif AutoEquipBest and HasBestEquipWork() then
-                -- Equip maintenance runs after snowflakes and machine crafting,
-                -- but before hatching; the scheduler resumes hatching once stable.
-                local Success, Changed, Message = pcall(TryEquipBestPets)
-                if not Success then
-                    warn("[Climb] Auto Equip Best failed: " .. tostring(Changed))
-                    task.wait(0.75)
-                elseif Changed then
-                    task.wait(0.35)
-                else
-                    task.wait(0.8)
-                end
             elseif AutoHatch then
-                -- Priority 3: hatch only when snow and machine work are not pending.
                 if State.loaded ~= true or not SelectedEggId or not HatchAvailable or IsHatchBusy() then
                     task.wait(0.15)
                 else
@@ -1906,22 +1705,20 @@ MainTab:Divider()
 
 MainTab:Toggle({
     Title = "Auto Equip Best",
-    Desc = Features.PetEquip and "Automatically equips your highest-power pets after snowflake and machine tasks." or "Pet equip data is unavailable.",
+    Desc = Features.PetEquip and "Uses the game's equipBest action independently of hatching, snowflakes, and machine crafting." or "ClimbRemotes.Action RemoteFunction is unavailable.",
     Icon = "lucide:award",
     Type = "Checkbox",
     Value = false,
     Flag = "AutoEquipBest",
     Callback = function(state)
         if state and not Features.PetEquip then
-            Notify("Auto Equip Best", "Pet inventory or equip action is unavailable.")
+            Notify("Auto Equip Best", "ClimbRemotes.Action RemoteFunction is unavailable.")
             return
         end
         AutoEquipBest = state
         if state then
-            AutoEquipRetryAfter = 0
-            AutoEquipLastFailure = nil
+            StartAutoEquipBestWorker()
         end
-        StartMachineWorker()
         if callbacksReady then
             Notify("Auto Equip Best", state and "Enabled" or "Disabled")
         end
@@ -2219,14 +2016,14 @@ RebirthAutoMaxToggle = RebirthTab:Toggle({
     end,
 })
 
-local MachinesTab = Window:Tab({ Title = "Machines", Icon = "lucide:star" })
+MainTab:Divider()
 
 local GoldenOptions, GoldenOptionMap = BuildPetOptions("golden")
 PetOptionMaps.golden = GoldenOptionMap
 
-PetDropdowns.golden = GoldenSection:Dropdown({
-    Title = "Select Pet",
-    Desc = Features.Machines and "All owned regular pets accepted by the Golden machine are listed here." or "Machines module not loaded.",
+PetDropdowns.golden = MainTab:Dropdown({
+    Title = "Golden Machine Pet",
+    Desc = Features.Machines and "Choose an owned pet type accepted by the Golden machine." or "Machines module not loaded.",
     Values = GoldenOptions,
     Value = GoldenOptions[1],
     AllowNone = true,
@@ -2236,8 +2033,8 @@ PetDropdowns.golden = GoldenSection:Dropdown({
     end,
 })
 
-AmountInputs.golden = GoldenSection:Input({
-    Title = "Pets per Roll",
+AmountInputs.golden = MainTab:Input({
+    Title = "Golden Pets per Roll",
     Desc = "Number of copies to use in one Golden machine roll.",
     Value = "1",
     Type = "Input",
@@ -2247,9 +2044,9 @@ AmountInputs.golden = GoldenSection:Input({
     end,
 })
 
-GoldenSection:Toggle({
+MainTab:Toggle({
     Title = "Auto Craft Golden",
-    Desc = "Runs after snowflake collection and before hatching when selected pets are available.",
+    Desc = "Runs after snowflake collection when selected pets are available.",
     Icon = "lucide:sparkles",
     Type = "Checkbox",
     Value = false,
@@ -2267,12 +2064,14 @@ GoldenSection:Toggle({
     end,
 })
 
+MainTab:Divider()
+
 local RainbowOptions, RainbowOptionMap = BuildPetOptions("rainbow")
 PetOptionMaps.rainbow = RainbowOptionMap
 
-PetDropdowns.rainbow = RainbowSection:Dropdown({
-    Title = "Select Pet",
-    Desc = Features.Machines and "All owned Golden pets accepted by the Rainbow machine are listed here." or "Machines module not loaded.",
+PetDropdowns.rainbow = MainTab:Dropdown({
+    Title = "Rainbow Machine Pet",
+    Desc = Features.Machines and "Choose an owned Golden pet type accepted by the Rainbow machine." or "Machines module not loaded.",
     Values = RainbowOptions,
     Value = RainbowOptions[1],
     AllowNone = true,
@@ -2282,8 +2081,8 @@ PetDropdowns.rainbow = RainbowSection:Dropdown({
     end,
 })
 
-AmountInputs.rainbow = RainbowSection:Input({
-    Title = "Pets per Roll",
+AmountInputs.rainbow = MainTab:Input({
+    Title = "Rainbow Pets per Roll",
     Desc = "Number of Golden copies to use in one Rainbow machine roll.",
     Value = "1",
     Type = "Input",
@@ -2293,9 +2092,9 @@ AmountInputs.rainbow = RainbowSection:Input({
     end,
 })
 
-RainbowSection:Toggle({
+MainTab:Toggle({
     Title = "Auto Craft Rainbow",
-    Desc = "Runs after snowflake collection and before hatching when selected pets are available.",
+    Desc = "Runs after snowflake collection when selected pets are available.",
     Icon = "lucide:sparkles",
     Type = "Checkbox",
     Value = false,
@@ -2313,7 +2112,7 @@ RainbowSection:Toggle({
     end,
 })
 
-MachineOptionsSection:Toggle({
+MainTab:Toggle({
     Title = "Include Higher-Level Pets",
     Desc = "Off by default to protect pets above level 1.",
     Icon = "lucide:layers",
@@ -2330,7 +2129,7 @@ MachineOptionsSection:Toggle({
     end,
 })
 
-MachineOptionsSection:Button({
+MainTab:Button({
     Title = "Refresh Pet Lists",
     Desc = "Update the available pets and their inventory counts.",
     Icon = "lucide:refresh-cw",
