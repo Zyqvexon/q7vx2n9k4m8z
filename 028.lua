@@ -7,17 +7,22 @@ if type(getgenv) == "function" then
 end
 
 function _VH_GetExecutorName()
-	local function readName(getter)
-		if type(getter) ~= "function" then return nil end
-		local ok, value = pcall(getter)
+	local function readName(globalName)
+		local ok, value = pcall(function()
+			local getter = type(GlobalEnv) == "table" and GlobalEnv[globalName] or nil
+			if type(getter) ~= "function" then getter = _G[globalName] end
+			if type(getter) ~= "function" then return nil end
+			return getter()
+		end)
 		if not ok or type(value) ~= "string" then return nil end
 		value = string.gsub(value, "^%s*(.-)%s*$", "%1")
-		return value ~= "" and value or nil
+		if value == "" then return nil end
+		return string.sub(value, 1, 64)
 	end
-	return readName(identifyexecutor) or readName(getexecutorname) or "Unknown Executor"
+	return readName("identifyexecutor") or readName("getexecutorname") or "Unknown Executor"
 end
 
-HubVersion = "2.1.1"
+HubVersion = "2.1.0"
 HomeFallbackGameImage = ""
 VeloxThemeMode = "Auto"
 if type(GlobalEnv.VeloxTheme) == "string" then VeloxThemeMode = GlobalEnv.VeloxTheme end
@@ -384,12 +389,17 @@ isTransitioning = false
 PanelScaleLayoutGeneration = 0
 SearchDebounceGeneration = 0
 IsBindingKey = false
-local tenFootInterface = false
-if GuiService and type(GuiService.IsTenFootInterface) == "function" then
-	local tenFootOk, tenFootResult = pcall(function() return GuiService:IsTenFootInterface() end)
-	tenFootInterface = tenFootOk and tenFootResult == true
-end
-IsMobile = UserInputService.TouchEnabled and (not UserInputService.MouseEnabled or (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.Y <= 800) or tenFootInterface)
+local tenFootOk, tenFootResult = pcall(function()
+	return GuiService and GuiService:IsTenFootInterface() == true
+end)
+local tenFootInterface = tenFootOk and tenFootResult == true
+local smallViewport = false
+local cameraOk, cameraHeight = pcall(function()
+	local camera = workspace.CurrentCamera
+	return camera and camera.ViewportSize.Y or nil
+end)
+if cameraOk and type(cameraHeight) == "number" then smallViewport = cameraHeight <= 800 end
+IsMobile = UserInputService.TouchEnabled and (not UserInputService.MouseEnabled or smallViewport or tenFootInterface)
 CARD_BUILD_CHUNK = IsMobile and 4 or 8
 _VH_CleanupDone = false
 mainDragConnection, floatDragConnection = nil, nil
@@ -5616,11 +5626,19 @@ _VH_UpdateFilterControl()
 HubChangelog = {
 	{
 		Version = "v" .. HubVersion,
-		Title = "Stability & Mobile Performance",
+		Title = "Card Animations, Catalog Reliability & Stability",
 		Items = {
+			"Script cards now react to presses with a smooth scale-down and soft fade that returns instantly. It handles rapid taps and scrolling without delaying the card action.",
+			"Catalog loading validates every entry, skips broken ones without breaking the list, and tells you how many were skipped.",
+			"Added a backup catalog mirror and an offline saved copy, so the hub still loads when the main source is unreachable.",
+			"Settings are now versioned and migrate automatically. A damaged settings file is backed up instead of silently reset.",
+			"Large catalogs build in small batches and card images load as you scroll, keeping the hub responsive and lighter on memory.",
+			"Search skips redundant refreshes, and recommendation updates no longer redraw cards that did not change.",
+			"Added Copy Diagnostics in Settings, a Cached status for offline catalogs, and clearer catalog and background error messages.",
+			"Card buttons are taller on mobile for easier tapping.",
 			"Executor detection now uses protected calls and a shared fallback, so an unsupported executor-name API cannot interrupt startup or diagnostics.",
 			"Startup now validates required services and stops cleanly if LocalPlayer is not available within 15 seconds.",
-			"Raw catalog and script downloads now use bounded timeouts, limited retries, and shorter maximum backoff delays.",
+			"Script downloads now use bounded timeouts, limited retries, and shorter maximum backoff delays; catalog requests retain their existing timeout and mirror fallback.",
 			"Cleanup is idempotent, connection disconnections are protected, and new connections are rejected after unload begins.",
 			"UI action errors are logged instead of being silently discarded, and tween creation failures no longer interrupt the caller.",
 			"Mobile devices build catalog cards in smaller batches and use a lower update rate for decorative Christmas animations."
@@ -5674,7 +5692,6 @@ HubChangelog = {
 		}
 	}
 }
-
 function _VH_SurfaceCard(parent, order, accent)
 	local card = Instance.new("Frame", parent)
 	card.Size = UDim2.new(1, -2, 0, 0)
