@@ -1,4 +1,4 @@
--- Velox Decompiler V17 | Report-style export layout
+-- Velox Decompiler V18 | Minimal export and worker-recovery update
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,7 +6039,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts_V17.txt",
+    outputFile = "Decompiled_Scripts_V18.txt",
     yieldEvery = 3,
     inventoryYieldEvery = 400,
     autoStart = true,
@@ -6221,7 +6221,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX  /  DECOMPILER V17",
+        "VELOX  /  DECOMPILER V18",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6608,6 +6608,9 @@ local function startAutoDecompile()
     resetDecompilerStats()
 
     task.spawn(function()
+        -- Protect the whole scan worker so an unexpected runtime error cannot
+        -- leave the GUI permanently stuck in the running state.
+        local workerOk, workerError = xpcall(function()
         local startedAt = os.clock()
         local targets = {}
         local output = {}
@@ -6833,18 +6836,6 @@ local function startAutoDecompile()
         -- explicitly marked as not collected rather than implying they are empty.
         local decompiledCount = #output + #partialOutput
         local report = {
-            "__   __ ______ _      ____  __",
-            "\\ \\ / /|  ____| |    / __ \\ / /",
-            " \\ V / | |__  | |   | |  | / /",
-            "  > <  |  __| | |   | |  | \\ \\",
-            " / . \\ | |____| |___| |__| |\\ \\",
-            "/_/ \\_\\|______|______\\____/ |_\\",
-            "             VELOX DECOMPILER V17",
-            "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"),
-            "Status: " .. (cancelled and "Cancelled (partial report)" or "Completed"),
-            "Scope: Client-visible LocalScripts and ModuleScripts only; server-only source is unavailable here.",
-            "Reconstructed source may differ from the original; syntax checks do not prove equivalent behavior.",
-            "",
             string.format(
                 "Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
                 decompiledCount,
@@ -6944,7 +6935,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Decompiler V17] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Decompiler V18] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             DecompilerState.exported,
             DecompilerState.partials,
@@ -6952,6 +6943,27 @@ local function startAutoDecompile()
             DecompilerState.failures,
             DecompilerSettings.outputFile
         ))
+        end, function(err)
+            local message = tostring(err)
+            if type(debug) == "table" and type(debug.traceback) == "function" then
+                return debug.traceback(message, 2)
+            end
+            return message
+        end)
+
+        if not workerOk then
+            DecompilerState.running = false
+            local message = tostring(workerError)
+            pcall(
+                updateDecompilerGui,
+                "Worker error",
+                DecompilerState.current,
+                DecompilerState.total,
+                message,
+                "ERROR"
+            )
+            warn("[Velox Decompiler] Scan worker failed: " .. message)
+        end
     end)
 
     return true
@@ -6967,7 +6979,7 @@ else
         "Ready",
         0,
         0,
-        "V17: Report-style export with validated, partial, and failure sections.",
+        "V18: minimal export with scan-worker recovery and validated, partial, and failure reporting.",
         "READY"
     )
 end
