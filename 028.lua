@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V19 | Minimal export and worker-recovery update
+-- Velox Hub Decompiler V20 | Plain-comment report formatting update
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -4132,7 +4132,7 @@ local function generateDisassemblyText(decoded)
 
     local lines = {}
     table.insert(lines, "-- Full Disassembly")
-    table.insert(lines, "-- =================")
+    table.insert(lines, "--")
     table.insert(lines, string_format("-- Bytecode version: %d", decoded.version or 0))
     table.insert(lines, string_format("-- Encoding key: %d", decoded.encodingKey or 0))
     table.insert(lines, string_format("-- Proto count: %d", decoded.protoCount or 0))
@@ -6039,7 +6039,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts_V19.txt",
+    outputFile = "Decompiled_Scripts_V20.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
@@ -6257,7 +6257,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V19",
+        "VELOX HUB  /  DECOMPILER V20",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6797,7 +6797,7 @@ local function startAutoDecompile()
                         failedBytecode[rawBytecode] = failureReason
                     end
                     disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
-                        "\n\n============================================================\n[%s] %s\nReason: %s\n============================================================\n%s",
+                        "\n\n-- [%s] %s\n-- Reason: %s\n\n%s",
                         item.kind,
                         item.path,
                         failureReason,
@@ -6809,14 +6809,14 @@ local function startAutoDecompile()
                         partialBytecode[rawBytecode] = item.path
                     end
                     partialOutput[#partialOutput + 1] = string.format(
-                        "\n\n============================================================\n[%s] %s\nValidation: PARTIAL / UNVERIFIED\nReason:\n%s\n============================================================\n%s",
+                        "\n\n-- [%s] %s\n-- Validation: PARTIAL / UNVERIFIED\n-- Reason:\n%s\n\n%s",
                         item.kind,
                         item.path,
                         tostring(qualityReason),
                         sourceText
                     )
                     disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
-                        "\n\n============================================================\n[%s] %s\nPartial-output diagnostics\n============================================================\n%s",
+                        "\n\n-- [%s] %s\n-- Partial-output diagnostics\n\n%s",
                         item.kind,
                         item.path,
                         buildDisassemblyDiagnostic(rawBytecode)
@@ -6827,7 +6827,7 @@ local function startAutoDecompile()
                         successfulBytecode[rawBytecode] = item.path
                     end
                     output[#output + 1] = string.format(
-                        "\n\n============================================================\n[%s] %s\nValidation: Luau syntax passed; semantics not guaranteed\n============================================================\n%s",
+                        "\n\n-- [%s] %s\n-- Validation: Luau syntax passed; semantics not guaranteed\n\n%s",
                         item.kind,
                         item.path,
                         sourceText
@@ -6887,15 +6887,14 @@ local function startAutoDecompile()
         -- explicitly marked as not collected rather than implying they are empty.
         local decompiledCount = #output + #partialOutput
         local report = {
-            "============================================================",
-            "                    VELOX HUB DECOMPILER",
-            "Generated: " .. generatedAt,
-            "Executor: " .. executorLabel,
-            string.format("Decompile time: %.2f seconds", elapsedSeconds),
-            "Status: " .. (cancelled and "Cancelled (partial results)" or "Completed"),
-            "============================================================",
+            "-- Velox Hub Decompiler",
+            "-- Generated: " .. generatedAt,
+            "-- Executor: " .. executorLabel,
+            string.format("-- Decompile time: %.2f seconds", elapsedSeconds),
+            "-- Status: " .. (cancelled and "Cancelled (partial results)" or "Completed"),
+            "--",
             string.format(
-                "Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
+                "-- Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
                 decompiledCount,
                 DecompilerState.failures,
                 DecompilerState.duplicates
@@ -6903,19 +6902,19 @@ local function startAutoDecompile()
             "-- Anticheat status: Not assessed.",
             "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
             "",
-            "---- Remotes ----",
+            "-- Remotes",
             "-- Remote inventory was not collected by this report formatter.",
             "",
-            "---- Remote References ----",
+            "-- Remote References",
             "-- Remote-call details and argument payloads are not exported as a separate index.",
             "",
-            "---- Nil Instances (Hidden Connections) ----",
+            "-- Nil Instances (Hidden Connections)",
             "-- Hidden-connection and nil-instance metadata was not collected.",
             "",
-            "---- Attributes ----",
+            "-- Attributes",
             "-- Game-wide instance attributes were not collected.",
             "",
-            "---- Source Code ----",
+            "-- Source Code",
             "-- Reconstructed output; syntax validation does not prove semantic equivalence.",
         }
 
@@ -6927,7 +6926,7 @@ local function startAutoDecompile()
             end
         end
 
-        report[#report + 1] = "\n\n---- Partial / Unverified Source ----"
+        report[#report + 1] = "\n\n-- Partial / Unverified Source"
         if #partialOutput == 0 then
             report[#report + 1] = "None."
         else
@@ -6936,7 +6935,7 @@ local function startAutoDecompile()
             end
         end
 
-        report[#report + 1] = "\n\n---- Decompilation Failures ----"
+        report[#report + 1] = "\n\n-- Decompilation Failures"
         if #failures == 0 then
             report[#report + 1] = "None."
         else
@@ -6945,7 +6944,7 @@ local function startAutoDecompile()
             end
         end
 
-        report[#report + 1] = "\n\n---- Bytecode Diagnostics ----"
+        report[#report + 1] = "\n\n-- Bytecode Diagnostics"
         if #disassemblyDiagnostics == 0 then
             report[#report + 1] = "No failure diagnostics were generated."
         else
@@ -6994,7 +6993,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V19] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Hub Decompiler V20] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             elapsedSeconds,
             executorLabel,
@@ -7040,7 +7039,7 @@ else
         "Ready",
         0,
         0,
-        "V19: timestamped export header, elapsed-time reporting, and frame-budgeted scan scheduling.",
+        "V20: plain-comment report headings, timestamped header, elapsed-time reporting, and frame-budgeted scan scheduling.",
         "READY"
     )
 end
