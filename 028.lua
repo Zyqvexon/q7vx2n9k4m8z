@@ -144,7 +144,7 @@ local defaultFastcallNames = {
 	[102] = "integerbtest", [103] = "integercountrz", [104] = "integercountlz", [105] = "integerbswap",
 	[106] = "bufferreadlong", [107] = "bufferwritelong", [108] = "vectormagnitude", [109] = "vectornormalize",
 	[110] = "vectorcross", [111] = "vectordot", [112] = "vectorfloor", [113] = "vectorceil", [114] = "vectorabs",
-	[115] = "vectorsign", [116] = "vectorclamp", [117] = "vectormin", [118] = "vectormax" 
+	[115] = "vectorsign", [116] = "vectorclamp", [117] = "vectormin", [118] = "vectormax"
 }
 local builtinLibraries = {
 	math = {
@@ -210,36 +210,71 @@ for _, fastcallName in pairs(Config.fastcallNames) do
         addBuiltin(fastcallName)
     end
 end
+local function isBytecodeString(value)
+    if type(value) ~= "string" or #value < 2 then
+        return false
+    end
+    local version = string.byte(value, 1)
+    return version == 0 or (version >= Config.supportedVersions.min and version <= Config.supportedVersions.max)
+end
+
+local function classifyBytecodeError(value)
+    if type(value) ~= "string" then
+        return "provider returned " .. type(value)
+    end
+    local lower = value:lower()
+    if lower:find("unable to decompress", 1, true) or lower:find("decompress bytecode", 1, true) then
+        return "executor could not decompress this script's bytecode before parsing"
+    end
+    if lower:find("hash mismatch", 1, true) then
+        return "executor bytecode integrity check failed (hash mismatch)"
+    end
+    if lower:find("zstd", 1, true) then
+        return "executor bytecode decompression failed: " .. value
+    end
+    if lower:find("bytecode", 1, true) then
+        return value
+    end
+    return "provider did not return a recognized Luau bytecode blob"
+end
+
 local BytecodeDumper = {
     dump = function(target)
         if type(target) == "string" then
-            return target
-        elseif dumpstring then
-            return dumpstring(target)
-		elseif getscriptbytecode then
-			return getscriptbytecode(target)
-        else
-            return nil, "No bytecode dumper available"
+            if isBytecodeString(target) then
+                return target
+            end
+            return nil, classifyBytecodeError(target)
         end
-    end,
-}
-local function getBytecode(target)
-    local bytecode, err = BytecodeDumper.dump(target)
-    if type(bytecode) == "string" then
-        local lowered = bytecode:lower()
-        local knownErrors = {
-            "unable to decompress bytecode",
-            "failed to decompress bytecode",
-            "hash mismatch",
-            "zstd decompression",
-        }
-        for _, marker in ipairs(knownErrors) do
-            if lowered:find(marker, 1, true) then
-                return nil, bytecode
+
+        local providers = {}
+        if type(dumpstring) == "function" then
+            providers[#providers + 1] = {name = "dumpstring", fn = dumpstring}
+        end
+        if type(getscriptbytecode) == "function" and getscriptbytecode ~= dumpstring then
+            providers[#providers + 1] = {name = "getscriptbytecode", fn = getscriptbytecode}
+        end
+        if #providers == 0 then
+            return nil, "no supported bytecode provider is available"
+        end
+
+        local failures = {}
+        for _, provider in ipairs(providers) do
+            local ok, result = pcall(provider.fn, target)
+            if ok and isBytecodeString(result) then
+                return result
+            elseif ok then
+                failures[#failures + 1] = provider.name .. ": " .. classifyBytecodeError(result)
+            else
+                failures[#failures + 1] = provider.name .. ": " .. tostring(result)
             end
         end
-    end
-    return bytecode, err
+        return nil, table.concat(failures, " | ")
+    end,
+}
+
+local function getBytecode(target)
+    return BytecodeDumper.dump(target)
 end
 local bit32 = bit32
 local bit_band = bit32.band
@@ -313,7 +348,7 @@ local function readF32(data, pos)
 		if frac == 0 then
 			value = math.huge
 		else
-			value = 0 / 0 
+			value = 0 / 0
 		end
 	else
 		value = (1 + frac / 0x800000) * 2^(exp - 127)
@@ -582,18 +617,22 @@ local function skipProto(bytecode, pos, version)
 			local _, nextPos = readVarInt(bytecode, pos)
 			if not nextPos then return nil end
 			pos = nextPos
+			local privateInstanceCount = readU8(bytecode, pos)
+			local privateStaticCount = readU8(bytecode, pos + 1)
+			if privateInstanceCount == nil or privateStaticCount == nil then return nil end
+			pos = pos + 2
 			local propCount
 			propCount, pos = readVarInt(bytecode, pos)
-			if not propCount then return nil end
+			if propCount == nil then return nil end
 			local methodCount
 			methodCount, pos = readVarInt(bytecode, pos)
-			if not methodCount then return nil end
-			for _ = 1, propCount + methodCount do
+			if methodCount == nil then return nil end
+			for _ = 1, math.max(0, propCount - privateInstanceCount) + math.max(0, methodCount - privateStaticCount) do
 				local _, nextPos = readVarInt(bytecode, pos)
 				if not nextPos then return nil end
 				pos = nextPos
 			end
-		elseif kind == 11 then -- LBC_CONSTANT_VECTORD (four doubles)
+		elseif kind == 11 then
 			pos = pos + 32
 		else
 			return nil
@@ -669,7 +708,7 @@ local function skipProto(bytecode, pos, version)
 	if version >= 12 then
 		local expectedEnd = protoBodyStart + protoSize
 		if pos > expectedEnd then return nil end
-		pos = expectedEnd -- v12+ may append serialized cost/unknown proto data
+		pos = expectedEnd
 	end
 	return pos
 end
@@ -1435,7 +1474,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		if regValues[r] and type(regValues[r]) == "string" then
 			return regValues[r]
 		end
-		
+
 		if insnSSAVersions and insnSSAVersions[r] then
 			local sourceSSAVersion = insnSSAVersions[r]
 			if ssaVariables then
@@ -1452,7 +1491,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				end
 			end
 		end
-		
+
 		if ssaVariables then
 			local targetSSAVersion = currentSSAVersions[r]
 			if targetSSAVersion then
@@ -1469,7 +1508,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				end
 			end
 		end
-		
+
 		if not regNames[r] then
 			regNames[r] = "r" .. tostring(r)
 		end
@@ -1533,17 +1572,17 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					local src = nextInsn.B or 0
 					local typeStr = ""
 					local paramName = nil
-					if captType == 0 then 
+					if captType == 0 then
 						typeStr = "VAL"
 						paramName = getReg(src, nextInsnData and nextInsnData.ssaVersions)
-					elseif captType == 1 then 
+					elseif captType == 1 then
 						typeStr = "REF"
 						paramName = getReg(src, nextInsnData and nextInsnData.ssaVersions)
-					elseif captType == 2 then 
+					elseif captType == 2 then
 						typeStr = "UPVAL"
 						local upvalName = proto and proto.upvalues and proto.upvalues[src + 1] and proto.upvalues[src + 1].name
 						paramName = upvalName or ("_upval" .. tostring(src))
-					elseif captType == 3 then 
+					elseif captType == 3 then
 						typeStr = "UPREF"
 						local upvalName = proto and proto.upvalues and proto.upvalues[src + 1] and proto.upvalues[src + 1].name
 						paramName = upvalName or ("_upval" .. tostring(src))
@@ -1561,33 +1600,31 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			end
 			local captureStr = ""
 			if #captures > 0 then
-				
+
 			end
 			local childId = proto.children and proto.children[D + 1]
 			local childProto = decoded and decoded.protos and childId ~= nil and decoded.protos[childId + 1]
-			
-			
+
 			local upvalueMapping = {}
 			local function buildParamListWithCaptures(childProto)
 				if not childProto then
 					return ""
 				end
 				local params = {}
-				
-				
+
 				for i, param in ipairs(captureParams) do
 					params[#params + 1] = param
-					
+
 					upvalueMapping[i - 1] = param
 				end
-				
+
 				for i = 0, (childProto.parameterCount or 0) - 1 do
 					local paramName = getDebugNameForReg(childProto, i, 0) or ("p" .. tostring(i + 1))
 					params[#params + 1] = paramName
 				end
 				return table_concat(params, ", ")
 			end
-			
+
 			if directAssign then
 				local tableReg = directAssign.tableReg
 				local field = resolveConstString(proto and proto.constants, directAssign.field)
@@ -1643,16 +1680,15 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			if not childProto then
 				childProto = decoded and decoded.protos and decoded.protos[D + 1]
 			end
-			
-			
+
 			local upvalueMapping = {}
 			if childProto and childProto.upvalues then
 				for i, upval in ipairs(childProto.upvalues) do
-					
+
 					if upval.name then
 						upvalueMapping[i - 1] = upval.name
 					else
-						
+
 						local parentUpval = proto and proto.upvalues and proto.upvalues[i]
 						if parentUpval and parentUpval.name then
 							upvalueMapping[i - 1] = parentUpval.name
@@ -1662,7 +1698,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					end
 				end
 			end
-			
+
 			if directAssign then
 				local tableReg = directAssign.tableReg
 				local field = resolveConstString(proto and proto.constants, directAssign.field)
@@ -1759,13 +1795,13 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					loopVars[#loopVars + 1] = getReg(A + i, block.instructions[1] and block.instructions[1].ssaVersions)
 				end
 			end
-			
+
 			for i = 0, 2 do
 				if not regValues[A + i] then
 					regValues[A + i] = true
 				end
 			end
-			
+
 			local regTableLiterals = {}
 			for _, insnData in ipairs(block.instructions) do
 				local insn = insnData.insn
@@ -1841,15 +1877,15 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					end
 				end
 			end
-			
+
 			local function getIteratorLiteral(reg)
 				return regTableLiterals[reg]
 			end
-			
+
 			local iterFunc = getIteratorLiteral(A) or getReg(A, block.instructions[1] and block.instructions[1].ssaVersions)
 			local iterState = getIteratorLiteral(A + 1) or getReg(A + 1, block.instructions[1] and block.instructions[1].ssaVersions)
 			local iterConst = getIteratorLiteral(A + 2) or getReg(A + 2, block.instructions[1] and block.instructions[1].ssaVersions)
-			
+
 			for i = 3, 7 do
 				if regValues[A + i] or i == 3 then
 					if not regValues[A + i] then
@@ -1857,10 +1893,10 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					end
 				end
 			end
-			
+
 			local iterExpr
 			local tableLiteral = getIteratorLiteral(A + 1)
-			
+
 			if tableLiteral then
 				local isStandardIterator = false
 				if iterFunc == "next" or iterFunc == "pairs" then
@@ -1889,7 +1925,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 						end
 					end
 				end
-				
+
 				if isStandardIterator then
 					iterExpr = tableLiteral
 				else
@@ -1898,7 +1934,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			else
 				local stateIsNil = iterState == "nil" or (not regContents[A + 1] and not regTableLiterals[A + 1])
 				local constIsNil = iterConst == "nil" or (not regContents[A + 2] and not regTableLiterals[A + 2])
-				
+
 				if stateIsNil and constIsNil then
 					iterExpr = iterFunc
 				elseif constIsNil then
@@ -1907,7 +1943,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 					iterExpr = iterFunc .. ", " .. iterState .. ", " .. iterConst
 				end
 			end
-			
+
 			table_insert(lines, indentStr .. "for " .. table_concat(loopVars, ", ") .. " in " .. iterExpr .. " do")
 			visited[loopInfo.latching] = true
 			local bodyBlocks = {}
@@ -1929,8 +1965,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		end
 		local latchingInsn = loopInfo.latching.instructions[#loopInfo.latching.instructions]
 		local isWhile = latchingInsn and (latchingInsn.insn.name == "JUMPIF" or latchingInsn.insn.name == "JUMPIFNOT")
-		
-		
+
 		local loopType = nil
 		for _, insnData in ipairs(block.instructions) do
 			if insnData.loopType then
@@ -1938,19 +1973,19 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				break
 			end
 		end
-		
+
 		if loopType == "numeric_for" then
-			
+
 			local loopVar = getReg(A, block.instructions[1] and block.instructions[1].ssaVersions)
 			local start = getReg(A + 1, block.instructions[1] and block.instructions[1].ssaVersions)
 			local limit = getReg(A + 2, block.instructions[1] and block.instructions[1].ssaVersions)
 			local step = getReg(A + 3, block.instructions[1] and block.instructions[1].ssaVersions)
-			
+
 			local forExpr = start .. ", " .. limit
 			if step and step ~= "1" then
 				forExpr = forExpr .. ", " .. step
 			end
-			
+
 			table_insert(lines, indentStr .. "for " .. loopVar .. " = " .. forExpr .. " do")
 			visited[loopInfo.latching] = true
 			local bodyBlocks = {}
@@ -2021,8 +2056,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		local elseBlock = block.successors[2]
 		local condReg = nil
 		local condition = nil
-		
-		
+
 		local isSwitch = false
 		local switchReg = nil
 		for _, insnData in ipairs(block.instructions) do
@@ -2032,9 +2066,9 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				break
 			end
 		end
-		
+
 		if isSwitch and switchReg then
-			
+
 			local switchVar = getReg(switchReg, lastInsnData and lastInsnData.ssaVersions)
 			table_insert(lines, indentStr .. "if " .. switchVar .. " == " .. getReg(lastInsn.insn.A, lastInsnData and lastInsnData.ssaVersions) .. " then")
 			visited[thenBlock] = true
@@ -2043,8 +2077,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				table_insert(lines, thenCode)
 			end
 			table_insert(lines, indentStr .. "end")
-			
-			
+
 			if not visited[elseBlock] then
 				local elseCode = structureBlock(elseBlock, blocks, idom, frontier, backEdges, visited, indent, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
 				if elseCode and elseCode ~= "" then
@@ -2053,7 +2086,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			end
 			return table_concat(lines, "\n")
 		end
-		
+
 		if lastInsn.insn.name == "JUMPIF" or lastInsn.insn.name == "JUMPIFNOT" then
 			condReg = getReg(lastInsn.insn.A, lastInsnData and lastInsnData.ssaVersions)
 			local isNot = lastInsn.insn.name == "JUMPIFNOT"
@@ -2131,15 +2164,15 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				return table_concat(lines, "\n")
 			end
 		end
-		
+
 		local thenCode = structureBlock(thenBlock, blocks, idom, frontier, backEdges, visited, indent + 1, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
 		local elseCode = structureBlock(elseBlock, blocks, idom, frontier, backEdges, visited, indent + 1, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
-		
+
 		table_insert(lines, indentStr .. "if " .. condition .. " then")
 		if thenCode ~= "" then
 			table_insert(lines, thenCode)
 		elseif thenCode == "" then
-			
+
 			table_insert(lines, indentStr .. "  -- empty then body")
 		end
 		local hasElse = false
@@ -2160,15 +2193,14 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			end
 		end
 		table_insert(lines, indentStr .. "end")
-		
-		
+
 		if commonSuccessor and not visited[commonSuccessor] then
 			local succCode = structureBlock(commonSuccessor, blocks, idom, frontier, backEdges, visited, indent, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
 			if succCode and succCode ~= "" then
 				table_insert(lines, succCode)
 			end
 		elseif not commonSuccessor then
-			
+
 			for _, thenSucc in ipairs(thenBlock.successors) do
 				if thenSucc ~= elseBlock then
 					for _, elseSucc in ipairs(elseBlock.successors) do
@@ -2183,7 +2215,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				end
 			end
 		end
-		
+
 		return table_concat(lines, "\n")
 	end
 	if #block.successors == 1 and not visited[block.successors[1]] then
@@ -2535,15 +2567,15 @@ local function applyPatternMatching(blocks, strings, constants)
                                 ssaVersion = insnData.ssaVersion,
                                 ssaReg = insnData.ssaReg,
                             }
-                            
+
                             if methodName:lower() == "getservice" and #inlineArgs > 0 and inlineArgs[1] and inlineArgs[1].type == "string" then
                                 combinedInsn.serviceName = inlineArgs[1].value
                             end
-                            
+
                             if (methodName:lower() == "waitforchild" or methodName:lower() == "findfirstchild") and #inlineArgs > 0 and inlineArgs[1] and inlineArgs[1].type == "string" then
                                 combinedInsn.childName = inlineArgs[1].value
                             end
-                            
+
                             table.insert(newInstructions, combinedInsn)
                             i = i + 2
                             continue
@@ -2675,7 +2707,7 @@ local function buildSSA(blocks, proto)
                 table.insert(regDefs[A], block)
                 if n == "MOVE" and B ~= nil then
                     local movedVal = regValues[B]
-                    
+
                     if movedVal and type(movedVal) == "string" then
                         if movedVal:match("^table:") or movedVal:match("^function:") or movedVal:match("^userdata:") then
                             regValues[A] = nil
@@ -2699,16 +2731,16 @@ local function buildSSA(blocks, proto)
                     elseif const and const.type == "boolean" then
                         regValues[A] = const.value and "true" or "false"
                     elseif const and (const.type == "table" or const.type == "table+k") then
-                        
+
                         regValues[A] = nil
                     else
                         regValues[A] = nil
                     end
                 elseif n == "LOADN" and D ~= nil then
-                    
+
                     regValues[A] = nil
                 elseif n == "LOADB" and B ~= nil then
-                    
+
                     regValues[A] = nil
                 elseif n == "GETIMPORT" and insnData.importPath then
                     local importPath = insnData.importPath
@@ -2835,7 +2867,7 @@ local function buildSSA(blocks, proto)
             local A = insn.A
             local B = insn.B
             local C = insn.C
-            
+
             insnData.ssaVersions = {}
             if B ~= nil then
                 insnData.ssaVersions[B] = currentSSAVersions[B] or 1
@@ -2843,7 +2875,7 @@ local function buildSSA(blocks, proto)
             if C ~= nil then
                 insnData.ssaVersions[C] = currentSSAVersions[C] or 1
             end
-            
+
             if A ~= nil and (n == "MOVE" or n == "LOADK" or n == "LOADN" or n == "LOADB" or n == "LOADNIL" or
                 n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
@@ -2862,18 +2894,14 @@ local function buildSSA(blocks, proto)
                 if not ssaVariables[varKey] then
                     local baseName = regNames[A] or ("r" .. tostring(A))
                     local varName = baseName
-                    
-                    
-                    
-                    
-                    
+
                     ssaVariables[varKey] = Variable.new(varName)
                     ssaVariables[varKey].register = A
                     ssaVariables[varKey].ssaVersion = ssaVersion
                     ssaVariables[varKey].useCount = 0
                 end
                 insnData.variable = ssaVariables[varKey]
-                
+
                 local trackedVal = regValues[A]
                 if trackedVal and type(trackedVal) == "string" then
                     if trackedVal:match("^table:") or trackedVal:match("^function:") or trackedVal:match("^userdata:") then
@@ -2946,14 +2974,12 @@ local function eliminateDeadCode(blocks, ssaVariables, regUseCount)
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
-        
-        
+
         local usedDefs = {}
         for _, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local n = insn.name
-            
-            
+
             if insn.B ~= nil and (n == "MOVE" or n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
                 n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
@@ -2967,7 +2993,7 @@ local function eliminateDeadCode(blocks, ssaVariables, regUseCount)
                     usedDefs[sourceKey] = true
                 end
             end
-            
+
             if insn.C ~= nil and (n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
                 n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
@@ -2976,39 +3002,37 @@ local function eliminateDeadCode(blocks, ssaVariables, regUseCount)
                 usedDefs[sourceKey] = true
             end
         end
-        
-        
+
         for _, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local n = insn.name
             local keep = true
-            
-            
-            if n == "CALL" or n == "NAMECALL" or n == "SETGLOBAL" or n == "SETUPVAL" or 
-               n == "SETTABLE" or n == "SETTABLEKS" or n == "SETTABLEN" or 
+
+            if n == "CALL" or n == "NAMECALL" or n == "SETGLOBAL" or n == "SETUPVAL" or
+               n == "SETTABLE" or n == "SETTABLEKS" or n == "SETTABLEN" or
                n == "RETURN" or n == "CLOSEUPVALS" or n == "FORGLOOP" or n == "FORNLOOP" then
                 keep = true
             elseif insnData.ssaReg and insnData.ssaVersion then
                 local varKey = insnData.ssaReg .. "_" .. insnData.ssaVersion
-                
+
                 if not usedDefs[varKey] then
-                    
+
                     if n == "MOVE" then
                         local sourceKey = insn.B .. "_" .. (insnData.ssaVersions and insnData.ssaVersions[insn.B] or 1)
                         if not usedDefs[sourceKey] then
-                            keep = false  
+                            keep = false
                         end
                     else
-                        keep = false  
+                        keep = false
                     end
                 end
             end
-            
+
             if keep then
                 table.insert(newInstructions, insnData)
             end
         end
-        
+
         block.instructions = newInstructions
     end
     return blocks
@@ -3075,17 +3099,16 @@ local function utilizeDebugInfo(blocks, proto)
     if not proto or not proto.locals then
         return blocks
     end
-    
-    
+
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
             local insn = insnData.insn
             local A = insn.A
-            
+
             if A ~= nil then
-                
+
                 for _, localInfo in ipairs(proto.locals) do
-                    if localInfo.register == A and localInfo.name and 
+                    if localInfo.register == A and localInfo.name and
                        insnData.pc >= localInfo.startPc and insnData.pc <= localInfo.endPc then
                         insnData.debugName = localInfo.name
                         insnData.hasDebugInfo = true
@@ -3094,8 +3117,7 @@ local function utilizeDebugInfo(blocks, proto)
             end
         end
     end
-    
-    
+
     if proto.lineinfo then
         for _, block in ipairs(blocks) do
             for _, insnData in ipairs(block.instructions) do
@@ -3106,20 +3128,18 @@ local function utilizeDebugInfo(blocks, proto)
             end
         end
     end
-    
+
     return blocks
 end
 local function improveLoopPatterns(blocks)
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
-        
-        
+
         for i = 1, #instructions do
             local insnData = instructions[i]
             local insn = insnData.insn
             local n = insn.name
-            
-            
+
             if n == "FORNPREP" then
                 local nextInsn = instructions[i + 1]
                 if nextInsn and nextInsn.insn.name == "FORNLOOP" then
@@ -3127,8 +3147,7 @@ local function improveLoopPatterns(blocks)
                     insnData.stepReg = insn.A + 2
                 end
             end
-            
-            
+
             if n == "FORGPREP" or n == "FORGPREP_INEXT" or n == "FORGPREP_NEXT" then
                 local nextInsn = instructions[i + 1]
                 if nextInsn and nextInsn.insn.name == "FORGLOOP" then
@@ -3141,8 +3160,7 @@ local function improveLoopPatterns(blocks)
                     end
                 end
             end
-            
-            
+
             if n == "JUMPIF" or n == "JUMPIFNOT" then
                 local target = insn.D
                 if target and target < 0 then
@@ -3155,14 +3173,13 @@ local function improveLoopPatterns(blocks)
 end
 local function enhanceTypeInference(blocks, proto, constants)
     local regTypes = {}
-    
+
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
             local insn = insnData.insn
             local n = insn.name
             local A = insn.A
-            
-            
+
             if A ~= nil then
                 if n == "LOADK" then
                     local const = constants and constants[insn.D + 1]
@@ -3190,7 +3207,7 @@ local function enhanceTypeInference(blocks, proto, constants)
                 elseif n == "GETIMPORT" then
                     local const = constants and constants[insn.D + 1]
                     if const and const.type == "import" then
-                        
+
                         local path = const.value
                         if path then
                             if path:match("math%.") then
@@ -3207,39 +3224,35 @@ local function enhanceTypeInference(blocks, proto, constants)
                 elseif n == "MOVE" then
                     regTypes[A] = regTypes[insn.B]
                 elseif n == "GETTABLEKS" or n == "GETTABLEN" then
-                    regTypes[A] = "unknown" 
+                    regTypes[A] = "unknown"
                 elseif n == "NAMECALL" then
-                    regTypes[A] = "unknown" 
+                    regTypes[A] = "unknown"
                 elseif n == "CALL" then
-                    regTypes[A] = "unknown" 
+                    regTypes[A] = "unknown"
                 end
             end
-            
-            
+
             if A ~= nil and regTypes[A] then
                 insnData.inferredType = regTypes[A]
             end
         end
     end
-    
+
     return blocks
 end
 local function detectCompilerOptimizations(blocks)
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
-        
-        
+
         for i = 1, #instructions - 1 do
             local insn1 = instructions[i].insn
             local insn2 = instructions[i + 1].insn
-            
-            
+
             if insn1.name == "LOADK" and (insn2.name == "ADDK" or insn2.name == "SUBK" or insn2.name == "MULK") then
                 instructions[i].constantFolded = true
                 instructions[i + 1].constantFoldedSource = i
             end
-            
-            
+
             if insn1.name == "LOADK" and insn2.name == "LOADK" then
                 if insn1.A + 1 == insn2.A then
                     instructions[i].arrayInit = true
@@ -3247,13 +3260,11 @@ local function detectCompilerOptimizations(blocks)
                 end
             end
         end
-        
-        
+
         for i = 1, #instructions do
             local insnData = instructions[i]
             local insn = insnData.insn
-            
-            
+
             if insn.name == "LOADK" or insn.name == "LOADN" or insn.name == "GETIMPORT" then
                 insnData.loopInvariant = true
             end
@@ -3264,15 +3275,14 @@ end
 local function detectSwitchStatements(blocks)
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
-        
+
         local jumpTargets = {}
         local switchReg = nil
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local n = insn.name
-            
-            
+
             if n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" then
                 if not switchReg then
                     switchReg = insn.A
@@ -3285,7 +3295,7 @@ local function detectSwitchStatements(blocks)
                     }
                 end
             elseif n == "JUMP" or n == "JUMPBACK" then
-                
+
                 if #jumpTargets > 0 then
                     jumpTargets[#jumpTargets + 1] = {
                         insn = insn,
@@ -3297,8 +3307,7 @@ local function detectSwitchStatements(blocks)
                 end
             end
         end
-        
-        
+
         if #jumpTargets >= 2 then
             for _, jt in ipairs(jumpTargets) do
                 jt.insnData.isSwitchCase = true
@@ -3340,8 +3349,7 @@ local function detectConcatChains(blocks)
             local insn1 = instructions[i].insn
             local insn2 = instructions[i + 1].insn
             local insn3 = instructions[i + 2].insn
-            
-            
+
             if insn1.name == "CONCAT" and insn2.name == "CONCAT" then
                 if insn1.A == insn2.A and insn2.B == insn1.A then
                     instructions[i].concatChain = true
@@ -3373,7 +3381,6 @@ local function simplifyFunctionAssignments(blocks)
             end
         end
 
-        
         for i = 1, #instructions - 1 do
             local insn1 = instructions[i].insn
             local insn2 = instructions[i + 1].insn
@@ -3393,13 +3400,12 @@ local function simplifyFunctionAssignments(blocks)
                     end
                 end
             end
-            
-            
+
             if (insn1.name == "GETIMPORT") and insn2.name == "NAMECALL" then
                 if insn1.A == insn2.B then
                     instructions[i].inlineMethodCall = true
                     instructions[i].methodCallInsn = insn2
-                    
+
                     if instructions[i].importPath then
                         instructions[i + 1].inlinedImportPath = instructions[i].importPath
                     end
@@ -3447,7 +3453,7 @@ local function removeEmptyIfBodies(blocks)
                     end
                 end
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
@@ -3460,32 +3466,32 @@ local function removeRedundantLocals(blocks)
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local skip = false
-            
+
             if insn.name == "MOVE" and insn.A == insn.B then
                 skip = true
             elseif insn.name == "MOVE" and insnData.useCount == 0 then
                 skip = true
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
         end
         block.instructions = newInstructions
     end
-    
+
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local skip = false
-            
+
             if i < #instructions then
                 local nextInsnData = instructions[i + 1]
                 if nextInsnData and not nextInsnData.skip then
@@ -3493,7 +3499,7 @@ local function removeRedundantLocals(blocks)
                     if insn.A ~= nil and nextInsn.A == insn.A then
                         if insnData.useCount == 0 or (insnData.useCount == 1 and i == #instructions - 1) then
                             skip = true
-                        elseif (insn.name == "GETIMPORT" or insn.name == "GETUPVAL") and 
+                        elseif (insn.name == "GETIMPORT" or insn.name == "GETUPVAL") and
                                (nextInsn.name == "CALL" or nextInsn.name == "NAMECALL" or nextInsn.name == "METHODCALL") then
                             if insnData.useCount == 1 then
                                 skip = true
@@ -3502,22 +3508,22 @@ local function removeRedundantLocals(blocks)
                     end
                 end
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
         end
         block.instructions = newInstructions
     end
-    
+
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local skip = false
-            
+
             if i < #instructions then
                 local nextInsnData = instructions[i + 1]
                 if nextInsnData and not nextInsnData.skip then
@@ -3525,7 +3531,7 @@ local function removeRedundantLocals(blocks)
                     if insn.A ~= nil and nextInsn.A == insn.A then
                         if insnData.useCount == 0 or (insnData.useCount == 1 and i == #instructions - 1) then
                             skip = true
-                        elseif (insn.name == "GETIMPORT" or insn.name == "GETUPVAL") and 
+                        elseif (insn.name == "GETIMPORT" or insn.name == "GETUPVAL") and
                                (nextInsn.name == "CALL" or nextInsn.name == "NAMECALL" or nextInsn.name == "METHODCALL") then
                             if insnData.useCount == 1 then
                                 skip = true
@@ -3534,30 +3540,30 @@ local function removeRedundantLocals(blocks)
                     end
                 end
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
         end
         block.instructions = newInstructions
     end
-    
+
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
         local regToIdx = {}
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local skip = false
-            
+
             if insn.A ~= nil then
                 if regToIdx[insn.A] then
                     local prevIdx = regToIdx[insn.A]
                     local prevInsnData = instructions[prevIdx]
                     if prevInsnData and not prevInsnData.skip then
                         local prevInsn = prevInsnData.insn
-                        if (prevInsn.name == "GETIMPORT" or prevInsn.name == "GETUPVAL") and 
+                        if (prevInsn.name == "GETIMPORT" or prevInsn.name == "GETUPVAL") and
                            (insn.name == "CALL" or insn.name == "NAMECALL" or insn.name == "METHODCALL") then
                             if prevInsnData.useCount == 1 then
                                 skip = true
@@ -3571,22 +3577,22 @@ local function removeRedundantLocals(blocks)
                 end
                 regToIdx[insn.A] = i
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
         end
         block.instructions = newInstructions
     end
-    
+
     for _, block in ipairs(blocks) do
         local instructions = block.instructions
         local newInstructions = {}
-        
+
         for i, insnData in ipairs(instructions) do
             local insn = insnData.insn
             local skip = false
-            
+
             if insn.name == "MOVE" then
                 if insnData.useCount == 0 then
                     skip = true
@@ -3623,7 +3629,7 @@ local function removeRedundantLocals(blocks)
                     end
                 end
             end
-            
+
             if not skip then
                 table.insert(newInstructions, insnData)
             end
@@ -3668,7 +3674,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     blocks = applyPatternMatching(blocks, decoded.strings, proto.constants)
     blocks = utilizeDebugInfo(blocks, proto)
     blocks = enhanceTypeInference(blocks, proto, proto.constants)
-    
+
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
             if insnData.insn.name == "METHODCALL" then
@@ -3703,7 +3709,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     local regValues = {}
     local regNames = {}
     regNames._usedNames = {}
-    
+
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
             local insn = insnData.insn
@@ -3725,8 +3731,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         end
         regNames._usedNames[regNames[i]] = true
     end
-    
-    
+
     local ssaDeclarations = {}
     if ssaVariables then
         for varKey, var in pairs(ssaVariables) do
@@ -3739,7 +3744,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
             end
         end
     end
-    
+
     if proto.parameterCount == 0 then
         for i = 0, 255 do
             if not regNames[i] then
@@ -3778,30 +3783,27 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     if result == "" then
         return "-- structureBlock returned empty string"
     end
-    
-    
+
     local blockCount = 0
     for line in result:gmatch("[^\n]+") do
-        
+
         if line:match("^%s*if%s") or line:match("^%s*while%s") or line:match("^%s*for%s") or line:match("^%s*function%s") then
             blockCount = blockCount + 1
         elseif line:match("^%s*repeat%s*$") then
             blockCount = blockCount + 1
-        
+
         elseif line:match("^%s*end%s*$") then
             blockCount = blockCount - 1
         elseif line:match("^%s*until%s") then
             blockCount = blockCount - 1
         end
     end
-    
-    
+
     for i = 1, blockCount do
         local indentStr = string_rep("  ", indent)
         result = result .. "\n" .. indentStr .. "end -- auto-added end"
     end
-    
-    
+
     if #ssaDeclarations > 0 then
         local indentStr = string_rep("  ", indent)
         local declLines = {}
@@ -3810,7 +3812,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         end
         result = table_concat(declLines, "\n") .. "\n" .. result
     end
-    
+
     result = result:gsub("table: 0x%x+", "nil --[[table reference removed]]")
     return result
 end
@@ -3818,7 +3820,7 @@ local function generateDisassemblyText(decoded)
     if not decoded or not decoded.protos then
         return "-- No disassembly available"
     end
-    
+
     local lines = {}
     table.insert(lines, "-- Full Disassembly")
     table.insert(lines, "-- =================")
@@ -3827,14 +3829,14 @@ local function generateDisassemblyText(decoded)
     table.insert(lines, string_format("-- Proto count: %d", decoded.protoCount or 0))
     table.insert(lines, string_format("-- Entry point: proto %d", decoded.entryPoint or 0))
     table.insert(lines, "")
-    
+
     for protoIdx, proto in ipairs(decoded.protos) do
         table.insert(lines, string_format("-- Proto %d: %s", protoIdx - 1, proto.name or "<anonymous>"))
         table.insert(lines, string_format("--   Parameters: %d%s", proto.parameterCount or 0, proto.isVararg and " (vararg)" or ""))
         table.insert(lines, string_format("--   Upvalues: %d", proto.upvalueCount or 0))
         table.insert(lines, string_format("--   Instructions: %d", proto.logicalInstructionCount or #proto.instructions))
         table.insert(lines, "")
-        
+
         if proto.instructions then
             for insnIdx, insnData in ipairs(proto.instructions) do
                 local insn = insnData.insn
@@ -3847,7 +3849,7 @@ local function generateDisassemblyText(decoded)
         end
         table.insert(lines, "")
     end
-    
+
     return table_concat(lines, "\n")
 end
 
@@ -3876,12 +3878,12 @@ local function decompileImpl(script, config)
     else
         result = body
     end
-    
+
     if Config.debugMode then
         local disassemblyText = generateDisassemblyText(decoded)
         result = result .. "\n\n" .. disassemblyText
     end
-    
+
     return result
 end
 local function decompiled(script, config)
@@ -3963,13 +3965,13 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return ("_upval" .. tostring(upvalIndex))
 	end
 	local function getReg(r, ssaVersion)
-		
+
 		r = tonumber(r) or r
-		
+
 		if insnData and insnData.variable and insnData.variable.register == r and insnData.variable.ssaVersion == ssaVersion then
 			return insnData.variable.name
 		end
-		
+
 		if insnData and insnData.ssaVersions and insnData.ssaVersions[r] then
 			local sourceSSAVersion = insnData.ssaVersions[r]
 			if ssaVariables then
@@ -3983,7 +3985,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				end
 			end
 		end
-		
+
 		if ssaVariables then
 			local targetSSAVersion = ssaVersion
 			if not targetSSAVersion then
@@ -4000,7 +4002,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			local varKey = r .. "_" .. targetSSAVersion
 			if ssaVariables[varKey] then
 				local varName = ssaVariables[varKey].name
-				
+
 				varName = varName:gsub("_%d+$", "")
 				if regValues and not regValues[varName] then
 					regValues[varName] = true
@@ -4008,7 +4010,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				return varName
 			end
 		end
-		
+
 		if proto and proto.locals then
 			for _, localInfo in ipairs(proto.locals) do
 				if localInfo.register == r and localInfo.name then
@@ -4019,7 +4021,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				end
 			end
 		end
-		
+
 		local trackedKey = r .. "_" .. (ssaVersion or 1)
 		if trackedValues and trackedValues[trackedKey] and isValidIdentifier(trackedValues[trackedKey]) then
 			local trackedName = trackedValues[trackedKey]
@@ -4029,19 +4031,16 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			end
 			return regNames[trackedKey]
 		end
-		
+
 		local baseName = "r" .. tostring(r)
-		
-		
-		
-		
+
 		local key = r .. "_" .. (ssaVersion or 1)
-		
+
 		if not regNames[key] then
 			regNames[key] = baseName
 			regNames._usedNames[baseName] = true
 		else
-			
+
 			regNames[key] = baseName
 		end
 		if not regValues[r] then
@@ -4073,26 +4072,24 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				return ssaVariables[varKey].name
 			end
 		end
-		
+
 		local singleUseConst = isSingleUseConstant(r)
 		if singleUseConst ~= nil then
 			if type(singleUseConst) == "string" then
 				return string_format("%q", singleUseConst)
 			end
-			
-			
+
 			if singleUseConst == true or singleUseConst == false or singleUseConst == nil then
 				return tostring(singleUseConst)
 			end
-			
+
 		end
 		if regContents and regContents[r] and type(regContents[r]) == "string" then
 			local content = regContents[r]
 			if content and not content:match("^table:") and not content:match("^function:") and not content:match("^userdata:") and not content:match("tostring[.%[]") and not content:match("tonumber[.%[]") then
-				
-				
+
 				if content:match("^[%a_][%w_%.]*$") or content == "true" or content == "false" or content == "nil" or content:match("^Enum%.") then
-					
+
 					if not tonumber(content) then
 						return content
 					end
@@ -4126,7 +4123,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			regNames._original[r] = existingName
 		end
 		local varName = getReg(r)
-		
+
 		if varName:match("^r%d+_%d+$") then
 			if not regValues[varName] then
 				regValues[varName] = true
@@ -4145,12 +4142,12 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 	end
 	local function updateRegContent(r, expr)
 		if expr and type(expr) == "string" then
-			
+
 			if expr:match("^table:") or expr:match("^function:") or expr:match("^userdata:") then
 				regContents[r] = nil
-			
+
 			elseif expr:match("^[%a_][%w_%.]*$") or expr == "true" or expr == "false" or expr == "nil" or expr:match("^Enum%.") then
-				
+
 				if not tonumber(expr) then
 					regContents[r] = expr
 				else
@@ -4271,7 +4268,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				end
 				return declReg(A) .. "nil"
 			elseif constEntry.type == "table" then
-				
+
 				local items = {}
 				for _, val in ipairs(constEntry.value) do
 					items[#items + 1] = formatValue(val)
@@ -4319,7 +4316,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return ref .. " = " .. getReg(A, insnData.ssaVersions and insnData.ssaVersions[A])
 	elseif n == "GETUPVAL" then
 		local upvalName = getUpvalName(B)
-		
+
 		if upvalName and upvalName:match("^_upval%d+$") then
 			upvalName = upvalName:gsub("_upval", "upval")
 		end
@@ -4330,7 +4327,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return declReg(A) .. (upvalName or "nil")
 	elseif n == "SETUPVAL" then
 		local upvalName = getUpvalName(B)
-		
+
 		if upvalName and upvalName:match("^_upval%d+$") then
 			upvalName = upvalName:gsub("_upval", "upval")
 		end
@@ -4476,14 +4473,11 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			return nil
 		end
 		local obj = getReg(B, insnData.ssaVersions and insnData.ssaVersions[B])
-		
+
 		if obj and (tonumber(obj) or obj == "true" or obj == "false" or obj == "nil") then
 			obj = "r" .. tostring(B)
 		end
-		
-		
-		
-		
+
 		pendingSelfCalls[A] = {obj = obj, method = methodName, pc = insnData.pc}
 		return nil
 	elseif n == "METHODCALL" then
@@ -4493,7 +4487,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if not methodName or methodName == "" then
 			return nil
 		end
-		
+
 		if insnData.serviceName and isValidIdentifier(insnData.serviceName) then
 			local serviceName = insnData.serviceName
 			local existingName = regNames[A]
@@ -4509,16 +4503,16 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				else
 					obj = getRegContent(objReg, insnData.ssaVersions and insnData.ssaVersions[objReg])
 				end
-				
+
 				if obj and tonumber(obj) then
 					obj = getReg(objReg, insnData.ssaVersions and insnData.ssaVersions[objReg])
 				end
-				
+
 				local callStr = (obj or "nil") .. ":" .. methodName .. "(" .. string_format("%q", serviceName) .. ")"
 				return "local " .. serviceName .. " = " .. callStr
 			end
 		end
-		
+
 		if insnData.childName and isValidIdentifier(insnData.childName) then
 			local childName = insnData.childName
 			local existingName = regNames[A]
@@ -4534,11 +4528,11 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				else
 					obj = getRegContent(objReg, insnData.ssaVersions and insnData.ssaVersions[objReg])
 				end
-				
+
 				if obj and tonumber(obj) then
 					obj = getReg(objReg, insnData.ssaVersions and insnData.ssaVersions[objReg])
 				end
-				
+
 				local callStr = (obj or "nil") .. ":" .. methodName .. "(" .. string_format("%q", childName) .. ")"
 				return "local " .. childName .. " = " .. callStr
 			end
@@ -4617,8 +4611,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			pendingSelfCalls[A] = nil
 			local args = {}
 			if B == nil or B == 0 then
-				
-				
+
 				local prevMultretExpr = nil
 				if block and block.instructions then
 					local prevInsnData = nil
@@ -4646,9 +4639,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				end
 			end
 			local callStr
-			
+
 			local objStr = pendingSelf.obj or "nil"
-			
+
 			if objStr and (tonumber(objStr) or objStr == "true" or objStr == "false" or objStr == "nil") then
 				objStr = "r" .. tostring(pendingSelf.obj or 0)
 			elseif objStr:match("^r%d+$") or objStr:match("^r%d+_%d+$") or objStr:match("^p%d+$") then
@@ -4683,7 +4676,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		end
 		local func = getRegContent(A, insnData.ssaVersions and insnData.ssaVersions[A])
 		local regName = getReg(A, insnData.ssaVersions and insnData.ssaVersions[A])
-		
+
 		local isEnumCall = false
 		if block and block.instructions then
 			for _, insnData2 in ipairs(block.instructions) do
@@ -4693,7 +4686,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				end
 			end
 		end
-		
+
 		if isEnumCall then
 			if insnData.inlinedImportPath then
 				func = insnData.inlinedImportPath
@@ -4707,7 +4700,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			end
 			return declReg(A) .. func
 		end
-		
+
 		if insnData.inlinedImportPath then
 			func = insnData.inlinedImportPath
 		elseif regName and regName ~= "r" .. tostring(A) and not regName:match("^r%d+_%d+$") then
@@ -4725,7 +4718,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		else
 			func = regName
 		end
-		
+
 		local args = {}
 		if B ~= nil and B > 0 then
 			for argIdx = 1, B - 1 do
@@ -4757,7 +4750,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 							end
 						end
 					end
-					
+
 					if inlinedConst then
 						argValue = inlinedConst
 					else
@@ -4778,9 +4771,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				args[#args + 1] = argValue or getReg(argReg, insnData.ssaVersions and insnData.ssaVersions[argReg])
 			end
 		elseif B == 0 then
-			
-			
-			
+
 			local prevMultretExpr = nil
 			if block and block.instructions then
 				local prevInsnData = nil
@@ -4801,13 +4792,13 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 				args[#args + 1] = prevMultretExpr
 			end
 		end
-		
+
 		local callStr = func .. "(" .. table_concat(args, ", ") .. ")"
-		
+
 		callStr = callStr:gsub("table: 0x%x+", "nil --[[table reference removed]]")
 		callStr = callStr:gsub("function: 0x%x+", "nil --[[function reference removed]]")
 		callStr = callStr:gsub("userdata: 0x%x+", "nil --[[userdata reference removed]]")
-		
+
 		if not insnData.inlinedImportPath and block and block.instructions then
 			for _, insnData2 in ipairs(block.instructions) do
 				if insnData2.insn.name == "GETIMPORT" and insnData2.insn.A == A and insnData2.importPath and not insnData2.isEnum then
@@ -5289,7 +5280,7 @@ local function parseConstants(bytecode, pos, strings)
 			constants[i] = Constant.new("integer", value)
 			constants[i].isNegative = isNegative ~= 0
 			addDebugCommentf("parseConstants: Constant %d = integer(%s)", i, tostring(value))
-		elseif constType == 11 then -- LBC_CONSTANT_VECTORD (v13+)
+		elseif constType == 11 then
 			local x = readF64(bytecode, pos)
 			local y = readF64(bytecode, pos + 8)
 			local z = readF64(bytecode, pos + 16)
@@ -5303,25 +5294,33 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
 		elseif constType == 10 then
 			local classNameIdx, newPos = readVarInt(bytecode, pos)
-			if not classNameIdx then print("Failed to read class name idx at", pos); return nil, pos end
+			if classNameIdx == nil then return nil, pos end
 			pos = newPos
-			local propCount, newPos = readVarInt(bytecode, pos)
-			if not propCount then print("Failed to read class propCount at", pos); return nil, pos end
+			local privateInstanceCount = readU8(bytecode, pos)
+			local privateStaticCount = readU8(bytecode, pos + 1)
+			if privateInstanceCount == nil or privateStaticCount == nil then return nil, pos end
+			pos = pos + 2
+			local propertyCount
+			propertyCount, newPos = readVarInt(bytecode, pos)
+			if propertyCount == nil then return nil, pos end
 			pos = newPos
-			local methodCount, newPos = readVarInt(bytecode, pos)
-			if not methodCount then print("Failed to read class methodCount at", pos); return nil, pos end
+			local methodCount
+			methodCount, newPos = readVarInt(bytecode, pos)
+			if methodCount == nil then return nil, pos end
 			pos = newPos
 			local properties = {}
-			for k = 1, propCount do
-				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then print("Failed to read class property idx at", pos); return nil, pos end
+			for k = 1, math.max(0, propertyCount - privateInstanceCount) do
+				local memberIdx
+				memberIdx, newPos = readVarInt(bytecode, pos)
+				if memberIdx == nil then return nil, pos end
 				pos = newPos
 				properties[k] = constants[memberIdx + 1]
 			end
 			local methods = {}
-			for k = 1, methodCount do
-				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then print("Failed to read class method idx at", pos); return nil, pos end
+			for k = 1, math.max(0, methodCount - privateStaticCount) do
+				local memberIdx
+				memberIdx, newPos = readVarInt(bytecode, pos)
+				if memberIdx == nil then return nil, pos end
 				pos = newPos
 				methods[k] = constants[memberIdx + 1]
 			end
@@ -5329,8 +5328,9 @@ local function parseConstants(bytecode, pos, strings)
 			classConst.className = constants[classNameIdx + 1]
 			classConst.properties = properties
 			classConst.methods = methods
+			classConst.privateInstanceCount = privateInstanceCount
+			classConst.privateStaticCount = privateStaticCount
 			constants[i] = classConst
-			addDebugCommentf("parseConstants: Constant %d = class(%s) with %d props, %d methods", i, tostring(constants[classNameIdx + 1] and constants[classNameIdx + 1]:getValue()), propCount, methodCount)
 		else
 			print("Unknown constant type", constType, "at position", pos)
 			addDebugCommentf("parseConstants: Unknown constant type %d at position %d", constType, pos)
@@ -5353,15 +5353,15 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	local proto = Proto.new(protoIndex)
 	proto.maxStackSize = readU8(bytecode, pos)
-	if not proto.maxStackSize then print("Failed to read maxStackSize at", pos); return nil, pos end
+	if proto.maxStackSize == nil then return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
 	proto.parameterCount = readU8(bytecode, pos)
-	if not proto.parameterCount then print("Failed to read parameterCount at", pos); return nil, pos end
+	if proto.parameterCount == nil then return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
 	proto.upvalueCount = readU8(bytecode, pos)
-	if not proto.upvalueCount then print("Failed to read upvalueCount at", pos); return nil, pos end
+	if proto.upvalueCount == nil then return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
 	proto.isVararg = readU8(bytecode, pos) == 1
@@ -5369,12 +5369,12 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
 	if version >= 4 then
 		local flags = readU8(bytecode, pos)
-		if not flags then print("Failed to read flags at", pos); return nil, pos end
+		if flags == nil then return nil, pos end
 		pos = pos + 1
 		proto.typeFlags = flags
 		addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
 		local typeSize, newPos = readVarInt(bytecode, pos)
-		if not typeSize then print("Failed to read typeSize at", pos); return nil, pos end
+		if typeSize == nil then return nil, pos end
 		pos = newPos
 		proto.typeSize = typeSize
 		addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
@@ -5383,7 +5383,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local insnCount, newPos = readVarInt(bytecode, pos)
-	if not insnCount then print("Failed to read insnCount at", pos); return nil, pos end
+	if insnCount == nil then return nil, pos end
 	pos = newPos
 	proto.instructionCount = insnCount
 	addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
@@ -5391,7 +5391,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	local logicalIndex = 0
 	while wordsConsumed < proto.instructionCount do
 		local word = readU32(bytecode, pos)
-		if not word then print("Failed to read instruction word at", pos); return nil, pos end
+		if word == nil then return nil, pos end
 		local insn, meta, words = decodeInstruction(word, encodingKey)
 		if not meta then
 			print("Warning: Unknown opcode " .. tostring(insn.opcode) .. " at word position " .. tostring(wordsConsumed + 1)
@@ -5403,7 +5403,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		local auxWord = nil
 		if meta.aux then
 			auxWord = readU32(bytecode, pos + 4)
-			if not auxWord then print("Failed to read aux word at", pos + 4); return nil, pos end
+			if auxWord == nil then return nil, pos end
 			addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
 		end
 		insn.aux = auxWord
@@ -5428,30 +5428,30 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
 	local childCount, newPos = readVarInt(bytecode, pos)
-	if not childCount then print("Failed to read childCount at", pos); return nil, pos end
+	if childCount == nil then return nil, pos end
 	pos = newPos
 	proto.childCount = childCount
 	addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
 	for k = 1, proto.childCount do
 		local childId, newPos = readVarInt(bytecode, pos)
-		if not childId then print("Failed to read childId at", pos); return nil, pos end
+		if childId == nil then return nil, pos end
 		pos = newPos
 		table.insert(proto.children, childId)
 		addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
 	end
 	local lineDefined, newPos = readVarInt(bytecode, pos)
-	if not lineDefined then print("Failed to read lineDefined at", pos); return nil, pos end
+	if lineDefined == nil then return nil, pos end
 	pos = newPos
 	proto.lineDefined = lineDefined
 	addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
 	proto.lastLineDefined = 0
 	local nameIdx, newPos = readVarInt(bytecode, pos)
-	if not nameIdx then print("Failed to read nameIdx at", pos); return nil, pos end
+	if nameIdx == nil then return nil, pos end
 	pos = newPos
 	proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
 	addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
 	local hasLineInfo = readU8(bytecode, pos)
-	if not hasLineInfo then print("Failed to read hasLineInfo at", pos); return nil, pos end
+	if hasLineInfo == nil then return nil, pos end
 	pos = pos + 1
 	proto.hasLineInfo = hasLineInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
@@ -5493,7 +5493,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local hasDebugInfo = readU8(bytecode, pos)
-	if not hasDebugInfo then print("Failed to read hasDebugInfo at", pos); return nil, pos end
+	if hasDebugInfo == nil then return nil, pos end
 	pos = pos + 1
 	proto.hasDebugInfo = hasDebugInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
@@ -5558,42 +5558,38 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 			addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
 			return nil, pos
 		end
-		pos = protoEnd -- Skip the v12+ serialized cost field and any future proto tail data.
+		pos = protoEnd
 	end
 	addDebugCommentf("parseProto: Proto %d - Completed parsing, bytes consumed: %d", protoIndex, pos - startPos)
 	return proto, pos
 end
 disassemble = function(bytecode, config)
-	addDebugComment("disassemble: Starting disassembly")
-	addDebugCommentf("disassemble: Bytecode length = %d bytes", #bytecode)
-	local cfgParam = config or Config
-	addDebugCommentf("disassemble: Debug mode = %s", tostring(cfgParam.debugMode))
-	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
-	if not encodingKey then
-		addDebugComment("disassemble: Failed to determine encoding key")
-		return nil, keyErr or "failed to determine encoding key"
+	if type(bytecode) ~= "string" or #bytecode < 1 then
+		return nil, "bytecode input is empty or invalid"
 	end
-	addDebugCommentf("disassemble: Encoding key = %d", encodingKey)
+	clearDebugComments()
+	local cfgParam = config or Config
 	local pos = 0
 	local version = readU8(bytecode, pos)
-	if not version then
-		addDebugComment("disassemble: Failed to read bytecode version")
+	if version == nil then
 		return nil, "failed to read bytecode version"
 	end
 	pos = pos + 1
-	addDebugCommentf("disassemble: Bytecode version = %d", version)
 	if version == 0 then
 		local len, newPos = readVarInt(bytecode, pos)
 		local errorMsg = len and bytecode:sub(newPos + 1, newPos + len) or "compiler returned an error chunk"
-		addDebugCommentf("disassemble: Compiler error: %s", errorMsg)
 		return nil, errorMsg
 	end
 	local minVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.min) or Config.supportedVersions.min or 3
 	local maxVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.max) or Config.supportedVersions.max or 14
 	if version < minVer or version > maxVer then
-		addDebugCommentf("disassemble: Unsupported version %d (supported: %d-%d)", version, minVer, maxVer)
-		return nil, "unsupported bytecode version: " .. tostring(version)
+		return nil, "unsupported bytecode version: " .. tostring(version) .. " (supported: " .. tostring(minVer) .. "-" .. tostring(maxVer) .. ")"
 	end
+	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
+	if not encodingKey then
+		return nil, keyErr or "failed to determine encoding key"
+	end
+	addDebugCommentf("disassemble: Bytecode version=%d, encoding key=%d", version, encodingKey)
 	local typesVersion = 0
 	if version >= 4 then
 		typesVersion = readU8(bytecode, pos)
@@ -5695,986 +5691,4 @@ disassemble = function(bytecode, config)
 end
 getgenv().decompile = decompiled
 getgenv().disassemble = disassemble
-
-
---[[
-    GAME INSPECTOR / DECOMPILER EXPORT ADD-ON
-    Designed for an experience you own or are authorized to audit.
-
-    What it does:
-      * Scans client-visible descendants for LocalScripts and ModuleScripts.
-      * Uses the already-loaded decompile() function to reconstruct accessible code.
-      * Skips repeated bytecode where the executor exposes it.
-      * Exports Script instances as references only (not source).
-      * Inventories visible remotes and client/server communication API references.
-      * Inventories attributes and optional nil-instance references.
-      * Flags possible security-related script names for manual review.
-      * Writes one combined text report using writefile().
-
-    Limitations:
-      * A client cannot inspect server-only containers or recover protected server source.
-      * Decompiler output is reconstructed and may be incomplete or inaccurate.
-      * The security section is static inventory only; it does not fire remotes,
-        bypass protections, or perform live anti-cheat evasion tests.
-]]
-
-local InspectorConfig = {
-    outputFile = "Game_Inspection_Report.txt",
-    includeNilReferences = true,
-    yieldEvery = 8,
-    progressEvery = 25,
-}
-
-local InspectorEnvironment = getgenv()
-
--- Live progress state shared by the scanner and the GUI.
-local InspectorControl = {
-    cancelRequested = false,
-    phase = "Idle",
-    activity = "Ready to scan.",
-    current = 0,
-    total = 0,
-}
-
-local InspectorUI = {}
-local inspectorUpdateGui
-
-local function inspectorMake(className, parent, properties)
-    local object = Instance.new(className)
-    for key, value in pairs(properties or {}) do
-        pcall(function() object[key] = value end)
-    end
-    object.Parent = parent
-    return object
-end
-
-local function inspectorCorner(parent, radius)
-    inspectorMake("UICorner", parent, {CornerRadius = UDim.new(0, radius or 8)})
-end
-
-local function inspectorLabel(parent, text, size, position, dimensions, color, font)
-    return inspectorMake("TextLabel", parent, {
-        BackgroundTransparency = 1,
-        Text = text or "",
-        TextColor3 = color or Color3.fromRGB(225, 230, 242),
-        TextSize = size or 12,
-        Font = font or Enum.Font.Gotham,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Center,
-        Position = position,
-        Size = dimensions,
-        TextWrapped = true,
-    })
-end
-
-local function inspectorButton(parent, text, position, dimensions, color)
-    local button = inspectorMake("TextButton", parent, {
-        AutoButtonColor = true,
-        BackgroundColor3 = color or Color3.fromRGB(49, 57, 76),
-        BorderSizePixel = 0,
-        Text = text,
-        TextColor3 = Color3.fromRGB(245, 247, 255),
-        TextSize = 11,
-        Font = Enum.Font.GothamSemibold,
-        Position = position,
-        Size = dimensions,
-    })
-    inspectorCorner(button, 7)
-    return button
-end
-
-local function inspectorBuildGui()
-    if InspectorUI.gui and InspectorUI.gui.Parent then
-        return true
-    end
-
-    if not Instance or type(Instance.new) ~= "function" then
-        return false
-    end
-
-    local parent
-    if type(gethui) == "function" then
-        local ok, result = pcall(gethui)
-        if ok then parent = result end
-    end
-    if not parent then
-        pcall(function() parent = game:GetService("CoreGui") end)
-    end
-    if not parent then
-        pcall(function()
-            local player = game:GetService("Players").LocalPlayer
-            parent = player and player:FindFirstChildOfClass("PlayerGui")
-        end)
-    end
-    if not parent then
-        return false
-    end
-
-    pcall(function()
-        local old = parent:FindFirstChild("VeloxGameInspectorUI")
-        if old then old:Destroy() end
-    end)
-
-    local gui = inspectorMake("ScreenGui", parent, {
-        Name = "VeloxGameInspectorUI",
-        ResetOnSpawn = false,
-        IgnoreGuiInset = true,
-        DisplayOrder = 9999,
-        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    })
-
-    local panel = inspectorMake("Frame", gui, {
-        Name = "Panel",
-        AnchorPoint = Vector2.new(0, 0),
-        Position = UDim2.new(0, 10, 0, 90),
-        Size = UDim2.fromOffset(340, 340),
-        BackgroundColor3 = Color3.fromRGB(18, 22, 33),
-        BorderSizePixel = 0,
-        Active = true,
-    })
-    inspectorCorner(panel, 12)
-    inspectorMake("UIStroke", panel, {
-        Color = Color3.fromRGB(76, 91, 130),
-        Transparency = 0.25,
-        Thickness = 1,
-    })
-
-    local header = inspectorMake("Frame", panel, {
-        Name = "Header",
-        Size = UDim2.new(1, 0, 0, 40),
-        BackgroundColor3 = Color3.fromRGB(29, 36, 54),
-        BorderSizePixel = 0,
-        Active = true,
-    })
-    inspectorCorner(header, 12)
-    inspectorLabel(header, "VELOX  /  GAME INSPECTOR", 13,
-        UDim2.fromOffset(12, 0), UDim2.new(1, -76, 1, 0),
-        Color3.fromRGB(240, 243, 255), Enum.Font.GothamBold)
-
-    local minimize = inspectorButton(header, "—", UDim2.new(1, -34, 0, 8), UDim2.fromOffset(25, 24), Color3.fromRGB(60, 70, 94))
-
-    local content = inspectorMake("Frame", panel, {
-        Name = "Content",
-        Position = UDim2.fromOffset(0, 42),
-        Size = UDim2.new(1, 0, 1, -42),
-        BackgroundTransparency = 1,
-    })
-
-    local status = inspectorLabel(content, "● READY", 11,
-        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 20),
-        Color3.fromRGB(120, 205, 156), Enum.Font.GothamBold)
-
-    local progressText = inspectorLabel(content, "Waiting to start", 11,
-        UDim2.fromOffset(12, 23), UDim2.new(1, -24, 0, 20),
-        Color3.fromRGB(205, 212, 228))
-
-    local barBack = inspectorMake("Frame", content, {
-        Position = UDim2.fromOffset(12, 47),
-        Size = UDim2.new(1, -24, 0, 9),
-        BackgroundColor3 = Color3.fromRGB(43, 50, 68),
-        BorderSizePixel = 0,
-    })
-    inspectorCorner(barBack, 6)
-    local barFill = inspectorMake("Frame", barBack, {
-        Size = UDim2.new(0, 0, 1, 0),
-        BackgroundColor3 = Color3.fromRGB(117, 93, 214),
-        BorderSizePixel = 0,
-    })
-    inspectorCorner(barFill, 6)
-
-    local phase = inspectorLabel(content, "Phase: Idle", 10,
-        UDim2.fromOffset(12, 60), UDim2.new(1, -24, 0, 19),
-        Color3.fromRGB(160, 172, 198))
-
-    local function statCard(name, x, y, accent)
-        local card = inspectorMake("Frame", content, {
-            Position = UDim2.fromOffset(x, y),
-            Size = UDim2.fromOffset(152, 48),
-            BackgroundColor3 = Color3.fromRGB(29, 35, 50),
-            BorderSizePixel = 0,
-        })
-        inspectorCorner(card, 8)
-        inspectorLabel(card, name, 9, UDim2.fromOffset(9, 3), UDim2.new(1, -18, 0, 16),
-            Color3.fromRGB(157, 169, 195), Enum.Font.Gotham)
-        local value = inspectorLabel(card, "0", 17, UDim2.fromOffset(9, 18), UDim2.new(1, -18, 0, 25),
-            accent, Enum.Font.GothamBold)
-        return value
-    end
-
-    local instancesValue = statCard("INSTANCES", 12, 85, Color3.fromRGB(230, 235, 250))
-    local scriptsValue = statCard("SCRIPTS FOUND", 176, 85, Color3.fromRGB(184, 169, 255))
-    local duplicatesValue = statCard("DUPLICATES SKIPPED", 12, 140, Color3.fromRGB(125, 205, 165))
-    local errorsValue = statCard("ERRORS", 176, 140, Color3.fromRGB(255, 151, 151))
-
-    local activityTitle = inspectorLabel(content, "LIVE ACTIVITY", 9,
-        UDim2.fromOffset(12, 196), UDim2.new(1, -24, 0, 15),
-        Color3.fromRGB(157, 169, 195), Enum.Font.GothamBold)
-    local activity = inspectorLabel(content, "Ready to scan.", 10,
-        UDim2.fromOffset(12, 212), UDim2.new(1, -24, 0, 43),
-        Color3.fromRGB(210, 216, 231), Enum.Font.Code)
-    activity.TextYAlignment = Enum.TextYAlignment.Top
-
-    local startButton = inspectorButton(content, "START / RESCAN", UDim2.fromOffset(12, 263), UDim2.fromOffset(152, 30), Color3.fromRGB(91, 75, 173))
-    local stopButton = inspectorButton(content, "STOP SCAN", UDim2.fromOffset(176, 263), UDim2.fromOffset(152, 30), Color3.fromRGB(126, 57, 68))
-
-    minimize.MouseButton1Click:Connect(function()
-        local shouldExpand = not content.Visible
-        content.Visible = shouldExpand
-        panel.Size = shouldExpand and UDim2.fromOffset(340, 340) or UDim2.fromOffset(340, 40)
-        minimize.Text = shouldExpand and "—" or "+"
-    end)
-
-    startButton.MouseButton1Click:Connect(function()
-        local startFn = InspectorEnvironment.inspectGame
-        if type(startFn) == "function" then
-            task.spawn(function()
-                local ok, result, detail = pcall(startFn)
-                if not ok then
-                    InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING = nil
-                    inspectorUpdateGui("Error", 0, 0, nil, tostring(result), "ERROR")
-                    warn("[Game Inspector] GUI start error: " .. tostring(result))
-                elseif result == false then
-                    inspectorUpdateGui("Stopped", 0, 0, nil, tostring(detail), "ERROR")
-                    warn("[Game Inspector] " .. tostring(detail))
-                end
-            end)
-        else
-            warn("[Game Inspector] Scanner API is not ready yet.")
-        end
-    end)
-
-    stopButton.MouseButton1Click:Connect(function()
-        if InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING then
-            InspectorControl.cancelRequested = true
-            InspectorControl.activity = "Stop requested; finishing the current step..."
-            if InspectorUI.status then InspectorUI.status.Text = "● STOPPING" end
-            if InspectorUI.status then InspectorUI.status.TextColor3 = Color3.fromRGB(255, 190, 120) end
-            if InspectorUI.activity then InspectorUI.activity.Text = InspectorControl.activity end
-        end
-    end)
-
-    -- Mouse and touch dragging for mobile executor interfaces.
-    local UserInputService
-    pcall(function() UserInputService = game:GetService("UserInputService") end)
-    if UserInputService then
-        local dragging = false
-        local dragInput
-        local dragStart
-        local startPosition
-        header.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1
-                or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                dragStart = input.Position
-                startPosition = panel.Position
-                input.Changed:Connect(function()
-                    if input.UserInputState == Enum.UserInputState.End then
-                        dragging = false
-                    end
-                end)
-            end
-        end)
-        header.InputChanged:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseMovement
-                or input.UserInputType == Enum.UserInputType.Touch then
-                dragInput = input
-            end
-        end)
-        UserInputService.InputChanged:Connect(function(input)
-            if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
-                local delta = input.Position - dragStart
-                panel.Position = UDim2.new(
-                    startPosition.X.Scale, startPosition.X.Offset + delta.X,
-                    startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
-                )
-            end
-        end)
-    end
-
-    InspectorUI.gui = gui
-    InspectorUI.panel = panel
-    InspectorUI.status = status
-    InspectorUI.progressText = progressText
-    InspectorUI.barFill = barFill
-    InspectorUI.phase = phase
-    InspectorUI.instancesValue = instancesValue
-    InspectorUI.scriptsValue = scriptsValue
-    InspectorUI.duplicatesValue = duplicatesValue
-    InspectorUI.errorsValue = errorsValue
-    InspectorUI.activity = activity
-    return true
-end
-
-inspectorUpdateGui = function(phaseName, current, total, stats, message, state)
-    InspectorControl.phase = phaseName or InspectorControl.phase
-    InspectorControl.current = current or 0
-    InspectorControl.total = total or 0
-    if message then InspectorControl.activity = tostring(message) end
-
-    local buildOk, built = pcall(inspectorBuildGui)
-    if not buildOk or not built then
-        return
-    end
-
-    local ratio = 0
-    if total and total > 0 then
-        ratio = math.clamp((current or 0) / total, 0, 1)
-    elseif state == "COMPLETE" then
-        ratio = 1
-    end
-
-    pcall(function()
-        InspectorUI.barFill.Size = UDim2.new(ratio, 0, 1, 0)
-        InspectorUI.progressText.Text = string.format("%s  %d / %d", tostring(phaseName or "Working"), current or 0, total or 0)
-        InspectorUI.phase.Text = "Phase: " .. tostring(phaseName or "Idle")
-        InspectorUI.instancesValue.Text = string.format("%d / %d", (stats and stats.inventoryProcessed) or 0, (stats and stats.scannedInstances) or 0)
-        InspectorUI.scriptsValue.Text = tostring(((stats and stats.localScripts) or 0) + ((stats and stats.moduleScripts) or 0))
-        InspectorUI.duplicatesValue.Text = tostring((stats and stats.duplicateOutputs) or 0)
-        InspectorUI.errorsValue.Text = tostring((stats and stats.failedOutputs) or 0)
-        InspectorUI.activity.Text = InspectorControl.activity or "Working..."
-
-        local label = state or (InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING and "SCANNING" or "READY")
-        InspectorUI.status.Text = "● " .. label
-        if label == "ERROR" then
-            InspectorUI.status.TextColor3 = Color3.fromRGB(255, 135, 135)
-        elseif label == "COMPLETE" then
-            InspectorUI.status.TextColor3 = Color3.fromRGB(120, 215, 160)
-        elseif label == "CANCELLED" or label == "STOPPING" then
-            InspectorUI.status.TextColor3 = Color3.fromRGB(255, 190, 120)
-        else
-            InspectorUI.status.TextColor3 = Color3.fromRGB(120, 205, 156)
-        end
-    end)
-end
-
-local function inspectorSafePath(instance)
-    local ok, path = pcall(function()
-        return instance:GetFullName()
-    end)
-    if ok and type(path) == "string" and path ~= "" then
-        return path
-    end
-    local name = "<unknown>"
-    local className = "Instance"
-    pcall(function() name = instance.Name end)
-    pcall(function() className = instance.ClassName end)
-    return className .. ":" .. name
-end
-
-local function inspectorIsA(instance, className)
-    local ok, result = pcall(function()
-        return instance:IsA(className)
-    end)
-    return ok and result == true
-end
-
-local function inspectorIsScriptContainer(instance)
-    return inspectorIsA(instance, "LocalScript") or inspectorIsA(instance, "ModuleScript")
-end
-
-local function inspectorIsRemote(instance)
-    return inspectorIsA(instance, "RemoteEvent")
-        or inspectorIsA(instance, "RemoteFunction")
-        or inspectorIsA(instance, "UnreliableRemoteEvent")
-end
-
-local function inspectorIsServerScriptReference(instance)
-    return inspectorIsA(instance, "Script")
-        and not inspectorIsA(instance, "LocalScript")
-        and not inspectorIsA(instance, "ModuleScript")
-end
-
-local function inspectorLooksLikeBytecode(value)
-    if type(value) ~= "string" or #value == 0 then
-        return false
-    end
-    local lowered = value:lower()
-    local errorMarkers = {
-        "unable to decompress bytecode",
-        "failed to decompress bytecode",
-        "hash mismatch",
-        "zstd decompression",
-    }
-    for _, marker in ipairs(errorMarkers) do
-        if lowered:find(marker, 1, true) then
-            return false
-        end
-    end
-    return true
-end
-
-local function inspectorGetBytecode(instance)
-    if type(dumpstring) == "function" then
-        local ok, result = pcall(dumpstring, instance)
-        if ok and inspectorLooksLikeBytecode(result) then
-            return result
-        end
-    end
-    if type(getscriptbytecode) == "function" then
-        local ok, result = pcall(getscriptbytecode, instance)
-        if ok and inspectorLooksLikeBytecode(result) then
-            return result
-        end
-    end
-    return nil
-end
-
-local function inspectorContainsAny(textValue, terms)
-    local lowered = string.lower(tostring(textValue or ""))
-    for _, term in ipairs(terms) do
-        if string.find(lowered, term, 1, true) then
-            return true
-        end
-    end
-    return false
-end
-
-local function inspectorSortedKeys(dictionary)
-    local keys = {}
-    for key in pairs(dictionary) do
-        keys[#keys + 1] = tostring(key)
-    end
-    table.sort(keys)
-    return keys
-end
-
-local function inspectorAppend(list, value)
-    list[#list + 1] = tostring(value)
-end
-
-local function inspectorCollectRemoteApiLines(source, scriptPath, remoteInventory, output)
-    local apiTerms = {
-        "fireserver", "invokeserver", "onclientevent", "onclientinvoke",
-        "fireallclients", "onserverevent", "onserverinvoke"
-    }
-
-    local lineNumber = 0
-    for line in (tostring(source) .. "\n"):gmatch("(.-)\n") do
-        lineNumber += 1
-        local lowered = string.lower(line)
-        local matchedApi
-        for _, term in ipairs(apiTerms) do
-            if string.find(lowered, term, 1, true) then
-                matchedApi = term
-                break
-            end
-        end
-
-        if matchedApi then
-            local relatedNames = {}
-            for _, remote in ipairs(remoteInventory) do
-                if remote.name ~= "" and string.find(line, remote.name, 1, true) then
-                    relatedNames[#relatedNames + 1] = remote.name
-                end
-            end
-            local relatedText = #relatedNames > 0
-                and (" | name matches: " .. table.concat(relatedNames, ", "))
-                or " | remote name not statically resolved"
-            inspectorAppend(output,
-                string.format("%s:%d [%s]%s\n    %s", scriptPath, lineNumber, matchedApi, relatedText, line)
-            )
-        end
-    end
-end
-
-local function inspectGame()
-    pcall(inspectorBuildGui)
-    if InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING then
-        warn("[Game Inspector] A scan is already running.")
-        return false, "A scan is already running."
-    end
-
-    if type(InspectorEnvironment.decompile) ~= "function" then
-        inspectorUpdateGui("Unavailable", 0, 0, nil, "Load the decompiler API first.", "ERROR")
-        warn("[Game Inspector] Load the decompiler first; getgenv().decompile was not found.")
-        return false, "Decompiler function is unavailable."
-    end
-
-    if type(writefile) ~= "function" then
-        inspectorUpdateGui("Unavailable", 0, 0, nil, "This executor does not expose writefile().", "ERROR")
-        warn("[Game Inspector] writefile() is not supported by this executor.")
-        return false, "writefile() is unavailable."
-    end
-
-    InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING = true
-    InspectorControl.cancelRequested = false
-    inspectorUpdateGui("Preparing", 0, 1, nil, "Preparing client-visible instance inventory...", "SCANNING")
-
-    local startedAt = os.clock()
-    local report = {}
-    local sourceSections = {}
-    local scriptReferences = {}
-    local remoteInventory = {}
-    local attributeInventory = {}
-    local nilReferences = {}
-    local securityCandidates = {}
-    local remoteApiReferences = {}
-    local duplicateReferences = {}
-    local targets = {}
-    local seenInstances = {}
-    local bytecodeCache = {} -- successful bytecode only
-    local failedBytecodeCache = {} -- cache failures separately; never call them duplicates
-    local decompileFailureGroups = {}
-
-    local stats = {
-        scannedInstances = 0,
-        localScripts = 0,
-        moduleScripts = 0,
-        scriptReferences = 0,
-        decompileAttempts = 0,
-        uniqueOutputs = 0,
-        duplicateOutputs = 0,
-        failedOutputs = 0,
-        cachedFailureHits = 0,
-        unsupportedBytecode = 0,
-        remoteCount = 0,
-        attributedInstances = 0,
-        nilReferenceCount = 0,
-        inventoryProcessed = 0,
-    }
-
-    local function collectInstance(instance, isNilReference)
-        if not instance or seenInstances[instance] then
-            return
-        end
-        seenInstances[instance] = true
-
-        local path = inspectorSafePath(instance)
-
-        if inspectorIsA(instance, "LocalScript") then
-            if not isNilReference then
-                targets[#targets + 1] = {instance = instance, path = path, kind = "LocalScript"}
-                stats.localScripts += 1
-            end
-        elseif inspectorIsA(instance, "ModuleScript") then
-            if not isNilReference then
-                targets[#targets + 1] = {instance = instance, path = path, kind = "ModuleScript"}
-                stats.moduleScripts += 1
-            end
-        elseif inspectorIsServerScriptReference(instance) then
-            if not isNilReference then
-                inspectorAppend(scriptReferences,
-                    string.format("[%s] %s", "Script (reference only)", path)
-                )
-                stats.scriptReferences += 1
-            end
-        end
-
-        if inspectorIsRemote(instance) and not isNilReference then
-            local className = "Remote"
-            pcall(function() className = instance.ClassName end)
-            local remoteName = ""
-            pcall(function() remoteName = instance.Name end)
-            remoteInventory[#remoteInventory + 1] = {
-                name = tostring(remoteName),
-                className = tostring(className),
-                path = path,
-            }
-        end
-
-        if not isNilReference then
-            local ok, attributes = pcall(function()
-                return instance:GetAttributes()
-            end)
-            if ok and type(attributes) == "table" then
-                local keys = inspectorSortedKeys(attributes)
-                if #keys > 0 then
-                    stats.attributedInstances += 1
-                    for _, key in ipairs(keys) do
-                        local value = attributes[key]
-                        inspectorAppend(attributeInventory,
-                            string.format("%s | %s = %s", path, key, tostring(value))
-                        )
-                    end
-                end
-            end
-        end
-
-        local name = ""
-        pcall(function() name = instance.Name end)
-        if inspectorContainsAny(name, {
-            "anticheat", "anti-cheat", "security", "integrity",
-            "guard", "validator", "detector", "exploit"
-        }) then
-            inspectorAppend(securityCandidates,
-                string.format("[%s] %s", tostring(instance.ClassName), path)
-            )
-        end
-
-        if isNilReference then
-            local className = "Instance"
-            pcall(function() className = instance.ClassName end)
-            if inspectorIsScriptContainer(instance)
-                or inspectorIsServerScriptReference(instance)
-                or inspectorIsRemote(instance) then
-                inspectorAppend(nilReferences,
-                    string.format("[%s] %s (Parent=nil / detached reference)", tostring(className), path)
-                )
-                stats.nilReferenceCount += 1
-            end
-        end
-    end
-
-    local okDescendants, descendants = pcall(function()
-        return game:GetDescendants()
-    end)
-    if not okDescendants or type(descendants) ~= "table" then
-        InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING = nil
-        inspectorUpdateGui("Inventory failed", 0, 0, stats,
-            "Could not enumerate client-visible descendants.", "ERROR")
-        return false, "Could not enumerate client-visible game descendants."
-    end
-
-    stats.scannedInstances = #descendants
-    local scanCancelled = false
-    inspectorUpdateGui("Inventory", 0, #descendants, stats, "Enumerating client-visible instances...", "SCANNING")
-    for index, instance in ipairs(descendants) do
-        if InspectorControl.cancelRequested then
-            scanCancelled = true
-            break
-        end
-        collectInstance(instance, false)
-        stats.inventoryProcessed = index
-        if index % 50 == 0 or index == #descendants then
-            local note = string.format("Inventory: %d/%d instances | %d script candidates", index, #descendants, #targets)
-            inspectorUpdateGui("Inventory", index, #descendants, stats, note, "SCANNING")
-            print("[Game Inspector] " .. note)
-            task.wait()
-        end
-    end
-
-    if not scanCancelled and InspectorConfig.includeNilReferences and type(getnilinstances) == "function" then
-        local okNil, nilList = pcall(getnilinstances)
-        if okNil and type(nilList) == "table" then
-            for _, instance in ipairs(nilList) do
-                if InspectorControl.cancelRequested then
-                    scanCancelled = true
-                    break
-                end
-                collectInstance(instance, true)
-            end
-        end
-    end
-
-    table.sort(remoteInventory, function(a, b)
-        return a.path < b.path
-    end)
-
-    stats.remoteCount = #remoteInventory
-
-    local totalTargets = #targets
-    print(string.format(
-        "[Game Inspector] Found %d LocalScripts and %d ModuleScripts. Starting source inspection...",
-        stats.localScripts, stats.moduleScripts
-    ))
-    inspectorUpdateGui("Source inspection", 0, totalTargets, stats,
-        string.format("Found %d LocalScripts and %d ModuleScripts.", stats.localScripts, stats.moduleScripts),
-        "SCANNING")
-
-    local function recordDecompileFailure(path, reason)
-        reason = tostring(reason or "Unknown decompilation failure")
-        local group = decompileFailureGroups[reason]
-        if not group then
-            group = {count = 0, paths = {}}
-            decompileFailureGroups[reason] = group
-        end
-        group.count += 1
-        -- Keep the report compact while retaining representative paths.
-        if #group.paths < 50 then
-            group.paths[#group.paths + 1] = tostring(path)
-        end
-        if string.find(string.lower(reason), "unsupported bytecode version", 1, true) then
-            stats.unsupportedBytecode += 1
-        end
-    end
-
-    local function getFailureReason(result)
-        if type(result) ~= "string" then
-            return "Decompiler returned " .. type(result) .. " instead of source text"
-        end
-        local trimmed = result:match("^%s*(.-)%s*$") or result
-        local lowered = string.lower(trimmed)
-        local failurePrefixes = {
-            "-- failed to dump bytecode:",
-            "-- failed to disassemble bytecode:",
-            "-- decompiler crashed internally:",
-            "-- decompiler returned nil instead of string",
-            "-- no entry proto",
-            "-- no instructions or decompilation failed",
-        }
-        for _, prefix in ipairs(failurePrefixes) do
-            if string.sub(lowered, 1, #prefix) == prefix then
-                return trimmed
-            end
-        end
-        return nil
-    end
-
-    local processedTargets = 0
-    for index, item in ipairs(targets) do
-        if InspectorControl.cancelRequested then
-            scanCancelled = true
-            break
-        end
-
-        local instance = item.instance
-        local rawBytecode = inspectorGetBytecode(instance)
-        local source
-        local duplicateOf
-        local failureReason
-
-        -- A previous successful decompilation of the exact same bytecode is safe to reuse.
-        if rawBytecode and bytecodeCache[rawBytecode] then
-            duplicateOf = bytecodeCache[rawBytecode].path
-            stats.duplicateOutputs += 1
-        elseif rawBytecode and failedBytecodeCache[rawBytecode] then
-            -- Reuse the known failure, but count this target as failed, not as a duplicate.
-            failureReason = failedBytecodeCache[rawBytecode]
-            stats.cachedFailureHits += 1
-            stats.failedOutputs += 1
-            recordDecompileFailure(item.path, failureReason)
-        else
-            stats.decompileAttempts += 1
-            local input = rawBytecode or instance
-            local callOk, result = pcall(InspectorEnvironment.decompile, input)
-
-            if not callOk then
-                failureReason = "Decompiler call raised an error: " .. tostring(result)
-            else
-                failureReason = getFailureReason(result)
-            end
-
-            if failureReason then
-                stats.failedOutputs += 1
-                recordDecompileFailure(item.path, failureReason)
-                if rawBytecode then
-                    failedBytecodeCache[rawBytecode] = failureReason
-                end
-            elseif type(result) == "string" and result ~= "" then
-                source = result
-                if rawBytecode then
-                    bytecodeCache[rawBytecode] = {
-                        source = source,
-                        path = item.path,
-                    }
-                end
-                -- Do not deduplicate by output text alone: unrelated scripts can
-                -- legitimately decompile to identical source. Only bytecode matches
-                -- above are treated as confirmed duplicate source.
-            else
-                failureReason = "Decompiler returned empty source text"
-                stats.failedOutputs += 1
-                recordDecompileFailure(item.path, failureReason)
-                if rawBytecode then
-                    failedBytecodeCache[rawBytecode] = failureReason
-                end
-            end
-        end
-
-        if duplicateOf then
-            inspectorAppend(duplicateReferences,
-                string.format("%s duplicates %s (identical bytecode)", item.path, duplicateOf)
-            )
-        elseif source then
-            stats.uniqueOutputs += 1
-            sourceSections[#sourceSections + 1] = string.format(
-                "\n\n============================================================\n[%s] %s\n============================================================\n%s",
-                item.kind, item.path, source
-            )
-            inspectorCollectRemoteApiLines(source, item.path, remoteInventory, remoteApiReferences)
-        end
-
-        processedTargets = index
-        if index % 5 == 0 or index == totalTargets then
-            local note = string.format("Processing %s | exported: %d | duplicates: %d | failures: %d",
-                item.kind, stats.uniqueOutputs, stats.duplicateOutputs, stats.failedOutputs)
-            inspectorUpdateGui("Decompiling", index, totalTargets, stats, note, "SCANNING")
-        end
-
-        if index % InspectorConfig.progressEvery == 0 or index == totalTargets then
-            print(string.format(
-                "[Game Inspector] Source scan: %d/%d | exported: %d | duplicates: %d | failures: %d",
-                index, totalTargets, stats.uniqueOutputs, stats.duplicateOutputs, stats.failedOutputs
-            ))
-        end
-
-        if index % InspectorConfig.yieldEvery == 0 then
-            task.wait()
-        end
-    end
-
-    inspectorUpdateGui("Building report", processedTargets, totalTargets, stats,
-        scanCancelled and "Scan stopped by user. Preparing partial report..." or "Building the final report...",
-        scanCancelled and "STOPPING" or "SCANNING")
-
-    inspectorAppend(report, "ROBLOX GAME INSPECTION REPORT")
-    inspectorAppend(report, "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"))
-    inspectorAppend(report, string.rep("=", 68))
-    inspectorAppend(report, "SCOPE AND LIMITATIONS")
-    inspectorAppend(report, "- This report covers instances visible to the running client only.")
-    inspectorAppend(report, "- Server-only containers and protected server source are not accessible here.")
-    inspectorAppend(report, "- Script instances are listed as references; their source is not exported.")
-    inspectorAppend(report, "- Decompiled output is reconstructed and may not match original source exactly.")
-    inspectorAppend(report, string.format("- This build supports bytecode versions %d-%d; newer versions are reported as unsupported.", Config.supportedVersions.min, Config.supportedVersions.max))
-    inspectorAppend(report, "- Security checks are static inventory only; no remote calls were sent.")
-    inspectorAppend(report, "")
-
-    inspectorAppend(report, "SCAN SUMMARY")
-    inspectorAppend(report, "Scan status: " .. (scanCancelled and "Cancelled (partial report)" or "Completed"))
-    inspectorAppend(report, string.format("Source targets processed: %d / %d", processedTargets, totalTargets))
-    inspectorAppend(report, string.format("Client-visible descendants: %d", stats.scannedInstances))
-    inspectorAppend(report, string.format("LocalScripts discovered: %d", stats.localScripts))
-    inspectorAppend(report, string.format("ModuleScripts discovered: %d", stats.moduleScripts))
-    inspectorAppend(report, string.format("Script references: %d", stats.scriptReferences))
-    inspectorAppend(report, string.format("Decompile attempts: %d", stats.decompileAttempts))
-    inspectorAppend(report, string.format("Unique source sections exported: %d", stats.uniqueOutputs))
-    inspectorAppend(report, string.format("Duplicate entries skipped: %d", stats.duplicateOutputs))
-    inspectorAppend(report, string.format("Decompilation failures: %d", stats.failedOutputs))
-    inspectorAppend(report, string.format("Cached failure results reused: %d", stats.cachedFailureHits))
-    inspectorAppend(report, string.format("Unsupported bytecode targets: %d", stats.unsupportedBytecode))
-    inspectorAppend(report, string.format("Remotes discovered: %d", stats.remoteCount))
-    inspectorAppend(report, string.format("Instances with attributes: %d", stats.attributedInstances))
-    inspectorAppend(report, string.format("Nil-instance references: %d", stats.nilReferenceCount))
-    inspectorAppend(report, string.format("Elapsed seconds: %.2f", os.clock() - startedAt))
-
-    inspectorAppend(report, "\n\nSERVER SCRIPT REFERENCES (NOT DECOMPILED)")
-    if #scriptReferences == 0 then
-        inspectorAppend(report, "None found in client-visible descendants.")
-    else
-        for _, line in ipairs(scriptReferences) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nREMOTE INVENTORY")
-    if #remoteInventory == 0 then
-        inspectorAppend(report, "No client-visible remotes found.")
-    else
-        for _, remote in ipairs(remoteInventory) do
-            inspectorAppend(report, string.format("[%s] %s", remote.className, remote.path))
-        end
-    end
-
-    inspectorAppend(report, "\n\nREMOTE API REFERENCES IN DECOMPILED OUTPUT")
-    if #remoteApiReferences == 0 then
-        inspectorAppend(report, "No matching communication API lines found in reconstructed source.")
-    else
-        for _, line in ipairs(remoteApiReferences) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nATTRIBUTE INVENTORY")
-    if #attributeInventory == 0 then
-        inspectorAppend(report, "No attributes found.")
-    else
-        for _, line in ipairs(attributeInventory) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nPOTENTIAL SECURITY-RELATED NAME REFERENCES")
-    inspectorAppend(report, "Name-based hints only; review the actual implementation in Roblox Studio.")
-    if #securityCandidates == 0 then
-        inspectorAppend(report, "No matching instance names found.")
-    else
-        for _, line in ipairs(securityCandidates) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nNIL / DETACHED INSTANCE REFERENCES")
-    if #nilReferences == 0 then
-        inspectorAppend(report, "No matching nil-instance references found, or getnilinstances() is unavailable.")
-    else
-        for _, line in ipairs(nilReferences) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nDECOMPILATION FAILURES")
-    if next(decompileFailureGroups) == nil then
-        inspectorAppend(report, "No decompilation failures recorded.")
-    else
-        local failureReasons = {}
-        for reason in pairs(decompileFailureGroups) do
-            failureReasons[#failureReasons + 1] = reason
-        end
-        table.sort(failureReasons)
-        for _, reason in ipairs(failureReasons) do
-            local group = decompileFailureGroups[reason]
-            inspectorAppend(report, string.format("[%d target(s)] %s", group.count, reason))
-            for _, path in ipairs(group.paths) do
-                inspectorAppend(report, "  - " .. path)
-            end
-            if group.count > #group.paths then
-                inspectorAppend(report, string.format("  ... %d additional path(s) omitted", group.count - #group.paths))
-            end
-        end
-    end
-
-    inspectorAppend(report, "\n\nDUPLICATE SOURCE REFERENCES")
-    if #duplicateReferences == 0 then
-        inspectorAppend(report, "No duplicate bytecode/source outputs detected.")
-    else
-        for _, line in ipairs(duplicateReferences) do
-            inspectorAppend(report, line)
-        end
-    end
-
-    inspectorAppend(report, "\n\nDEFENSIVE SECURITY REVIEW CHECKLIST")
-    inspectorAppend(report, "1. Validate all RemoteEvent and RemoteFunction inputs on the server.")
-    inspectorAppend(report, "2. Check player permissions, ownership, distance, state, and cooldowns on the server.")
-    inspectorAppend(report, "3. Do not trust client-reported currency, damage, rewards, inventory, or completion state.")
-    inspectorAppend(report, "4. Add server-side rate limits and reject malformed or impossible requests.")
-    inspectorAppend(report, "5. Run anti-cheat tests in a private test place and inspect server logs in Studio.")
-    inspectorAppend(report, "6. This client report cannot prove that server-side protections are correct.")
-
-    for _, section in ipairs(sourceSections) do
-        inspectorAppend(report, section)
-    end
-
-    local finalReport = table.concat(report, "\n")
-    inspectorUpdateGui("Exporting", #finalReport, #finalReport, stats,
-        "Writing " .. InspectorConfig.outputFile .. "...", "SCANNING")
-    local saveOk, saveError = pcall(writefile, InspectorConfig.outputFile, finalReport)
-
-    InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING = nil
-
-    if not saveOk then
-        warn("[Game Inspector] Could not save report: " .. tostring(saveError))
-        inspectorUpdateGui("Export failed", processedTargets, totalTargets, stats,
-            "Could not save report: " .. tostring(saveError), "ERROR")
-        return false, tostring(saveError)
-    end
-
-    local finalState = scanCancelled and "CANCELLED" or "COMPLETE"
-    local finishedMessage = string.format("Saved %s (%d characters). Elapsed: %.2fs.",
-        InspectorConfig.outputFile, #finalReport, os.clock() - startedAt)
-    inspectorUpdateGui(finalState == "COMPLETE" and "Complete" or "Cancelled",
-        totalTargets, totalTargets, stats, finishedMessage, finalState)
-
-    print(string.format(
-        "[Game Inspector] %s Saved %s (%d characters) in %.2f seconds.",
-        scanCancelled and "Cancelled." or "Complete.",
-        InspectorConfig.outputFile, #finalReport, os.clock() - startedAt
-    ))
-    return true, InspectorConfig.outputFile, #finalReport, stats
-end
-
-InspectorEnvironment.inspectGame = inspectGame
-pcall(inspectorBuildGui)
-
--- Start one scan automatically after the decompiler has registered its public API.
-task.spawn(function()
-    task.wait(0.5)
-    local ok, result, size = pcall(inspectGame)
-    if not ok then
-        InspectorEnvironment.__VELOX_GAME_INSPECTOR_RUNNING = nil
-        inspectorUpdateGui("Error", 0, 0, nil, tostring(result), "ERROR")
-        warn("[Game Inspector] Unexpected scan error: " .. tostring(result))
-    elseif result == false then
-        inspectorUpdateGui("Stopped", 0, 0, nil, tostring(size), "ERROR")
-        warn("[Game Inspector] Scan did not finish: " .. tostring(size))
-    end
-end)
+getgenv().decompileConfig = Config
