@@ -210,71 +210,62 @@ for _, fastcallName in pairs(Config.fastcallNames) do
         addBuiltin(fastcallName)
     end
 end
-local function isBytecodeString(value)
-    if type(value) ~= "string" or #value < 2 then
-        return false
-    end
-    local version = string.byte(value, 1)
-    return version == 0 or (version >= Config.supportedVersions.min and version <= Config.supportedVersions.max)
-end
-
-local function classifyBytecodeError(value)
-    if type(value) ~= "string" then
-        return "provider returned " .. type(value)
-    end
-    local lower = value:lower()
-    if lower:find("unable to decompress", 1, true) or lower:find("decompress bytecode", 1, true) then
-        return "executor could not decompress this script's bytecode before parsing"
-    end
-    if lower:find("hash mismatch", 1, true) then
-        return "executor bytecode integrity check failed (hash mismatch)"
-    end
-    if lower:find("zstd", 1, true) then
-        return "executor bytecode decompression failed: " .. value
-    end
-    if lower:find("bytecode", 1, true) then
-        return value
-    end
-    return "provider did not return a recognized Luau bytecode blob"
-end
-
 local BytecodeDumper = {
     dump = function(target)
         if type(target) == "string" then
-            if isBytecodeString(target) then
-                return target
-            end
-            return nil, classifyBytecodeError(target)
+            return target
         end
 
-        local providers = {}
+        local errors = {}
+        local candidates = {}
+
         if type(dumpstring) == "function" then
-            providers[#providers + 1] = {name = "dumpstring", fn = dumpstring}
+            candidates[#candidates + 1] = dumpstring
         end
-        if type(getscriptbytecode) == "function" and getscriptbytecode ~= dumpstring then
-            providers[#providers + 1] = {name = "getscriptbytecode", fn = getscriptbytecode}
-        end
-        if #providers == 0 then
-            return nil, "no supported bytecode provider is available"
+        if type(getscriptbytecode) == "function" then
+            candidates[#candidates + 1] = getscriptbytecode
         end
 
-        local failures = {}
-        for _, provider in ipairs(providers) do
-            local ok, result = pcall(provider.fn, target)
-            if ok and isBytecodeString(result) then
-                return result
-            elseif ok then
-                failures[#failures + 1] = provider.name .. ": " .. classifyBytecodeError(result)
-            else
-                failures[#failures + 1] = provider.name .. ": " .. tostring(result)
+        for _, getter in ipairs(candidates) do
+            local ok, value = pcall(getter, target)
+            if ok and type(value) == "string" and #value > 0 then
+                local lowered = string.lower(value)
+                local failed = lowered:find("unable to decompress bytecode", 1, true)
+                    or lowered:find("failed to decompress bytecode", 1, true)
+                    or lowered:find("hash mismatch", 1, true)
+                    or lowered:find("zstd decompression", 1, true)
+                if not failed then
+                    return value
+                end
+                errors[#errors + 1] = value
+            elseif not ok then
+                errors[#errors + 1] = tostring(value)
             end
         end
-        return nil, table.concat(failures, " | ")
+
+        if #errors > 0 then
+            return nil, table.concat(errors, " | ")
+        end
+        return nil, "No supported bytecode retrieval function is available"
     end,
 }
-
 local function getBytecode(target)
-    return BytecodeDumper.dump(target)
+    local bytecode, err = BytecodeDumper.dump(target)
+    if type(bytecode) == "string" then
+        local lowered = bytecode:lower()
+        local knownErrors = {
+            "unable to decompress bytecode",
+            "failed to decompress bytecode",
+            "hash mismatch",
+            "zstd decompression",
+        }
+        for _, marker in ipairs(knownErrors) do
+            if lowered:find(marker, 1, true) then
+                return nil, bytecode
+            end
+        end
+    end
+    return bytecode, err
 end
 local bit32 = bit32
 local bit_band = bit32.band
@@ -617,17 +608,13 @@ local function skipProto(bytecode, pos, version)
 			local _, nextPos = readVarInt(bytecode, pos)
 			if not nextPos then return nil end
 			pos = nextPos
-			local privateInstanceCount = readU8(bytecode, pos)
-			local privateStaticCount = readU8(bytecode, pos + 1)
-			if privateInstanceCount == nil or privateStaticCount == nil then return nil end
-			pos = pos + 2
 			local propCount
 			propCount, pos = readVarInt(bytecode, pos)
-			if propCount == nil then return nil end
+			if not propCount then return nil end
 			local methodCount
 			methodCount, pos = readVarInt(bytecode, pos)
-			if methodCount == nil then return nil end
-			for _ = 1, math.max(0, propCount - privateInstanceCount) + math.max(0, methodCount - privateStaticCount) do
+			if not methodCount then return nil end
+			for _ = 1, propCount + methodCount do
 				local _, nextPos = readVarInt(bytecode, pos)
 				if not nextPos then return nil end
 				pos = nextPos
@@ -5294,33 +5281,25 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
 		elseif constType == 10 then
 			local classNameIdx, newPos = readVarInt(bytecode, pos)
-			if classNameIdx == nil then return nil, pos end
+			if not classNameIdx then print("Failed to read class name idx at", pos); return nil, pos end
 			pos = newPos
-			local privateInstanceCount = readU8(bytecode, pos)
-			local privateStaticCount = readU8(bytecode, pos + 1)
-			if privateInstanceCount == nil or privateStaticCount == nil then return nil, pos end
-			pos = pos + 2
-			local propertyCount
-			propertyCount, newPos = readVarInt(bytecode, pos)
-			if propertyCount == nil then return nil, pos end
+			local propCount, newPos = readVarInt(bytecode, pos)
+			if not propCount then print("Failed to read class propCount at", pos); return nil, pos end
 			pos = newPos
-			local methodCount
-			methodCount, newPos = readVarInt(bytecode, pos)
-			if methodCount == nil then return nil, pos end
+			local methodCount, newPos = readVarInt(bytecode, pos)
+			if not methodCount then print("Failed to read class methodCount at", pos); return nil, pos end
 			pos = newPos
 			local properties = {}
-			for k = 1, math.max(0, propertyCount - privateInstanceCount) do
-				local memberIdx
-				memberIdx, newPos = readVarInt(bytecode, pos)
-				if memberIdx == nil then return nil, pos end
+			for k = 1, propCount do
+				local memberIdx, newPos = readVarInt(bytecode, pos)
+				if not memberIdx then print("Failed to read class property idx at", pos); return nil, pos end
 				pos = newPos
 				properties[k] = constants[memberIdx + 1]
 			end
 			local methods = {}
-			for k = 1, math.max(0, methodCount - privateStaticCount) do
-				local memberIdx
-				memberIdx, newPos = readVarInt(bytecode, pos)
-				if memberIdx == nil then return nil, pos end
+			for k = 1, methodCount do
+				local memberIdx, newPos = readVarInt(bytecode, pos)
+				if not memberIdx then print("Failed to read class method idx at", pos); return nil, pos end
 				pos = newPos
 				methods[k] = constants[memberIdx + 1]
 			end
@@ -5328,9 +5307,8 @@ local function parseConstants(bytecode, pos, strings)
 			classConst.className = constants[classNameIdx + 1]
 			classConst.properties = properties
 			classConst.methods = methods
-			classConst.privateInstanceCount = privateInstanceCount
-			classConst.privateStaticCount = privateStaticCount
 			constants[i] = classConst
+			addDebugCommentf("parseConstants: Constant %d = class(%s) with %d props, %d methods", i, tostring(constants[classNameIdx + 1] and constants[classNameIdx + 1]:getValue()), propCount, methodCount)
 		else
 			print("Unknown constant type", constType, "at position", pos)
 			addDebugCommentf("parseConstants: Unknown constant type %d at position %d", constType, pos)
@@ -5353,15 +5331,15 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	local proto = Proto.new(protoIndex)
 	proto.maxStackSize = readU8(bytecode, pos)
-	if proto.maxStackSize == nil then return nil, pos end
+	if not proto.maxStackSize then print("Failed to read maxStackSize at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
 	proto.parameterCount = readU8(bytecode, pos)
-	if proto.parameterCount == nil then return nil, pos end
+	if not proto.parameterCount then print("Failed to read parameterCount at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
 	proto.upvalueCount = readU8(bytecode, pos)
-	if proto.upvalueCount == nil then return nil, pos end
+	if not proto.upvalueCount then print("Failed to read upvalueCount at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
 	proto.isVararg = readU8(bytecode, pos) == 1
@@ -5369,12 +5347,12 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
 	if version >= 4 then
 		local flags = readU8(bytecode, pos)
-		if flags == nil then return nil, pos end
+		if not flags then print("Failed to read flags at", pos); return nil, pos end
 		pos = pos + 1
 		proto.typeFlags = flags
 		addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
 		local typeSize, newPos = readVarInt(bytecode, pos)
-		if typeSize == nil then return nil, pos end
+		if not typeSize then print("Failed to read typeSize at", pos); return nil, pos end
 		pos = newPos
 		proto.typeSize = typeSize
 		addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
@@ -5383,7 +5361,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local insnCount, newPos = readVarInt(bytecode, pos)
-	if insnCount == nil then return nil, pos end
+	if not insnCount then print("Failed to read insnCount at", pos); return nil, pos end
 	pos = newPos
 	proto.instructionCount = insnCount
 	addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
@@ -5391,7 +5369,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	local logicalIndex = 0
 	while wordsConsumed < proto.instructionCount do
 		local word = readU32(bytecode, pos)
-		if word == nil then return nil, pos end
+		if not word then print("Failed to read instruction word at", pos); return nil, pos end
 		local insn, meta, words = decodeInstruction(word, encodingKey)
 		if not meta then
 			print("Warning: Unknown opcode " .. tostring(insn.opcode) .. " at word position " .. tostring(wordsConsumed + 1)
@@ -5403,7 +5381,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		local auxWord = nil
 		if meta.aux then
 			auxWord = readU32(bytecode, pos + 4)
-			if auxWord == nil then return nil, pos end
+			if not auxWord then print("Failed to read aux word at", pos + 4); return nil, pos end
 			addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
 		end
 		insn.aux = auxWord
@@ -5428,30 +5406,30 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
 	local childCount, newPos = readVarInt(bytecode, pos)
-	if childCount == nil then return nil, pos end
+	if not childCount then print("Failed to read childCount at", pos); return nil, pos end
 	pos = newPos
 	proto.childCount = childCount
 	addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
 	for k = 1, proto.childCount do
 		local childId, newPos = readVarInt(bytecode, pos)
-		if childId == nil then return nil, pos end
+		if not childId then print("Failed to read childId at", pos); return nil, pos end
 		pos = newPos
 		table.insert(proto.children, childId)
 		addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
 	end
 	local lineDefined, newPos = readVarInt(bytecode, pos)
-	if lineDefined == nil then return nil, pos end
+	if not lineDefined then print("Failed to read lineDefined at", pos); return nil, pos end
 	pos = newPos
 	proto.lineDefined = lineDefined
 	addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
 	proto.lastLineDefined = 0
 	local nameIdx, newPos = readVarInt(bytecode, pos)
-	if nameIdx == nil then return nil, pos end
+	if not nameIdx then print("Failed to read nameIdx at", pos); return nil, pos end
 	pos = newPos
 	proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
 	addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
 	local hasLineInfo = readU8(bytecode, pos)
-	if hasLineInfo == nil then return nil, pos end
+	if not hasLineInfo then print("Failed to read hasLineInfo at", pos); return nil, pos end
 	pos = pos + 1
 	proto.hasLineInfo = hasLineInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
@@ -5493,7 +5471,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local hasDebugInfo = readU8(bytecode, pos)
-	if hasDebugInfo == nil then return nil, pos end
+	if not hasDebugInfo then print("Failed to read hasDebugInfo at", pos); return nil, pos end
 	pos = pos + 1
 	proto.hasDebugInfo = hasDebugInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
@@ -5564,32 +5542,36 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	return proto, pos
 end
 disassemble = function(bytecode, config)
-	if type(bytecode) ~= "string" or #bytecode < 1 then
-		return nil, "bytecode input is empty or invalid"
-	end
-	clearDebugComments()
+	addDebugComment("disassemble: Starting disassembly")
+	addDebugCommentf("disassemble: Bytecode length = %d bytes", #bytecode)
 	local cfgParam = config or Config
+	addDebugCommentf("disassemble: Debug mode = %s", tostring(cfgParam.debugMode))
+	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
+	if not encodingKey then
+		addDebugComment("disassemble: Failed to determine encoding key")
+		return nil, keyErr or "failed to determine encoding key"
+	end
+	addDebugCommentf("disassemble: Encoding key = %d", encodingKey)
 	local pos = 0
 	local version = readU8(bytecode, pos)
-	if version == nil then
+	if not version then
+		addDebugComment("disassemble: Failed to read bytecode version")
 		return nil, "failed to read bytecode version"
 	end
 	pos = pos + 1
+	addDebugCommentf("disassemble: Bytecode version = %d", version)
 	if version == 0 then
 		local len, newPos = readVarInt(bytecode, pos)
 		local errorMsg = len and bytecode:sub(newPos + 1, newPos + len) or "compiler returned an error chunk"
+		addDebugCommentf("disassemble: Compiler error: %s", errorMsg)
 		return nil, errorMsg
 	end
 	local minVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.min) or Config.supportedVersions.min or 3
 	local maxVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.max) or Config.supportedVersions.max or 14
 	if version < minVer or version > maxVer then
-		return nil, "unsupported bytecode version: " .. tostring(version) .. " (supported: " .. tostring(minVer) .. "-" .. tostring(maxVer) .. ")"
+		addDebugCommentf("disassemble: Unsupported version %d (supported: %d-%d)", version, minVer, maxVer)
+		return nil, "unsupported bytecode version: " .. tostring(version)
 	end
-	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
-	if not encodingKey then
-		return nil, keyErr or "failed to determine encoding key"
-	end
-	addDebugCommentf("disassemble: Bytecode version=%d, encoding key=%d", version, encodingKey)
 	local typesVersion = 0
 	if version >= 4 then
 		typesVersion = readU8(bytecode, pos)
@@ -5691,457 +5673,340 @@ disassemble = function(bytecode, config)
 end
 getgenv().decompile = decompiled
 getgenv().disassemble = disassemble
-getgenv().decompileConfig = Config
-local function createDecompilerGui()
-    local Players = game:GetService("Players")
-    local UserInputService = game:GetService("UserInputService")
-    local LocalPlayer = Players.LocalPlayer
 
-    if not LocalPlayer then
-        warn("[Velox Decompiler] LocalPlayer is unavailable; GUI was not created.")
-        return
-    end
+local DecompilerEnvironment = (type(getgenv) == "function" and getgenv()) or _G
+local DecompilerPlayers = game:GetService("Players")
+local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
-    local parent
-    local parentOk = false
+local DecompilerSettings = {
+    outputFile = "Decompiled_Scripts.txt",
+    yieldEvery = 3,
+    inventoryYieldEvery = 400,
+    autoStart = true,
+}
 
-    if type(gethui) == "function" then
-        parentOk, parent = pcall(gethui)
-    end
+local DecompilerState = {
+    running = false,
+    stopRequested = false,
+    phase = "Ready",
+    current = 0,
+    total = 0,
+    instances = 0,
+    localScripts = 0,
+    moduleScripts = 0,
+    exported = 0,
+    duplicates = 0,
+    failures = 0,
+    activity = "Ready to scan client-visible scripts.",
+}
 
-    if not parentOk or not parent then
-        parentOk, parent = pcall(function()
-            return LocalPlayer:WaitForChild("PlayerGui")
+local DecompilerUI = {}
+
+local function uiCreate(className, parent, properties)
+    local object = Instance.new(className)
+    for property, value in pairs(properties or {}) do
+        pcall(function()
+            object[property] = value
         end)
     end
+    object.Parent = parent
+    return object
+end
 
-    if not parentOk or not parent then
-        warn("[Velox Decompiler] Could not find a GUI parent.")
-        return
+local function uiCorner(parent, radius)
+    uiCreate("UICorner", parent, {
+        CornerRadius = UDim.new(0, radius),
+    })
+end
+
+local function uiLabel(parent, text, size, position, dimensions, color, font)
+    return uiCreate("TextLabel", parent, {
+        BackgroundTransparency = 1,
+        Text = text,
+        TextSize = size,
+        TextColor3 = color or Color3.fromRGB(225, 230, 245),
+        Font = font or Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        Position = position,
+        Size = dimensions,
+        TextWrapped = true,
+    })
+end
+
+local function uiButton(parent, text, position, dimensions, color)
+    local button = uiCreate("TextButton", parent, {
+        Text = text,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(245, 247, 255),
+        Font = Enum.Font.GothamBold,
+        BackgroundColor3 = color,
+        BorderSizePixel = 0,
+        Position = position,
+        Size = dimensions,
+        AutoButtonColor = true,
+    })
+    uiCorner(button, 7)
+    return button
+end
+
+local function getGuiParent()
+    if type(gethui) == "function" then
+        local ok, parent = pcall(gethui)
+        if ok and parent then
+            return parent
+        end
+    end
+
+    if DecompilerLocalPlayer then
+        return DecompilerLocalPlayer:WaitForChild("PlayerGui")
+    end
+
+    error("No GUI parent is available.")
+end
+
+local function updateDecompilerGui(phase, current, total, message, state)
+    DecompilerState.phase = phase or DecompilerState.phase
+    DecompilerState.current = current or DecompilerState.current
+    DecompilerState.total = total or DecompilerState.total
+    DecompilerState.activity = tostring(message or DecompilerState.activity)
+
+    local ratio = 0
+    if DecompilerState.total > 0 then
+        ratio = math.clamp(DecompilerState.current / DecompilerState.total, 0, 1)
+    elseif state == "COMPLETE" then
+        ratio = 1
     end
 
     pcall(function()
-        local old = parent:FindFirstChild("VeloxDecompilerGUI")
-        if old then
-            old:Destroy()
+        if not DecompilerUI.gui or not DecompilerUI.gui.Parent then
+            return
+        end
+
+        DecompilerUI.status.Text = "● " .. tostring(state or (DecompilerState.running and "SCANNING" or "READY"))
+        DecompilerUI.progressText.Text = string.format(
+            "%s  %d / %d",
+            tostring(phase or "Working"),
+            DecompilerState.current,
+            DecompilerState.total
+        )
+        DecompilerUI.barFill.Size = UDim2.new(ratio, 0, 1, 0)
+        DecompilerUI.phase.Text = "Phase: " .. tostring(phase or "Idle")
+        DecompilerUI.scriptsValue.Text = string.format(
+            "%d  (%d Local / %d Module)",
+            DecompilerState.localScripts + DecompilerState.moduleScripts,
+            DecompilerState.localScripts,
+            DecompilerState.moduleScripts
+        )
+        DecompilerUI.exportedValue.Text = tostring(DecompilerState.exported)
+        DecompilerUI.duplicatesValue.Text = tostring(DecompilerState.duplicates)
+        DecompilerUI.errorsValue.Text = tostring(DecompilerState.failures)
+        DecompilerUI.activity.Text = DecompilerState.activity
+
+        local label = state or (DecompilerState.running and "SCANNING" or "READY")
+        if label == "ERROR" then
+            DecompilerUI.status.TextColor3 = Color3.fromRGB(255, 135, 135)
+        elseif label == "COMPLETE" then
+            DecompilerUI.status.TextColor3 = Color3.fromRGB(120, 215, 160)
+        elseif label == "CANCELLED" or label == "STOPPING" then
+            DecompilerUI.status.TextColor3 = Color3.fromRGB(255, 190, 120)
+        else
+            DecompilerUI.status.TextColor3 = Color3.fromRGB(120, 205, 156)
         end
     end)
+end
 
-    local function make(className, properties, parentObject)
-        local object = Instance.new(className)
-        for property, value in pairs(properties or {}) do
-            pcall(function()
-                object[property] = value
-            end)
-        end
-        object.Parent = parentObject
-        return object
+local function buildDecompilerGui()
+    if DecompilerUI.gui and DecompilerUI.gui.Parent then
+        return true
     end
 
-    local function corner(object, radius)
-        make("UICorner", {CornerRadius = UDim.new(0, radius or 8)}, object)
+    local parent = getGuiParent()
+    local old = parent:FindFirstChild("VeloxAutoDecompilerUI")
+    if old then
+        old:Destroy()
     end
 
-    local function stroke(object, color, transparency)
-        make("UIStroke", {
-            Color = color or Color3.fromRGB(65, 75, 95),
-            Transparency = transparency or 0.2,
-            Thickness = 1
-        }, object)
-    end
-
-    local colors = {
-        background = Color3.fromRGB(17, 20, 28),
-        panel = Color3.fromRGB(25, 30, 41),
-        input = Color3.fromRGB(32, 38, 52),
-        accent = Color3.fromRGB(128, 102, 255)
-    }
-
-    local screen = make("ScreenGui", {
-        Name = "VeloxDecompilerGUI",
+    local gui = uiCreate("ScreenGui", parent, {
+        Name = "VeloxAutoDecompilerUI",
         ResetOnSpawn = false,
         IgnoreGuiInset = true,
+        DisplayOrder = 9999,
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-        DisplayOrder = 9876
-    }, parent)
+    })
 
-    local main = make("Frame", {
-        Name = "Main",
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.new(0.94, 0, 0.78, 0),
-        BackgroundColor3 = colors.background,
+    local panel = uiCreate("Frame", gui, {
+        Name = "Panel",
+        Position = UDim2.new(0, 10, 0, 85),
+        Size = UDim2.fromOffset(340, 340),
+        BackgroundColor3 = Color3.fromRGB(18, 22, 33),
         BorderSizePixel = 0,
-        ClipsDescendants = true
-    }, screen)
-    corner(main, 12)
-    stroke(main, Color3.fromRGB(83, 91, 116), 0.1)
-    make("UISizeConstraint", {
-        MinSize = Vector2.new(310, 420),
-        MaxSize = Vector2.new(760, 680)
-    }, main)
-
-    local topbar = make("Frame", {
-        Name = "Topbar",
         Active = true,
-        Size = UDim2.new(1, 0, 0, 48),
-        BackgroundColor3 = colors.panel,
-        BorderSizePixel = 0
-    }, main)
+    })
+    uiCorner(panel, 12)
+    uiCreate("UIStroke", panel, {
+        Color = Color3.fromRGB(76, 91, 130),
+        Transparency = 0.25,
+        Thickness = 1,
+    })
 
-    local title = make("TextLabel", {
-        Name = "Title",
-        BackgroundTransparency = 1,
-        Position = UDim2.new(0, 15, 0, 0),
-        Size = UDim2.new(1, -70, 1, 0),
-        Font = Enum.Font.GothamBold,
-        Text = "VELOX  /  DECOMPILER",
-        TextColor3 = Color3.fromRGB(238, 241, 250),
-        TextSize = 15,
-        TextXAlignment = Enum.TextXAlignment.Left
-    }, topbar)
-
-    local closeButton = make("TextButton", {
-        Name = "Close",
-        AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -10, 0.5, 0),
-        Size = UDim2.fromOffset(32, 30),
-        BackgroundColor3 = Color3.fromRGB(55, 42, 55),
+    local header = uiCreate("Frame", panel, {
+        Name = "Header",
+        Size = UDim2.new(1, 0, 0, 40),
+        BackgroundColor3 = Color3.fromRGB(29, 36, 54),
         BorderSizePixel = 0,
-        Font = Enum.Font.GothamBold,
-        Text = "×",
-        TextColor3 = Color3.fromRGB(255, 220, 225),
-        TextSize = 20,
-        AutoButtonColor = true
-    }, topbar)
-    corner(closeButton, 7)
+        Active = true,
+    })
+    uiCorner(header, 12)
+    uiLabel(
+        header,
+        "VELOX  /  AUTO DECOMPILER",
+        13,
+        UDim2.fromOffset(12, 0),
+        UDim2.new(1, -80, 1, 0),
+        Color3.fromRGB(240, 243, 255),
+        Enum.Font.GothamBold
+    )
 
-    make("TextLabel", {
-        Name = "PathLabel",
+    local minimize = uiButton(
+        header,
+        "—",
+        UDim2.new(1, -34, 0, 8),
+        UDim2.fromOffset(25, 24),
+        Color3.fromRGB(60, 70, 94)
+    )
+
+    local content = uiCreate("Frame", panel, {
+        Name = "Content",
+        Position = UDim2.fromOffset(0, 42),
+        Size = UDim2.new(1, 0, 1, -42),
         BackgroundTransparency = 1,
-        Position = UDim2.new(0, 14, 0, 59),
-        Size = UDim2.new(1, -28, 0, 20),
-        Font = Enum.Font.GothamSemibold,
-        Text = "SCRIPT INSTANCE PATH",
-        TextColor3 = Color3.fromRGB(172, 181, 201),
-        TextSize = 10,
-        TextXAlignment = Enum.TextXAlignment.Left
-    }, main)
+    })
 
-    local pathBox = make("TextBox", {
-        Name = "PathInput",
-        Position = UDim2.new(0, 14, 0, 82),
-        Size = UDim2.new(1, -28, 0, 38),
-        BackgroundColor3 = colors.input,
+    local status = uiLabel(
+        content, "● READY", 11,
+        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 20),
+        Color3.fromRGB(120, 205, 156), Enum.Font.GothamBold
+    )
+    local progressText = uiLabel(
+        content, "Waiting to scan", 11,
+        UDim2.fromOffset(12, 23), UDim2.new(1, -24, 0, 20),
+        Color3.fromRGB(205, 212, 228)
+    )
+
+    local barBack = uiCreate("Frame", content, {
+        Position = UDim2.fromOffset(12, 47),
+        Size = UDim2.new(1, -24, 0, 9),
+        BackgroundColor3 = Color3.fromRGB(43, 50, 68),
         BorderSizePixel = 0,
-        ClearTextOnFocus = false,
-        Font = Enum.Font.Code,
-        PlaceholderText = "ReplicatedStorage.Folder.ModuleScript",
-        PlaceholderColor3 = Color3.fromRGB(126, 136, 158),
-        Text = "",
-        TextColor3 = Color3.fromRGB(235, 239, 249),
-        TextSize = 12,
-        TextXAlignment = Enum.TextXAlignment.Left
-    }, main)
-    corner(pathBox, 7)
-    stroke(pathBox, Color3.fromRGB(67, 77, 100), 0.35)
-    make("UIPadding", {
-        PaddingLeft = UDim.new(0, 10),
-        PaddingRight = UDim.new(0, 10)
-    }, pathBox)
+    })
+    uiCorner(barBack, 6)
+    local barFill = uiCreate("Frame", barBack, {
+        Size = UDim2.new(0, 0, 1, 0),
+        BackgroundColor3 = Color3.fromRGB(117, 93, 214),
+        BorderSizePixel = 0,
+    })
+    uiCorner(barFill, 6)
 
-    local function createButton(name, text, position, size, color)
-        local button = make("TextButton", {
-            Name = name,
-            Position = position,
-            Size = size,
-            BackgroundColor3 = color,
+    local phase = uiLabel(
+        content, "Phase: Idle", 10,
+        UDim2.fromOffset(12, 60), UDim2.new(1, -24, 0, 19),
+        Color3.fromRGB(160, 172, 198)
+    )
+
+    local function statCard(name, x, y, accent, initial)
+        local card = uiCreate("Frame", content, {
+            Position = UDim2.fromOffset(x, y),
+            Size = UDim2.fromOffset(152, 48),
+            BackgroundColor3 = Color3.fromRGB(29, 35, 50),
             BorderSizePixel = 0,
-            Font = Enum.Font.GothamBold,
-            Text = text,
-            TextColor3 = Color3.fromRGB(245, 247, 255),
-            TextSize = 12,
-            AutoButtonColor = true
-        }, main)
-        corner(button, 7)
-        return button
+        })
+        uiCorner(card, 8)
+        uiLabel(
+            card, name, 9,
+            UDim2.fromOffset(9, 3), UDim2.new(1, -18, 0, 16),
+            Color3.fromRGB(157, 169, 195), Enum.Font.Gotham
+        )
+        return uiLabel(
+            card, initial or "0", 15,
+            UDim2.fromOffset(9, 18), UDim2.new(1, -18, 0, 25),
+            accent, Enum.Font.GothamBold
+        )
     end
 
-    local decompileButton = createButton(
-        "DecompileButton",
-        "DECOMPILE",
-        UDim2.new(0, 14, 0, 130),
-        UDim2.new(0.43, -10, 0, 36),
-        colors.accent
+    local scriptsValue = statCard(
+        "SCRIPTS FOUND", 12, 85, Color3.fromRGB(184, 169, 255), "0"
+    )
+    local exportedValue = statCard(
+        "SOURCES EXPORTED", 176, 85, Color3.fromRGB(125, 205, 165), "0"
+    )
+    local duplicatesValue = statCard(
+        "DUPLICATES SKIPPED", 12, 140, Color3.fromRGB(125, 205, 165), "0"
+    )
+    local errorsValue = statCard(
+        "DECOMPILATION ERRORS", 176, 140, Color3.fromRGB(255, 151, 151), "0"
     )
 
-    local saveButton = createButton(
-        "SaveButton",
-        "SAVE .LUA",
-        UDim2.new(0.43, 12, 0, 130),
-        UDim2.new(0.31, -8, 0, 36),
-        Color3.fromRGB(48, 119, 91)
+    uiLabel(
+        content, "LIVE ACTIVITY", 9,
+        UDim2.fromOffset(12, 196), UDim2.new(1, -24, 0, 15),
+        Color3.fromRGB(157, 169, 195), Enum.Font.GothamBold
+    )
+    local activity = uiLabel(
+        content, "Ready to scan client-visible LocalScripts and ModuleScripts.",
+        10, UDim2.fromOffset(12, 212), UDim2.new(1, -24, 0, 43),
+        Color3.fromRGB(210, 216, 231), Enum.Font.Code
+    )
+    activity.TextYAlignment = Enum.TextYAlignment.Top
+
+    local startButton = uiButton(
+        content, "START / RESCAN",
+        UDim2.fromOffset(12, 263), UDim2.fromOffset(152, 30),
+        Color3.fromRGB(91, 75, 173)
+    )
+    local stopButton = uiButton(
+        content, "STOP SCAN",
+        UDim2.fromOffset(176, 263), UDim2.fromOffset(152, 30),
+        Color3.fromRGB(126, 57, 68)
     )
 
-    local clearButton = createButton(
-        "ClearButton",
-        "CLEAR",
-        UDim2.new(0.74, 2, 0, 130),
-        UDim2.new(0.26, -16, 0, 36),
-        Color3.fromRGB(58, 67, 86)
-    )
-
-    local status = make("TextLabel", {
-        Name = "Status",
-        Position = UDim2.new(0, 14, 0, 174),
-        Size = UDim2.new(1, -28, 0, 30),
-        BackgroundColor3 = colors.panel,
-        BorderSizePixel = 0,
-        Font = Enum.Font.Gotham,
-        Text = "Ready. Enter a script path, then tap DECOMPILE.",
-        TextColor3 = Color3.fromRGB(190, 200, 220),
-        TextSize = 11,
-        TextWrapped = true,
-        TextXAlignment = Enum.TextXAlignment.Left
-    }, main)
-    corner(status, 6)
-    make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 8)}, status)
-
-    make("TextLabel", {
-        Name = "OutputLabel",
-        BackgroundTransparency = 1,
-        Position = UDim2.new(0, 14, 0, 212),
-        Size = UDim2.new(1, -28, 0, 20),
-        Font = Enum.Font.GothamSemibold,
-        Text = "DECOMPILER OUTPUT",
-        TextColor3 = Color3.fromRGB(172, 181, 201),
-        TextSize = 10,
-        TextXAlignment = Enum.TextXAlignment.Left
-    }, main)
-
-    local outputBox = make("TextBox", {
-        Name = "Output",
-        Position = UDim2.new(0, 14, 0, 236),
-        Size = UDim2.new(1, -28, 1, -250),
-        BackgroundColor3 = Color3.fromRGB(11, 14, 20),
-        BorderSizePixel = 0,
-        ClearTextOnFocus = false,
-        MultiLine = true,
-        TextEditable = true,
-        Text = "Decompiled source will appear here.",
-        TextColor3 = Color3.fromRGB(213, 222, 240),
-        PlaceholderColor3 = Color3.fromRGB(120, 130, 151),
-        Font = Enum.Font.Code,
-        TextSize = 11,
-        TextWrapped = false,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top
-    }, main)
-    corner(outputBox, 7)
-    stroke(outputBox, Color3.fromRGB(55, 64, 82), 0.45)
-    make("UIPadding", {
-        PaddingTop = UDim.new(0, 9),
-        PaddingLeft = UDim.new(0, 9),
-        PaddingRight = UDim.new(0, 9),
-        PaddingBottom = UDim.new(0, 9)
-    }, outputBox)
-
-    local lastOutput = nil
-    local lastName = "DecompiledScript"
-    local busy = false
-    local previewLimit = 60000
-
-    local function trim(value)
-        return (value:gsub("^%s+", ""):gsub("%s+$", ""))
-    end
-
-    local function resolvePath(path)
-        path = trim(path)
-        if path == "" then
-            return nil, "Enter a script instance path."
-        end
-
-        local serviceName, remainder = path:match('^game:GetService%(["\']([^"\']+)["\']%)%.?(.*)$')
-        if serviceName then
-            local ok, service = pcall(function()
-                return game:GetService(serviceName)
-            end)
-            if not ok or not service then
-                return nil, "Service not found: " .. serviceName
-            end
-            local current = service
-            for segment in remainder:gmatch("[^%.]+") do
-                current = current:FindFirstChild(segment)
-                if not current then
-                    return nil, "Path segment not found: " .. segment
-                end
-            end
-            return current
-        end
-
-        if path:sub(1, 5) == "game." then
-            path = path:sub(6)
-        end
-
-        local segments = {}
-        for segment in path:gmatch("[^%.]+") do
-            segments[#segments + 1] = segment
-        end
-
-        if #segments == 0 then
-            return nil, "Invalid instance path."
-        end
-
-        local current
-        if segments[1] == "game" then
-            current = game
-            table.remove(segments, 1)
-        else
-            local ok, service = pcall(function()
-                return game:GetService(segments[1])
-            end)
-            if ok and service then
-                current = service
-            else
-                current = game:FindFirstChild(segments[1])
-            end
-            table.remove(segments, 1)
-        end
-
-        if not current then
-            return nil, "Root service or instance was not found."
-        end
-
-        for _, segment in ipairs(segments) do
-            current = current:FindFirstChild(segment)
-            if not current then
-                return nil, "Path segment not found: " .. segment
-            end
-        end
-
-        return current
-    end
-
-    local function setStatus(message, good)
-        status.Text = message
-        status.TextColor3 = good and Color3.fromRGB(139, 226, 177) or Color3.fromRGB(220, 195, 145)
-    end
-
-    decompileButton.MouseButton1Click:Connect(function()
-        if busy then
-            return
-        end
-
-        local target, resolveError = resolvePath(pathBox.Text)
-        if not target then
-            setStatus(resolveError or "Target could not be resolved.", false)
-            return
-        end
-
-        local isScript = target:IsA("LocalScript") or target:IsA("ModuleScript") or target:IsA("Script")
-        if not isScript then
-            setStatus("Target is not a Script, LocalScript, or ModuleScript.", false)
-            return
-        end
-
-        local env = getgenv and getgenv() or _G
-        local decompileFunction = env and env.decompile
-        if type(decompileFunction) ~= "function" then
-            setStatus("Decompiler API is missing. Execute the complete file again.", false)
-            return
-        end
-
-        busy = true
-        decompileButton.Active = false
-        decompileButton.Text = "WORKING..."
-        setStatus("Decompiling " .. target:GetFullName() .. " ...", true)
-
-        task.spawn(function()
-            local ok, result = pcall(decompileFunction, target, env.decompileConfig)
-            busy = false
-            decompileButton.Active = true
-            decompileButton.Text = "DECOMPILE"
-
-            if not ok then
-                lastOutput = nil
-                outputBox.Text = "Decompilation failed:\n" .. tostring(result)
-                setStatus("Decompiler error: " .. tostring(result), false)
-                return
-            end
-
-            if type(result) ~= "string" then
-                lastOutput = nil
-                outputBox.Text = "Decompiler returned a non-string result."
-                setStatus("Invalid decompiler result.", false)
-                return
-            end
-
-            lastOutput = result
-            lastName = target.Name
-
-            if #result > previewLimit then
-                outputBox.Text = result:sub(1, previewLimit)
-                    .. "\n\n-- Preview shortened in GUI. Use SAVE .LUA to save the complete output."
-            else
-                outputBox.Text = result
-            end
-
-            if result:find("unsupported bytecode version", 1, true) then
-                setStatus("Bytecode version is unsupported by this parser. Full output retained for diagnosis.", false)
-            elseif result:find("Unable to decompress bytecode", 1, true) then
-                setStatus("Executor could not decompress this target's bytecode.", false)
-            elseif result:find("Failed to disassemble bytecode", 1, true) then
-                setStatus("Disassembly failed. See the output for details.", false)
-            else
-                setStatus("Finished: " .. tostring(#result) .. " characters reconstructed.", true)
-            end
-        end)
+    minimize.Activated:Connect(function()
+        local expanded = not content.Visible
+        content.Visible = expanded
+        panel.Size = expanded and UDim2.fromOffset(340, 340) or UDim2.fromOffset(340, 40)
+        minimize.Text = expanded and "—" or "+"
     end)
 
-    saveButton.MouseButton1Click:Connect(function()
-        if type(lastOutput) ~= "string" then
-            setStatus("Nothing to save. Decompile a script first.", false)
-            return
-        end
-        if type(writefile) ~= "function" then
-            setStatus("writefile() is unavailable in this executor.", false)
-            return
-        end
-
-        local safeName = tostring(lastName):gsub("[^%w_%-]", "_")
-        if safeName == "" then
-            safeName = "DecompiledScript"
-        end
-        local fileName = "VeloxDecompiler_" .. safeName .. ".lua"
-        local ok, err = pcall(writefile, fileName, lastOutput)
-        if ok then
-            setStatus("Saved " .. fileName .. " (" .. tostring(#lastOutput) .. " characters).", true)
-        else
-            setStatus("File save failed: " .. tostring(err), false)
+    startButton.Activated:Connect(function()
+        if type(DecompilerEnvironment.startAutoDecompile) == "function" then
+            task.spawn(DecompilerEnvironment.startAutoDecompile)
         end
     end)
 
-    clearButton.MouseButton1Click:Connect(function()
-        lastOutput = nil
-        lastName = "DecompiledScript"
-        outputBox.Text = "Decompiled source will appear here."
-        setStatus("Output cleared.", true)
+    stopButton.Activated:Connect(function()
+        if DecompilerState.running then
+            DecompilerState.stopRequested = true
+            updateDecompilerGui(
+                DecompilerState.phase,
+                DecompilerState.current,
+                DecompilerState.total,
+                "Stop requested. Finishing the current script and saving partial results.",
+                "STOPPING"
+            )
+        end
     end)
 
-    closeButton.MouseButton1Click:Connect(function()
-        screen:Destroy()
-    end)
-
+    local userInputService = game:GetService("UserInputService")
     local dragging = false
-    local dragStart = nil
-    local startPosition = nil
+    local dragStart
+    local startPosition
 
-    topbar.InputBegan:Connect(function(input)
+    header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
-            startPosition = main.Position
+            startPosition = panel.Position
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
@@ -6150,25 +6015,463 @@ local function createDecompilerGui()
         end
     end)
 
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
+    userInputService.InputChanged:Connect(function(input)
+        if dragging and (
+            input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        ) then
             local delta = input.Position - dragStart
-            main.Position = UDim2.new(
-                startPosition.X.Scale,
-                startPosition.X.Offset + delta.X,
-                startPosition.Y.Scale,
-                startPosition.Y.Offset + delta.Y
+            panel.Position = UDim2.new(
+                startPosition.X.Scale, startPosition.X.Offset + delta.X,
+                startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
             )
         end
     end)
 
-    getgenv().VeloxDecompilerGui = screen
-    print("[Velox Decompiler] GUI loaded successfully.")
+    DecompilerUI.gui = gui
+    DecompilerUI.panel = panel
+    DecompilerUI.content = content
+    DecompilerUI.status = status
+    DecompilerUI.progressText = progressText
+    DecompilerUI.barFill = barFill
+    DecompilerUI.phase = phase
+    DecompilerUI.scriptsValue = scriptsValue
+    DecompilerUI.exportedValue = exportedValue
+    DecompilerUI.duplicatesValue = duplicatesValue
+    DecompilerUI.errorsValue = errorsValue
+    DecompilerUI.activity = activity
+
+    return true
 end
 
-local guiOk, guiError = pcall(createDecompilerGui)
+local function getSafePath(instance)
+    local ok, path = pcall(function()
+        return instance:GetFullName()
+    end)
+    if ok and type(path) == "string" and path ~= "" then
+        return path
+    end
+
+    local name = "Unknown"
+    pcall(function()
+        name = instance.Name
+    end)
+    return name
+end
+
+local function isAllowedGameInstance(instance)
+    local root = instance
+    while root and root.Parent and root.Parent ~= game do
+        root = root.Parent
+    end
+
+    if not root then
+        return false
+    end
+
+    local excludedRoots = {
+        CoreGui = true,
+        CorePackages = true,
+        RobloxReplicatedStorage = true,
+        PluginGuiService = true,
+        [ "RobloxGui" ] = true,
+    }
+
+    if excludedRoots[root.Name] then
+        return false
+    end
+
+    if root == DecompilerPlayers then
+        local playerRoot = instance
+        while playerRoot and playerRoot.Parent and playerRoot.Parent ~= DecompilerPlayers do
+            playerRoot = playerRoot.Parent
+        end
+        return playerRoot == DecompilerLocalPlayer
+    end
+
+    return true
+end
+
+local function getRawBytecode(instance)
+    local getters = {}
+    if type(dumpstring) == "function" then
+        getters[#getters + 1] = dumpstring
+    end
+    if type(getscriptbytecode) == "function" then
+        getters[#getters + 1] = getscriptbytecode
+    end
+
+    for _, getter in ipairs(getters) do
+        local ok, result = pcall(getter, instance)
+        if ok and type(result) == "string" and #result > 0 then
+            local lowered = string.lower(result)
+            local isError = lowered:find("unable to decompress bytecode", 1, true)
+                or lowered:find("failed to decompress bytecode", 1, true)
+                or lowered:find("hash mismatch", 1, true)
+                or lowered:find("zstd decompression", 1, true)
+            if not isError then
+                return result
+            end
+        end
+    end
+
+    return nil
+end
+
+local function getDecompileFailure(source)
+    if type(source) ~= "string" then
+        return "Decompiler returned a non-string result."
+    end
+
+    local trimmed = source:match("^%s*(.-)%s*$") or source
+    local lowered = string.lower(trimmed)
+    local failurePrefixes = {
+        "-- failed to dump bytecode:",
+        "-- failed to disassemble bytecode:",
+        "-- decompiler crashed internally:",
+        "-- decompiler returned nil instead of string",
+        "-- no entry proto",
+        "-- no instructions or decompilation failed",
+    }
+
+    for _, prefix in ipairs(failurePrefixes) do
+        if string.sub(lowered, 1, #prefix) == prefix then
+            return trimmed
+        end
+    end
+
+    if trimmed == "" then
+        return "Decompiler returned empty source."
+    end
+
+    return nil
+end
+
+local function resetDecompilerStats()
+    DecompilerState.instances = 0
+    DecompilerState.localScripts = 0
+    DecompilerState.moduleScripts = 0
+    DecompilerState.exported = 0
+    DecompilerState.duplicates = 0
+    DecompilerState.failures = 0
+    DecompilerState.current = 0
+    DecompilerState.total = 0
+end
+
+local function startAutoDecompile()
+    if DecompilerState.running then
+        return false, "A decompilation scan is already running."
+    end
+
+    buildDecompilerGui()
+
+    local decompileFunction = DecompilerEnvironment.decompile
+    if type(decompileFunction) ~= "function" then
+        updateDecompilerGui(
+            "Unavailable", 0, 0,
+            "Decompiler core is unavailable. Reload the complete file.",
+            "ERROR"
+        )
+        return false, "Decompiler core is unavailable."
+    end
+
+    if type(writefile) ~= "function" then
+        updateDecompilerGui(
+            "Unavailable", 0, 0,
+            "This executor does not provide writefile().",
+            "ERROR"
+        )
+        return false, "writefile() is unavailable."
+    end
+
+    DecompilerState.running = true
+    DecompilerState.stopRequested = false
+    resetDecompilerStats()
+
+    task.spawn(function()
+        local startedAt = os.clock()
+        local targets = {}
+        local output = {}
+        local failures = {}
+        local successfulBytecode = {}
+        local failedBytecode = {}
+
+        local okDescendants, descendants = pcall(function()
+            return game:GetDescendants()
+        end)
+
+        if not okDescendants or type(descendants) ~= "table" then
+            DecompilerState.running = false
+            updateDecompilerGui(
+                "Inventory failed", 0, 0,
+                "Could not enumerate client-visible descendants.",
+                "ERROR"
+            )
+            return
+        end
+
+        DecompilerState.instances = #descendants
+        updateDecompilerGui(
+            "Discovering", 0, #descendants,
+            "Finding LocalScripts and ModuleScripts in client-visible game containers.",
+            "SCANNING"
+        )
+
+        for index, instance in ipairs(descendants) do
+            if DecompilerState.stopRequested then
+                break
+            end
+
+            local okTarget, kind = pcall(function()
+                if instance:IsA("LocalScript") then
+                    return "LocalScript"
+                elseif instance:IsA("ModuleScript") then
+                    return "ModuleScript"
+                end
+                return nil
+            end)
+
+            if okTarget and kind and isAllowedGameInstance(instance) then
+                targets[#targets + 1] = {
+                    instance = instance,
+                    path = getSafePath(instance),
+                    kind = kind,
+                }
+                if kind == "LocalScript" then
+                    DecompilerState.localScripts += 1
+                else
+                    DecompilerState.moduleScripts += 1
+                end
+            end
+
+            if index % DecompilerSettings.inventoryYieldEvery == 0
+                or index == #descendants then
+                updateDecompilerGui(
+                    "Discovering",
+                    index,
+                    #descendants,
+                    string.format(
+                        "Searching instances... %d scripts found.",
+                        #targets
+                    ),
+                    "SCANNING"
+                )
+                task.wait()
+            end
+        end
+
+        table.sort(targets, function(a, b)
+            return a.path < b.path
+        end)
+
+        DecompilerState.total = #targets
+        updateDecompilerGui(
+            "Decompiling",
+            0,
+            #targets,
+            string.format(
+                "Found %d LocalScripts and %d ModuleScripts.",
+                DecompilerState.localScripts,
+                DecompilerState.moduleScripts
+            ),
+            "SCANNING"
+        )
+
+        for index, item in ipairs(targets) do
+            if DecompilerState.stopRequested then
+                break
+            end
+
+            local rawBytecode = getRawBytecode(item.instance)
+            local duplicatePath = nil
+            local failureReason = nil
+            local sourceText = nil
+
+            if rawBytecode and successfulBytecode[rawBytecode] then
+                duplicatePath = successfulBytecode[rawBytecode]
+                DecompilerState.duplicates += 1
+            elseif rawBytecode and failedBytecode[rawBytecode] then
+                failureReason = failedBytecode[rawBytecode]
+                DecompilerState.failures += 1
+                failures[#failures + 1] = string.format(
+                    "[%s] %s\n%s",
+                    item.kind,
+                    item.path,
+                    failureReason
+                )
+            else
+                local callOk, result = pcall(decompileFunction, item.instance)
+                if not callOk then
+                    failureReason = "Decompiler call error: " .. tostring(result)
+                else
+                    failureReason = getDecompileFailure(result)
+                end
+
+                if failureReason then
+                    DecompilerState.failures += 1
+                    failures[#failures + 1] = string.format(
+                        "[%s] %s\n%s",
+                        item.kind,
+                        item.path,
+                        failureReason
+                    )
+                    if rawBytecode then
+                        failedBytecode[rawBytecode] = failureReason
+                    end
+                else
+                    sourceText = result
+                    DecompilerState.exported += 1
+                    if rawBytecode then
+                        successfulBytecode[rawBytecode] = item.path
+                    end
+                    output[#output + 1] = string.format(
+                        "\n\n============================================================\n[%s] %s\n============================================================\n%s",
+                        item.kind,
+                        item.path,
+                        sourceText
+                    )
+                end
+            end
+
+            DecompilerState.current = index
+
+            local activity
+            if duplicatePath then
+                activity = string.format("Duplicate bytecode skipped: %s", item.path)
+            elseif failureReason then
+                activity = string.format("Failed: %s", item.path)
+            else
+                activity = string.format("Exported: %s", item.path)
+            end
+
+            if index % 3 == 0 or index == #targets then
+                updateDecompilerGui(
+                    "Decompiling",
+                    index,
+                    #targets,
+                    string.format(
+                        "%s\nExported: %d | Duplicates: %d | Errors: %d",
+                        activity,
+                        DecompilerState.exported,
+                        DecompilerState.duplicates,
+                        DecompilerState.failures
+                    ),
+                    "SCANNING"
+                )
+            end
+
+            if index % DecompilerSettings.yieldEvery == 0 then
+                task.wait()
+            end
+        end
+
+        local cancelled = DecompilerState.stopRequested
+        local report = {
+            "VELOX DECOMPILER OUTPUT",
+            "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"),
+            string.rep("=", 68),
+            "Scope: client-visible LocalScripts and ModuleScripts only.",
+            "Server-only source is not accessible from the client.",
+            "Decompiled code is reconstructed and may not match original source exactly.",
+            "",
+            "SUMMARY",
+            "Status: " .. (cancelled and "Cancelled (partial output)" or "Completed"),
+            string.format("Client-visible instances: %d", DecompilerState.instances),
+            string.format("LocalScripts discovered: %d", DecompilerState.localScripts),
+            string.format("ModuleScripts discovered: %d", DecompilerState.moduleScripts),
+            string.format("Successful sources exported: %d", DecompilerState.exported),
+            string.format("Duplicate bytecode skipped: %d", DecompilerState.duplicates),
+            string.format("Decompilation failures: %d", DecompilerState.failures),
+            string.format("Elapsed seconds: %.2f", os.clock() - startedAt),
+            "",
+            "DECOMPILED SOURCE",
+        }
+
+        for _, section in ipairs(output) do
+            report[#report + 1] = section
+        end
+
+        report[#report + 1] = "\n\nDECOMPILATION FAILURES"
+        if #failures == 0 then
+            report[#report + 1] = "None."
+        else
+            for _, failure in ipairs(failures) do
+                report[#report + 1] = failure
+            end
+        end
+
+        local finalText = table.concat(report, "\n")
+        updateDecompilerGui(
+            "Saving",
+            DecompilerState.current,
+            DecompilerState.total,
+            "Saving " .. DecompilerSettings.outputFile .. "...",
+            "SCANNING"
+        )
+
+        local saveOk, saveError = pcall(writefile, DecompilerSettings.outputFile, finalText)
+        DecompilerState.running = false
+
+        if not saveOk then
+            updateDecompilerGui(
+                "Save failed",
+                DecompilerState.current,
+                DecompilerState.total,
+                "Could not save output: " .. tostring(saveError),
+                "ERROR"
+            )
+            return
+        end
+
+        updateDecompilerGui(
+            cancelled and "Cancelled" or "Complete",
+            DecompilerState.current,
+            DecompilerState.total,
+            string.format(
+                "Saved %s (%d characters). %d source sections exported.",
+                DecompilerSettings.outputFile,
+                #finalText,
+                DecompilerState.exported
+            ),
+            cancelled and "CANCELLED" or "COMPLETE"
+        )
+
+        print(string.format(
+            "[Velox Decompiler] %s | exported: %d | duplicates: %d | failures: %d | file: %s",
+            cancelled and "Cancelled" or "Complete",
+            DecompilerState.exported,
+            DecompilerState.duplicates,
+            DecompilerState.failures,
+            DecompilerSettings.outputFile
+        ))
+    end)
+
+    return true
+end
+
+DecompilerEnvironment.startAutoDecompile = startAutoDecompile
+
+local guiOk, guiError = pcall(buildDecompilerGui)
 if not guiOk then
-    warn("[Velox Decompiler] GUI initialization failed: " .. tostring(guiError))
+    warn("[Velox Decompiler] GUI creation failed: " .. tostring(guiError))
+else
+    updateDecompilerGui(
+        "Ready",
+        0,
+        0,
+        "No script path needed. The scanner discovers client-visible LocalScripts and ModuleScripts automatically.",
+        "READY"
+    )
 end
 
+if DecompilerSettings.autoStart then
+    task.spawn(function()
+        task.wait(0.75)
+        local ok, result = pcall(startAutoDecompile)
+        if not ok then
+            DecompilerState.running = false
+            updateDecompilerGui("Error", 0, 0, tostring(result), "ERROR")
+            warn("[Velox Decompiler] " .. tostring(result))
+        end
+    end)
+end
