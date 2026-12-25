@@ -1,5 +1,5 @@
 local Config = {
-    supportedVersions = {min = 3, max = 11},
+    supportedVersions = {min = 3, max = 14},
     builtins = {},
     opcodeMeta = nil,
     fastcallNames = nil,
@@ -224,7 +224,22 @@ local BytecodeDumper = {
     end,
 }
 local function getBytecode(target)
-    return BytecodeDumper.dump(target)
+    local bytecode, err = BytecodeDumper.dump(target)
+    if type(bytecode) == "string" then
+        local lowered = bytecode:lower()
+        local knownErrors = {
+            "unable to decompress bytecode",
+            "failed to decompress bytecode",
+            "hash mismatch",
+            "zstd decompression",
+        }
+        for _, marker in ipairs(knownErrors) do
+            if lowered:find(marker, 1, true) then
+                return nil, bytecode
+            end
+        end
+    end
+    return bytecode, err
 end
 local bit32 = bit32
 local bit_band = bit32.band
@@ -493,113 +508,168 @@ local defaultOpcodeMeta = {
 	[85] = { name = "NAMECALLUDATA",  fmt = "ABC", aux = true },
 	[86] = { name = "NEWCLASSMEMBER", fmt = "ABC", aux = true },
 	[87] = { name = "CALLFB",         fmt = "ABC", aux = true },
-	[88] = { name = "_COUNT",         fmt = "NONE" },
+	[88] = { name = "CMPPROTO",       fmt = "AD",  aux = true },
+	[89] = { name = "FASTPCALL",      fmt = "ABC" },
+	[90] = { name = "_COUNT",         fmt = "NONE" },
 }
 Config.opcodeMeta = defaultOpcodeMeta
 local opcodeMeta = Config.opcodeMeta
 local function skipProto(bytecode, pos, version)
+	local protoSize, protoBodyStart
+	if version >= 12 then
+		protoSize, pos = readVarInt(bytecode, pos)
+		if not protoSize then return nil end
+		protoBodyStart = pos
+	end
+
 	pos = pos + 4
 	if version >= 4 then
 		pos = pos + 1
 		local typeSize
 		typeSize, pos = readVarInt(bytecode, pos)
-		if not typeSize then
-			return nil
-		end
+		if not typeSize then return nil end
 		pos = pos + typeSize
 	end
+
 	local sizeCode
 	sizeCode, pos = readVarInt(bytecode, pos)
-	if not sizeCode then
-		return nil
-	end
+	if not sizeCode then return nil end
 	pos = pos + sizeCode * 4
+
 	local constantCount
 	constantCount, pos = readVarInt(bytecode, pos)
-	if not constantCount then
-		return nil
-	end
+	if not constantCount then return nil end
 	for _ = 1, constantCount do
 		local kind = readU8(bytecode, pos)
+		if kind == nil then return nil end
 		pos = pos + 1
 		if kind == 1 then
 			pos = pos + 1
 		elseif kind == 2 then
 			pos = pos + 8
-		elseif kind == 3 then
-			_, pos = readVarInt(bytecode, pos)
+		elseif kind == 3 or kind == 6 then
+			local _, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
 		elseif kind == 4 then
 			pos = pos + 4
 		elseif kind == 5 then
 			local keyCount
 			keyCount, pos = readVarInt(bytecode, pos)
+			if not keyCount then return nil end
 			for _ = 1, keyCount do
-				_, pos = readVarInt(bytecode, pos)
+				local _, nextPos = readVarInt(bytecode, pos)
+				if not nextPos then return nil end
+				pos = nextPos
 			end
-		elseif kind == 6 then
-			_, pos = readVarInt(bytecode, pos)
 		elseif kind == 7 then
 			pos = pos + 16
 		elseif kind == 8 then
 			local pairCount
 			pairCount, pos = readVarInt(bytecode, pos)
+			if not pairCount then return nil end
 			for _ = 1, pairCount do
-				_, pos = readVarInt(bytecode, pos)
-				pos = pos + 4
+				local _, nextPos = readVarInt(bytecode, pos)
+				if not nextPos then return nil end
+				pos = nextPos + 4
 			end
 		elseif kind == 9 then
 			pos = pos + 1
-			_, pos = readVarInt64(bytecode, pos)
+			local _, nextPos = readVarInt64(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
 		elseif kind == 10 then
-			_, pos = readVarInt(bytecode, pos)
+			local _, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
 			local propCount
 			propCount, pos = readVarInt(bytecode, pos)
+			if not propCount then return nil end
 			local methodCount
 			methodCount, pos = readVarInt(bytecode, pos)
+			if not methodCount then return nil end
 			for _ = 1, propCount + methodCount do
-				_, pos = readVarInt(bytecode, pos)
+				local _, nextPos = readVarInt(bytecode, pos)
+				if not nextPos then return nil end
+				pos = nextPos
 			end
+		elseif kind == 11 then -- LBC_CONSTANT_VECTORD (four doubles)
+			pos = pos + 32
+		else
+			return nil
 		end
 	end
+
 	local protoCount
 	protoCount, pos = readVarInt(bytecode, pos)
+	if not protoCount then return nil end
 	for _ = 1, protoCount do
-		_, pos = readVarInt(bytecode, pos)
+		local _, nextPos = readVarInt(bytecode, pos)
+		if not nextPos then return nil end
+		pos = nextPos
 	end
-	_, pos = readVarInt(bytecode, pos)
-	_, pos = readVarInt(bytecode, pos)
+	local _, nextPos = readVarInt(bytecode, pos)
+	if not nextPos then return nil end
+	pos = nextPos
+	_, nextPos = readVarInt(bytecode, pos)
+	if not nextPos then return nil end
+	pos = nextPos
+
 	local hasLineInfo = readU8(bytecode, pos)
+	if hasLineInfo == nil then return nil end
 	pos = pos + 1
 	if hasLineInfo == 1 then
 		local lineGapLog2 = readU8(bytecode, pos)
+		if lineGapLog2 == nil then return nil end
 		pos = pos + 1
 		local intervals = bit_rshift(sizeCode - 1, lineGapLog2) + 1
 		pos = pos + sizeCode + intervals * 4
 	end
+
 	local hasDebugInfo = readU8(bytecode, pos)
+	if hasDebugInfo == nil then return nil end
 	pos = pos + 1
 	if hasDebugInfo == 1 then
 		local localCount
 		localCount, pos = readVarInt(bytecode, pos)
+		if not localCount then return nil end
 		for _ = 1, localCount do
-			_, pos = readVarInt(bytecode, pos)
-			_, pos = readVarInt(bytecode, pos)
-			_, pos = readVarInt(bytecode, pos)
-			pos = pos + 1
+			local _, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
+			_, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
+			_, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos + 1
 		end
 		local upvalueCount
 		upvalueCount, pos = readVarInt(bytecode, pos)
+		if not upvalueCount then return nil end
 		for _ = 1, upvalueCount do
-			_, pos = readVarInt(bytecode, pos)
+			local _, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
 		end
 	end
+
 	if version >= 11 then
 		local feedbackCount
 		feedbackCount, pos = readVarInt(bytecode, pos)
+		if not feedbackCount then return nil end
 		for _ = 1, feedbackCount do
 			pos = pos + 1
-			_, pos = readVarInt(bytecode, pos)
+			local _, nextPos = readVarInt(bytecode, pos)
+			if not nextPos then return nil end
+			pos = nextPos
 		end
+	end
+
+	if version >= 12 then
+		local expectedEnd = protoBodyStart + protoSize
+		if pos > expectedEnd then return nil end
+		pos = expectedEnd -- v12+ may append serialized cost/unknown proto data
 	end
 	return pos
 end
@@ -613,7 +683,7 @@ local function determineEncodingKey(bytecode, config)
     end
     addDebugCommentf("determineEncodingKey: Bytecode version = %d", version)
     local minVer = (config and config.supportedVersions and config.supportedVersions.min) or 3
-    local maxVer = (config and config.supportedVersions and config.supportedVersions.max) or 11
+    local maxVer = (config and config.supportedVersions and config.supportedVersions.max) or 14
     if version < minVer or version > maxVer then
         addDebugCommentf("determineEncodingKey: Unsupported version %d (min=%d, max=%d)", version, minVer, maxVer)
         return nil, "unsupported bytecode version: " .. tostring(version)
@@ -681,6 +751,13 @@ local function determineEncodingKey(bytecode, config)
     end
     addDebugCommentf("determineEncodingKey: Main proto id = %d", mainId)
     pos = starts[mainId + 1]
+    if version >= 12 then
+        local protoSize
+        protoSize, pos = readVarInt(bytecode, pos)
+        if not protoSize then
+            return nil, "failed to read main proto size"
+        end
+    end
     pos += 4
     if version >= 4 then
         pos += 1
@@ -801,6 +878,8 @@ local function formatConstLiteral(constants, idx)
 		return tostring(c.value)
 	elseif c.type == "nil" then
 		return "nil"
+	elseif c.type == "vector" and type(c.value) == "table" then
+		return string_format("Vector3.new(%g, %g, %g)", c.value[1] or 0, c.value[2] or 0, c.value[3] or 0)
 	end
 	return nil
 end
@@ -1041,6 +1120,9 @@ local function formatPseudo(insn, auxWord, strings, constants)
 		return n .. " builtin=" .. tostring(A) .. " arg1=" .. tostring(B) .. " jump=" .. tostring(C) .. " " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?")
 	elseif n == "FASTCALL3" then
 		return "FASTCALL3 builtin=" .. tostring(A) .. " arg1=" .. tostring(B) .. " jump=" .. tostring(C) .. " " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?")
+	elseif n == "FASTPCALL" then
+		local protectedName = (A == 0 and "pcall") or (A == 1 and "xpcall") or ("protected_fn_" .. tostring(A))
+		return "FASTPCALL function=" .. protectedName .. " explicitArgs=" .. tostring(B) .. " jump=" .. tostring(C) .. " (fallback CALL follows)"
 	elseif n == "NATIVECALL" then
 		return "NATIVECALL"
 	elseif n == "GETVARARGS" then
@@ -2125,7 +2207,7 @@ local function filterTrivialInstructions(blocks)
             local insn = insnData.insn
             local n = insn.name
             local keep = true
-            if n == "NOP" or n == "BREAK" or n == "NATIVECALL" then
+            if n == "NOP" or n == "BREAK" or n == "NATIVECALL" or n == "FASTPCALL" then
                 keep = false
             end
             if keep then
@@ -5010,6 +5092,8 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return nil
 	elseif n == "FASTCALL3" then
 		return nil
+	elseif n == "FASTPCALL" then
+		return nil
 	elseif n == "LOADKX" then
 		local s = resolveConstString(proto and proto.constants, auxWord)
 		local val = s and string_format("%q", s) or ("K[" .. tostring(auxWord) .. "]")
@@ -5205,6 +5289,18 @@ local function parseConstants(bytecode, pos, strings)
 			constants[i] = Constant.new("integer", value)
 			constants[i].isNegative = isNegative ~= 0
 			addDebugCommentf("parseConstants: Constant %d = integer(%s)", i, tostring(value))
+		elseif constType == 11 then -- LBC_CONSTANT_VECTORD (v13+)
+			local x = readF64(bytecode, pos)
+			local y = readF64(bytecode, pos + 8)
+			local z = readF64(bytecode, pos + 16)
+			local w = readF64(bytecode, pos + 24)
+			if x == nil or y == nil or z == nil or w == nil then
+				return nil, pos
+			end
+			pos = pos + 32
+			constants[i] = Constant.new("vector", {x, y, z, w})
+			constants[i].doublePrecision = true
+			addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
 		elseif constType == 10 then
 			local classNameIdx, newPos = readVarInt(bytecode, pos)
 			if not classNameIdx then print("Failed to read class name idx at", pos); return nil, pos end
@@ -5247,6 +5343,14 @@ end
 local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, version, deserializer, encodingKey)
 	addDebugCommentf("parseProto: Parsing proto %d at position %d", protoIndex, pos)
 	local startPos = pos
+	local protoSize, protoBodyStart
+	if version >= 12 then
+		protoSize, pos = readVarInt(bytecode, pos)
+		if not protoSize then
+			return nil, pos
+		end
+		protoBodyStart = pos
+	end
 	local proto = Proto.new(protoIndex)
 	proto.maxStackSize = readU8(bytecode, pos)
 	if not proto.maxStackSize then print("Failed to read maxStackSize at", pos); return nil, pos end
@@ -5448,6 +5552,14 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 			addDebugCommentf("parseProto: Proto %d - Feedback: type=%d, pc=%d", protoIndex, slotType, slotPc)
 		end
 	end
+	if version >= 12 then
+		local protoEnd = protoBodyStart + protoSize
+		if pos > protoEnd then
+			addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
+			return nil, pos
+		end
+		pos = protoEnd -- Skip the v12+ serialized cost field and any future proto tail data.
+	end
 	addDebugCommentf("parseProto: Proto %d - Completed parsing, bytes consumed: %d", protoIndex, pos - startPos)
 	return proto, pos
 end
@@ -5477,7 +5589,7 @@ disassemble = function(bytecode, config)
 		return nil, errorMsg
 	end
 	local minVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.min) or Config.supportedVersions.min or 3
-	local maxVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.max) or Config.supportedVersions.max or 11
+	local maxVer = (cfgParam and cfgParam.supportedVersions and cfgParam.supportedVersions.max) or Config.supportedVersions.max or 14
 	if version < minVer or version > maxVer then
 		addDebugCommentf("disassemble: Unsupported version %d (supported: %d-%d)", version, minVer, maxVer)
 		return nil, "unsupported bytecode version: " .. tostring(version)
@@ -5972,16 +6084,35 @@ local function inspectorIsServerScriptReference(instance)
         and not inspectorIsA(instance, "ModuleScript")
 end
 
+local function inspectorLooksLikeBytecode(value)
+    if type(value) ~= "string" or #value == 0 then
+        return false
+    end
+    local lowered = value:lower()
+    local errorMarkers = {
+        "unable to decompress bytecode",
+        "failed to decompress bytecode",
+        "hash mismatch",
+        "zstd decompression",
+    }
+    for _, marker in ipairs(errorMarkers) do
+        if lowered:find(marker, 1, true) then
+            return false
+        end
+    end
+    return true
+end
+
 local function inspectorGetBytecode(instance)
     if type(dumpstring) == "function" then
         local ok, result = pcall(dumpstring, instance)
-        if ok and type(result) == "string" and #result > 0 then
+        if ok and inspectorLooksLikeBytecode(result) then
             return result
         end
     end
     if type(getscriptbytecode) == "function" then
         local ok, result = pcall(getscriptbytecode, instance)
-        if ok and type(result) == "string" and #result > 0 then
+        if ok and inspectorLooksLikeBytecode(result) then
             return result
         end
     end
@@ -6081,8 +6212,9 @@ local function inspectGame()
     local duplicateReferences = {}
     local targets = {}
     local seenInstances = {}
-    local bytecodeCache = {}
-    local sourceCache = {}
+    local bytecodeCache = {} -- successful bytecode only
+    local failedBytecodeCache = {} -- cache failures separately; never call them duplicates
+    local decompileFailureGroups = {}
 
     local stats = {
         scannedInstances = 0,
@@ -6093,6 +6225,8 @@ local function inspectGame()
         uniqueOutputs = 0,
         duplicateOutputs = 0,
         failedOutputs = 0,
+        cachedFailureHits = 0,
+        unsupportedBytecode = 0,
         remoteCount = 0,
         attributedInstances = 0,
         nilReferenceCount = 0,
@@ -6237,73 +6371,129 @@ local function inspectGame()
         string.format("Found %d LocalScripts and %d ModuleScripts.", stats.localScripts, stats.moduleScripts),
         "SCANNING")
 
+    local function recordDecompileFailure(path, reason)
+        reason = tostring(reason or "Unknown decompilation failure")
+        local group = decompileFailureGroups[reason]
+        if not group then
+            group = {count = 0, paths = {}}
+            decompileFailureGroups[reason] = group
+        end
+        group.count += 1
+        -- Keep the report compact while retaining representative paths.
+        if #group.paths < 50 then
+            group.paths[#group.paths + 1] = tostring(path)
+        end
+        if string.find(string.lower(reason), "unsupported bytecode version", 1, true) then
+            stats.unsupportedBytecode += 1
+        end
+    end
+
+    local function getFailureReason(result)
+        if type(result) ~= "string" then
+            return "Decompiler returned " .. type(result) .. " instead of source text"
+        end
+        local trimmed = result:match("^%s*(.-)%s*$") or result
+        local lowered = string.lower(trimmed)
+        local failurePrefixes = {
+            "-- failed to dump bytecode:",
+            "-- failed to disassemble bytecode:",
+            "-- decompiler crashed internally:",
+            "-- decompiler returned nil instead of string",
+            "-- no entry proto",
+            "-- no instructions or decompilation failed",
+        }
+        for _, prefix in ipairs(failurePrefixes) do
+            if string.sub(lowered, 1, #prefix) == prefix then
+                return trimmed
+            end
+        end
+        return nil
+    end
+
     local processedTargets = 0
     for index, item in ipairs(targets) do
         if InspectorControl.cancelRequested then
             scanCancelled = true
             break
         end
+
         local instance = item.instance
         local rawBytecode = inspectorGetBytecode(instance)
         local source
         local duplicateOf
+        local failureReason
 
+        -- A previous successful decompilation of the exact same bytecode is safe to reuse.
         if rawBytecode and bytecodeCache[rawBytecode] then
-            source = bytecodeCache[rawBytecode].source
             duplicateOf = bytecodeCache[rawBytecode].path
             stats.duplicateOutputs += 1
+        elseif rawBytecode and failedBytecodeCache[rawBytecode] then
+            -- Reuse the known failure, but count this target as failed, not as a duplicate.
+            failureReason = failedBytecodeCache[rawBytecode]
+            stats.cachedFailureHits += 1
+            stats.failedOutputs += 1
+            recordDecompileFailure(item.path, failureReason)
         else
             stats.decompileAttempts += 1
             local input = rawBytecode or instance
-            local ok, result = pcall(InspectorEnvironment.decompile, input)
-            if ok and type(result) == "string" and result ~= "" then
-                source = result
+            local callOk, result = pcall(InspectorEnvironment.decompile, input)
+
+            if not callOk then
+                failureReason = "Decompiler call raised an error: " .. tostring(result)
             else
-                source = "-- Decompilation failed: " .. tostring(result)
+                failureReason = getFailureReason(result)
+            end
+
+            if failureReason then
                 stats.failedOutputs += 1
-            end
-
-            if rawBytecode and source then
-                bytecodeCache[rawBytecode] = {
-                    source = source,
-                    path = item.path,
-                }
-            end
-
-            if source and sourceCache[source] then
-                duplicateOf = sourceCache[source]
-                stats.duplicateOutputs += 1
-            elseif source then
-                sourceCache[source] = item.path
+                recordDecompileFailure(item.path, failureReason)
+                if rawBytecode then
+                    failedBytecodeCache[rawBytecode] = failureReason
+                end
+            elseif type(result) == "string" and result ~= "" then
+                source = result
+                if rawBytecode then
+                    bytecodeCache[rawBytecode] = {
+                        source = source,
+                        path = item.path,
+                    }
+                end
+                -- Do not deduplicate by output text alone: unrelated scripts can
+                -- legitimately decompile to identical source. Only bytecode matches
+                -- above are treated as confirmed duplicate source.
+            else
+                failureReason = "Decompiler returned empty source text"
+                stats.failedOutputs += 1
+                recordDecompileFailure(item.path, failureReason)
+                if rawBytecode then
+                    failedBytecodeCache[rawBytecode] = failureReason
+                end
             end
         end
 
         if duplicateOf then
             inspectorAppend(duplicateReferences,
-                string.format("%s duplicates %s (same bytecode or identical output)", item.path, duplicateOf)
+                string.format("%s duplicates %s (identical bytecode)", item.path, duplicateOf)
             )
-        else
+        elseif source then
             stats.uniqueOutputs += 1
             sourceSections[#sourceSections + 1] = string.format(
                 "\n\n============================================================\n[%s] %s\n============================================================\n%s",
-                item.kind, item.path, source or "-- No source returned"
+                item.kind, item.path, source
             )
-        end
-
-        if source then
             inspectorCollectRemoteApiLines(source, item.path, remoteInventory, remoteApiReferences)
         end
 
         processedTargets = index
         if index % 5 == 0 or index == totalTargets then
-            local note = string.format("Processing %s | unique: %d | duplicates: %d | errors: %d",
+            local note = string.format("Processing %s | exported: %d | duplicates: %d | failures: %d",
                 item.kind, stats.uniqueOutputs, stats.duplicateOutputs, stats.failedOutputs)
             inspectorUpdateGui("Decompiling", index, totalTargets, stats, note, "SCANNING")
         end
 
         if index % InspectorConfig.progressEvery == 0 or index == totalTargets then
             print(string.format(
-                "[Game Inspector] Source scan: %d/%d | unique outputs: %d | duplicates: %d | errors: %d",
+                "[Game Inspector] Source scan: %d/%d | exported: %d | duplicates: %d | failures: %d",
                 index, totalTargets, stats.uniqueOutputs, stats.duplicateOutputs, stats.failedOutputs
             ))
         end
@@ -6325,6 +6515,7 @@ local function inspectGame()
     inspectorAppend(report, "- Server-only containers and protected server source are not accessible here.")
     inspectorAppend(report, "- Script instances are listed as references; their source is not exported.")
     inspectorAppend(report, "- Decompiled output is reconstructed and may not match original source exactly.")
+    inspectorAppend(report, string.format("- This build supports bytecode versions %d-%d; newer versions are reported as unsupported.", Config.supportedVersions.min, Config.supportedVersions.max))
     inspectorAppend(report, "- Security checks are static inventory only; no remote calls were sent.")
     inspectorAppend(report, "")
 
@@ -6338,7 +6529,9 @@ local function inspectGame()
     inspectorAppend(report, string.format("Decompile attempts: %d", stats.decompileAttempts))
     inspectorAppend(report, string.format("Unique source sections exported: %d", stats.uniqueOutputs))
     inspectorAppend(report, string.format("Duplicate entries skipped: %d", stats.duplicateOutputs))
-    inspectorAppend(report, string.format("Decompilation errors: %d", stats.failedOutputs))
+    inspectorAppend(report, string.format("Decompilation failures: %d", stats.failedOutputs))
+    inspectorAppend(report, string.format("Cached failure results reused: %d", stats.cachedFailureHits))
+    inspectorAppend(report, string.format("Unsupported bytecode targets: %d", stats.unsupportedBytecode))
     inspectorAppend(report, string.format("Remotes discovered: %d", stats.remoteCount))
     inspectorAppend(report, string.format("Instances with attributes: %d", stats.attributedInstances))
     inspectorAppend(report, string.format("Nil-instance references: %d", stats.nilReferenceCount))
@@ -6396,6 +6589,27 @@ local function inspectGame()
     else
         for _, line in ipairs(nilReferences) do
             inspectorAppend(report, line)
+        end
+    end
+
+    inspectorAppend(report, "\n\nDECOMPILATION FAILURES")
+    if next(decompileFailureGroups) == nil then
+        inspectorAppend(report, "No decompilation failures recorded.")
+    else
+        local failureReasons = {}
+        for reason in pairs(decompileFailureGroups) do
+            failureReasons[#failureReasons + 1] = reason
+        end
+        table.sort(failureReasons)
+        for _, reason in ipairs(failureReasons) do
+            local group = decompileFailureGroups[reason]
+            inspectorAppend(report, string.format("[%d target(s)] %s", group.count, reason))
+            for _, path in ipairs(group.paths) do
+                inspectorAppend(report, "  - " .. path)
+            end
+            if group.count > #group.paths then
+                inspectorAppend(report, string.format("  ... %d additional path(s) omitted", group.count - #group.paths))
+            end
         end
     end
 
