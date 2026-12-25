@@ -5692,3 +5692,483 @@ end
 getgenv().decompile = decompiled
 getgenv().disassemble = disassemble
 getgenv().decompileConfig = Config
+local function createDecompilerGui()
+    local Players = game:GetService("Players")
+    local UserInputService = game:GetService("UserInputService")
+    local LocalPlayer = Players.LocalPlayer
+
+    if not LocalPlayer then
+        warn("[Velox Decompiler] LocalPlayer is unavailable; GUI was not created.")
+        return
+    end
+
+    local parent
+    local parentOk = false
+
+    if type(gethui) == "function" then
+        parentOk, parent = pcall(gethui)
+    end
+
+    if not parentOk or not parent then
+        parentOk, parent = pcall(function()
+            return LocalPlayer:WaitForChild("PlayerGui")
+        end)
+    end
+
+    if not parentOk or not parent then
+        warn("[Velox Decompiler] Could not find a GUI parent.")
+        return
+    end
+
+    pcall(function()
+        local old = parent:FindFirstChild("VeloxDecompilerGUI")
+        if old then
+            old:Destroy()
+        end
+    end)
+
+    local function make(className, properties, parentObject)
+        local object = Instance.new(className)
+        for property, value in pairs(properties or {}) do
+            pcall(function()
+                object[property] = value
+            end)
+        end
+        object.Parent = parentObject
+        return object
+    end
+
+    local function corner(object, radius)
+        make("UICorner", {CornerRadius = UDim.new(0, radius or 8)}, object)
+    end
+
+    local function stroke(object, color, transparency)
+        make("UIStroke", {
+            Color = color or Color3.fromRGB(65, 75, 95),
+            Transparency = transparency or 0.2,
+            Thickness = 1
+        }, object)
+    end
+
+    local colors = {
+        background = Color3.fromRGB(17, 20, 28),
+        panel = Color3.fromRGB(25, 30, 41),
+        input = Color3.fromRGB(32, 38, 52),
+        accent = Color3.fromRGB(128, 102, 255)
+    }
+
+    local screen = make("ScreenGui", {
+        Name = "VeloxDecompilerGUI",
+        ResetOnSpawn = false,
+        IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        DisplayOrder = 9876
+    }, parent)
+
+    local main = make("Frame", {
+        Name = "Main",
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.new(0.94, 0, 0.78, 0),
+        BackgroundColor3 = colors.background,
+        BorderSizePixel = 0,
+        ClipsDescendants = true
+    }, screen)
+    corner(main, 12)
+    stroke(main, Color3.fromRGB(83, 91, 116), 0.1)
+    make("UISizeConstraint", {
+        MinSize = Vector2.new(310, 420),
+        MaxSize = Vector2.new(760, 680)
+    }, main)
+
+    local topbar = make("Frame", {
+        Name = "Topbar",
+        Active = true,
+        Size = UDim2.new(1, 0, 0, 48),
+        BackgroundColor3 = colors.panel,
+        BorderSizePixel = 0
+    }, main)
+
+    local title = make("TextLabel", {
+        Name = "Title",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 15, 0, 0),
+        Size = UDim2.new(1, -70, 1, 0),
+        Font = Enum.Font.GothamBold,
+        Text = "VELOX  /  DECOMPILER",
+        TextColor3 = Color3.fromRGB(238, 241, 250),
+        TextSize = 15,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, topbar)
+
+    local closeButton = make("TextButton", {
+        Name = "Close",
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -10, 0.5, 0),
+        Size = UDim2.fromOffset(32, 30),
+        BackgroundColor3 = Color3.fromRGB(55, 42, 55),
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold,
+        Text = "×",
+        TextColor3 = Color3.fromRGB(255, 220, 225),
+        TextSize = 20,
+        AutoButtonColor = true
+    }, topbar)
+    corner(closeButton, 7)
+
+    make("TextLabel", {
+        Name = "PathLabel",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 14, 0, 59),
+        Size = UDim2.new(1, -28, 0, 20),
+        Font = Enum.Font.GothamSemibold,
+        Text = "SCRIPT INSTANCE PATH",
+        TextColor3 = Color3.fromRGB(172, 181, 201),
+        TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, main)
+
+    local pathBox = make("TextBox", {
+        Name = "PathInput",
+        Position = UDim2.new(0, 14, 0, 82),
+        Size = UDim2.new(1, -28, 0, 38),
+        BackgroundColor3 = colors.input,
+        BorderSizePixel = 0,
+        ClearTextOnFocus = false,
+        Font = Enum.Font.Code,
+        PlaceholderText = "ReplicatedStorage.Folder.ModuleScript",
+        PlaceholderColor3 = Color3.fromRGB(126, 136, 158),
+        Text = "",
+        TextColor3 = Color3.fromRGB(235, 239, 249),
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, main)
+    corner(pathBox, 7)
+    stroke(pathBox, Color3.fromRGB(67, 77, 100), 0.35)
+    make("UIPadding", {
+        PaddingLeft = UDim.new(0, 10),
+        PaddingRight = UDim.new(0, 10)
+    }, pathBox)
+
+    local function createButton(name, text, position, size, color)
+        local button = make("TextButton", {
+            Name = name,
+            Position = position,
+            Size = size,
+            BackgroundColor3 = color,
+            BorderSizePixel = 0,
+            Font = Enum.Font.GothamBold,
+            Text = text,
+            TextColor3 = Color3.fromRGB(245, 247, 255),
+            TextSize = 12,
+            AutoButtonColor = true
+        }, main)
+        corner(button, 7)
+        return button
+    end
+
+    local decompileButton = createButton(
+        "DecompileButton",
+        "DECOMPILE",
+        UDim2.new(0, 14, 0, 130),
+        UDim2.new(0.43, -10, 0, 36),
+        colors.accent
+    )
+
+    local saveButton = createButton(
+        "SaveButton",
+        "SAVE .LUA",
+        UDim2.new(0.43, 12, 0, 130),
+        UDim2.new(0.31, -8, 0, 36),
+        Color3.fromRGB(48, 119, 91)
+    )
+
+    local clearButton = createButton(
+        "ClearButton",
+        "CLEAR",
+        UDim2.new(0.74, 2, 0, 130),
+        UDim2.new(0.26, -16, 0, 36),
+        Color3.fromRGB(58, 67, 86)
+    )
+
+    local status = make("TextLabel", {
+        Name = "Status",
+        Position = UDim2.new(0, 14, 0, 174),
+        Size = UDim2.new(1, -28, 0, 30),
+        BackgroundColor3 = colors.panel,
+        BorderSizePixel = 0,
+        Font = Enum.Font.Gotham,
+        Text = "Ready. Enter a script path, then tap DECOMPILE.",
+        TextColor3 = Color3.fromRGB(190, 200, 220),
+        TextSize = 11,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, main)
+    corner(status, 6)
+    make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 8)}, status)
+
+    make("TextLabel", {
+        Name = "OutputLabel",
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 14, 0, 212),
+        Size = UDim2.new(1, -28, 0, 20),
+        Font = Enum.Font.GothamSemibold,
+        Text = "DECOMPILER OUTPUT",
+        TextColor3 = Color3.fromRGB(172, 181, 201),
+        TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left
+    }, main)
+
+    local outputBox = make("TextBox", {
+        Name = "Output",
+        Position = UDim2.new(0, 14, 0, 236),
+        Size = UDim2.new(1, -28, 1, -250),
+        BackgroundColor3 = Color3.fromRGB(11, 14, 20),
+        BorderSizePixel = 0,
+        ClearTextOnFocus = false,
+        MultiLine = true,
+        TextEditable = true,
+        Text = "Decompiled source will appear here.",
+        TextColor3 = Color3.fromRGB(213, 222, 240),
+        PlaceholderColor3 = Color3.fromRGB(120, 130, 151),
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextWrapped = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top
+    }, main)
+    corner(outputBox, 7)
+    stroke(outputBox, Color3.fromRGB(55, 64, 82), 0.45)
+    make("UIPadding", {
+        PaddingTop = UDim.new(0, 9),
+        PaddingLeft = UDim.new(0, 9),
+        PaddingRight = UDim.new(0, 9),
+        PaddingBottom = UDim.new(0, 9)
+    }, outputBox)
+
+    local lastOutput = nil
+    local lastName = "DecompiledScript"
+    local busy = false
+    local previewLimit = 60000
+
+    local function trim(value)
+        return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+    end
+
+    local function resolvePath(path)
+        path = trim(path)
+        if path == "" then
+            return nil, "Enter a script instance path."
+        end
+
+        local serviceName, remainder = path:match('^game:GetService%(["\']([^"\']+)["\']%)%.?(.*)$')
+        if serviceName then
+            local ok, service = pcall(function()
+                return game:GetService(serviceName)
+            end)
+            if not ok or not service then
+                return nil, "Service not found: " .. serviceName
+            end
+            local current = service
+            for segment in remainder:gmatch("[^%.]+") do
+                current = current:FindFirstChild(segment)
+                if not current then
+                    return nil, "Path segment not found: " .. segment
+                end
+            end
+            return current
+        end
+
+        if path:sub(1, 5) == "game." then
+            path = path:sub(6)
+        end
+
+        local segments = {}
+        for segment in path:gmatch("[^%.]+") do
+            segments[#segments + 1] = segment
+        end
+
+        if #segments == 0 then
+            return nil, "Invalid instance path."
+        end
+
+        local current
+        if segments[1] == "game" then
+            current = game
+            table.remove(segments, 1)
+        else
+            local ok, service = pcall(function()
+                return game:GetService(segments[1])
+            end)
+            if ok and service then
+                current = service
+            else
+                current = game:FindFirstChild(segments[1])
+            end
+            table.remove(segments, 1)
+        end
+
+        if not current then
+            return nil, "Root service or instance was not found."
+        end
+
+        for _, segment in ipairs(segments) do
+            current = current:FindFirstChild(segment)
+            if not current then
+                return nil, "Path segment not found: " .. segment
+            end
+        end
+
+        return current
+    end
+
+    local function setStatus(message, good)
+        status.Text = message
+        status.TextColor3 = good and Color3.fromRGB(139, 226, 177) or Color3.fromRGB(220, 195, 145)
+    end
+
+    decompileButton.MouseButton1Click:Connect(function()
+        if busy then
+            return
+        end
+
+        local target, resolveError = resolvePath(pathBox.Text)
+        if not target then
+            setStatus(resolveError or "Target could not be resolved.", false)
+            return
+        end
+
+        local isScript = target:IsA("LocalScript") or target:IsA("ModuleScript") or target:IsA("Script")
+        if not isScript then
+            setStatus("Target is not a Script, LocalScript, or ModuleScript.", false)
+            return
+        end
+
+        local env = getgenv and getgenv() or _G
+        local decompileFunction = env and env.decompile
+        if type(decompileFunction) ~= "function" then
+            setStatus("Decompiler API is missing. Execute the complete file again.", false)
+            return
+        end
+
+        busy = true
+        decompileButton.Active = false
+        decompileButton.Text = "WORKING..."
+        setStatus("Decompiling " .. target:GetFullName() .. " ...", true)
+
+        task.spawn(function()
+            local ok, result = pcall(decompileFunction, target, env.decompileConfig)
+            busy = false
+            decompileButton.Active = true
+            decompileButton.Text = "DECOMPILE"
+
+            if not ok then
+                lastOutput = nil
+                outputBox.Text = "Decompilation failed:\n" .. tostring(result)
+                setStatus("Decompiler error: " .. tostring(result), false)
+                return
+            end
+
+            if type(result) ~= "string" then
+                lastOutput = nil
+                outputBox.Text = "Decompiler returned a non-string result."
+                setStatus("Invalid decompiler result.", false)
+                return
+            end
+
+            lastOutput = result
+            lastName = target.Name
+
+            if #result > previewLimit then
+                outputBox.Text = result:sub(1, previewLimit)
+                    .. "\n\n-- Preview shortened in GUI. Use SAVE .LUA to save the complete output."
+            else
+                outputBox.Text = result
+            end
+
+            if result:find("unsupported bytecode version", 1, true) then
+                setStatus("Bytecode version is unsupported by this parser. Full output retained for diagnosis.", false)
+            elseif result:find("Unable to decompress bytecode", 1, true) then
+                setStatus("Executor could not decompress this target's bytecode.", false)
+            elseif result:find("Failed to disassemble bytecode", 1, true) then
+                setStatus("Disassembly failed. See the output for details.", false)
+            else
+                setStatus("Finished: " .. tostring(#result) .. " characters reconstructed.", true)
+            end
+        end)
+    end)
+
+    saveButton.MouseButton1Click:Connect(function()
+        if type(lastOutput) ~= "string" then
+            setStatus("Nothing to save. Decompile a script first.", false)
+            return
+        end
+        if type(writefile) ~= "function" then
+            setStatus("writefile() is unavailable in this executor.", false)
+            return
+        end
+
+        local safeName = tostring(lastName):gsub("[^%w_%-]", "_")
+        if safeName == "" then
+            safeName = "DecompiledScript"
+        end
+        local fileName = "VeloxDecompiler_" .. safeName .. ".lua"
+        local ok, err = pcall(writefile, fileName, lastOutput)
+        if ok then
+            setStatus("Saved " .. fileName .. " (" .. tostring(#lastOutput) .. " characters).", true)
+        else
+            setStatus("File save failed: " .. tostring(err), false)
+        end
+    end)
+
+    clearButton.MouseButton1Click:Connect(function()
+        lastOutput = nil
+        lastName = "DecompiledScript"
+        outputBox.Text = "Decompiled source will appear here."
+        setStatus("Output cleared.", true)
+    end)
+
+    closeButton.MouseButton1Click:Connect(function()
+        screen:Destroy()
+    end)
+
+    local dragging = false
+    local dragStart = nil
+    local startPosition = nil
+
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPosition = main.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(
+                startPosition.X.Scale,
+                startPosition.X.Offset + delta.X,
+                startPosition.Y.Scale,
+                startPosition.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    getgenv().VeloxDecompilerGui = screen
+    print("[Velox Decompiler] GUI loaded successfully.")
+end
+
+local guiOk, guiError = pcall(createDecompilerGui)
+if not guiOk then
+    warn("[Velox Decompiler] GUI initialization failed: " .. tostring(guiError))
+end
+
