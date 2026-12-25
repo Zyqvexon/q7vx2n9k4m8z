@@ -400,7 +400,15 @@ local cameraOk, cameraHeight = pcall(function()
 end)
 if cameraOk and type(cameraHeight) == "number" then smallViewport = cameraHeight <= 800 end
 IsMobile = UserInputService.TouchEnabled and (not UserInputService.MouseEnabled or smallViewport or tenFootInterface)
-CARD_BUILD_CHUNK = IsMobile and 4 or 8
+CARD_BUILD_CHUNK = IsMobile and 3 or 6
+NETWORK_REQUEST_LIMIT = IsMobile and 2 or 3
+NetworkRequestActive = 0
+NetworkDiagnostics = { Total = 0, Failed = 0, Timeouts = 0, Retries = 0, Rejected = 0, LastRequestSeconds = 0 }
+PerformanceDiagnostics = {
+	FPS = 0, MinFPS = nil, Ping = 0, MemoryMB = nil, LuaHeapKB = nil, LastMemoryCheck = 0,
+	ActiveTasks = 0, ActiveConnections = 0, CatalogCards = 0,
+	LastRenderSeconds = 0, LastRenderCreated = 0, LastRenderProcessed = 0, LastRenderAt = 0
+}
 _VH_CleanupDone = false
 mainDragConnection, floatDragConnection = nil, nil
 activeMainDragInput, activeFloatDragInput = nil, nil
@@ -482,17 +490,26 @@ function _VH_Log(level, message)
 	if #VeloxLogBuffer > VELOX_LOG_LIMIT then table.remove(VeloxLogBuffer, 1) end
 	if level == "warn" or level == "error" then pcall(warn, "[Velox Hub] " .. tostring(message)) end
 end
-function _VH_TrackTask(fn)
+function _VH_TrackTask(fn, taskLabel)
 	if type(fn) ~= "function" or isDestroying then return nil end
 	local thread
 	thread = task.defer(function()
 		local ok, err = pcall(fn)
-		if not ok and not isDestroying then _VH_Log("error", "background task failed: " .. tostring(err)) end
+		if not ok and not isDestroying then
+			_VH_Log("error", tostring(taskLabel or "background task") .. " failed: " .. tostring(err))
+		end
 		local runningThread = coroutine.running()
 		if runningThread then PendingTasks[runningThread] = nil end
 	end)
 	if type(thread) == "thread" then PendingTasks[thread] = true end
 	return thread
+end
+function _VH_CountTrackedTasks()
+	local count = 0
+	for key, active in pairs(PendingTasks) do
+		if active and type(key) == "thread" then count = count + 1 end
+	end
+	return count
 end
 function _VH_IsTaskCurrent(generation)
 	return not isDestroying and generation == CatalogGeneration
@@ -1080,7 +1097,7 @@ function GetLocalizedSectionHeader(name)
 	return L(map[name] or name)
 end
 
-function UniversalHttpGet(url)
+function _VH_UniversalHttpGetRaw(url)
 	if type(url) ~= "string" or url == "" then return nil, nil, "invalid url" end
 	if type(exec_request) == "function" then
 		local reqSuccess, reqResult = pcall(function() return exec_request({Url = url, Method = "GET"}) end)
@@ -1111,6 +1128,42 @@ function UniversalHttpGet(url)
 	end
 	return nil, nil, "request failed"
 end
+function UniversalHttpGet(url, cancelCheck)
+	if type(url) ~= "string" or url == "" then return nil, nil, "invalid url" end
+	local function requestCancelled()
+		if isDestroying then return true end
+		if type(cancelCheck) == "function" then
+			local ok, cancelled = pcall(cancelCheck)
+			if ok and cancelled == true then return true end
+		end
+		return false
+	end
+	local limit = math.max(1, tonumber(NETWORK_REQUEST_LIMIT) or 2)
+	local queueDeadline = os.clock() + 5
+	while NetworkRequestActive >= limit and not requestCancelled() and os.clock() < queueDeadline do
+		task.wait(0.05)
+	end
+	if requestCancelled() then return nil, nil, "request cancelled before start" end
+	if NetworkRequestActive >= limit then
+		NetworkDiagnostics.Rejected = (NetworkDiagnostics.Rejected or 0) + 1
+		return nil, nil, "request queue is full"
+	end
+	NetworkRequestActive = NetworkRequestActive + 1
+	NetworkDiagnostics.Total = (NetworkDiagnostics.Total or 0) + 1
+	local startedAt = os.clock()
+	local ok, body, status, err = pcall(_VH_UniversalHttpGetRaw, url)
+	NetworkRequestActive = math.max(0, NetworkRequestActive - 1)
+	NetworkDiagnostics.LastRequestSeconds = os.clock() - startedAt
+	if not ok then
+		NetworkDiagnostics.Failed = (NetworkDiagnostics.Failed or 0) + 1
+		return nil, nil, tostring(body or "request failed")
+	end
+	if type(body) ~= "string" or body == "" then
+		NetworkDiagnostics.Failed = (NetworkDiagnostics.Failed or 0) + 1
+		return nil, status, err or "request returned an empty response"
+	end
+	return body, status, nil
+end
 function AddCacheBuster(url)
 	if type(url) ~= "string" or url == "" then return url end
 	local separator = string.find(url, "?", 1, true) and "&" or "?"
@@ -1120,20 +1173,24 @@ end
 function _VH_HttpGetWithTimeout(url, timeoutSeconds)
 	local timeout = math.max(1, math.min(15, tonumber(timeoutSeconds) or 8))
 	local finished, response, status, requestError = false, nil, nil, nil
-	local spawnOk, thread = pcall(task.spawn, function()
-		local ok, body, code, err = pcall(UniversalHttpGet, url)
-		if ok then
-			response, status, requestError = body, code, err
-		else
-			requestError = tostring(body or "request failed")
-		end
-		finished = true
+	local callerTimedOut = false
+	local spawnOk, thread = pcall(function()
+		return _VH_TrackTask(function()
+			local ok, body, code, err = pcall(UniversalHttpGet, url, function() return callerTimedOut end)
+			if ok then
+				response, status, requestError = body, code, err
+			else
+				requestError = tostring(body or "request failed")
+			end
+			finished = true
+		end, "network request")
 	end)
-	if not spawnOk then return nil, nil, "request could not start: " .. tostring(thread) end
+	if not spawnOk or type(thread) ~= "thread" then return nil, nil, "request could not start: " .. tostring(thread) end
 	local deadline = os.clock() + timeout
 	while not finished and os.clock() < deadline do task.wait(0.05) end
 	if not finished then
-		if type(task.cancel) == "function" then pcall(task.cancel, thread) end
+		callerTimedOut = true
+		NetworkDiagnostics.Timeouts = (NetworkDiagnostics.Timeouts or 0) + 1
 		return nil, nil, "request timed out"
 	end
 	if type(response) == "string" and response ~= "" then return response, status, nil end
@@ -1143,6 +1200,7 @@ function FetchWithRetry(url, retries, cacheBust, timeoutSeconds)
 	retries = math.max(1, math.min(4, math.floor(tonumber(retries) or 3)))
 	local lastStatus, lastError = nil, nil
 	for i = 1, retries do
+		if i > 1 then NetworkDiagnostics.Retries = (NetworkDiagnostics.Retries or 0) + 1 end
 		local requestUrl = cacheBust and AddCacheBuster(url) or url
 		local response, status, err = _VH_HttpGetWithTimeout(requestUrl, timeoutSeconds or 8)
 		lastStatus, lastError = status, err
@@ -1597,15 +1655,32 @@ end
 HoverTweens = setmetatable({}, { __mode = "k" })
 function _VH_CancelHoverTween(obj)
 	local old = HoverTweens[obj]
-	if old then pcall(function() old:Cancel() end); HoverTweens[obj] = nil end
+	if old then
+		HoverTweens[obj] = nil
+		pcall(function() old:Cancel(); old:Destroy() end)
+	end
 end
 function _VH_HoverTween(obj, props)
-	if not obj or not obj.Parent then return end
+	if not obj or not obj.Parent or isDestroying then return end
 	_VH_CancelHoverTween(obj)
 	local ok, tween = pcall(function()
 		return TweenService:Create(obj, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props)
 	end)
-	if ok and tween then HoverTweens[obj] = tween; tween:Play() end
+	if ok and tween then
+		HoverTweens[obj] = tween
+		local completedConnection
+		completedConnection = tween.Completed:Connect(function()
+			if completedConnection then pcall(function() completedConnection:Disconnect() end) end
+			if HoverTweens[obj] == tween then HoverTweens[obj] = nil end
+			pcall(function() tween:Destroy() end)
+		end)
+		local playOk = pcall(function() tween:Play() end)
+		if not playOk then
+			if completedConnection then pcall(function() completedConnection:Disconnect() end) end
+			if HoverTweens[obj] == tween then HoverTweens[obj] = nil end
+			pcall(function() tween:Destroy() end)
+		end
+	end
 end
 function ApplyInteractiveAnimations(gui, originalColor, hoverColor, clickColor, strokeObj, originalStroke, hoverStroke, connectionRegistry)
 	if not gui:IsA("GuiObject") then return end
@@ -3481,6 +3556,25 @@ ApplyInteractiveAnimations(MinBtn, Theme.AccentSoft, Theme.Accent:Lerp(Theme.Acc
 fpsCount = 0
 diagnosticsElapsed = 0
 PingStat = nil
+function _VH_UpdatePerformanceDiagnostics(fps, ping)
+	local snapshot = PerformanceDiagnostics
+	snapshot.FPS = tonumber(fps) or 0
+	snapshot.MinFPS = snapshot.MinFPS and math.min(snapshot.MinFPS, snapshot.FPS) or snapshot.FPS
+	snapshot.Ping = tonumber(ping) or 0
+	snapshot.ActiveTasks = _VH_CountTrackedTasks()
+	snapshot.ActiveConnections = #VeloxConnections
+	snapshot.CatalogCards = #RegisteredScripts
+	local now = os.clock()
+	if now - (snapshot.LastMemoryCheck or 0) >= 15 then
+		snapshot.LastMemoryCheck = now
+		local memoryOk, memoryValue = pcall(function() return Services.Stats:GetTotalMemoryUsageMb() end)
+		if memoryOk and type(memoryValue) == "number" then snapshot.MemoryMB = memoryValue end
+		if type(gcinfo) == "function" then
+			local heapOk, heapValue = pcall(gcinfo)
+			if heapOk and type(heapValue) == "number" then snapshot.LuaHeapKB = heapValue end
+		end
+	end
+end
 _VH_RegConn(RunService.Heartbeat:Connect(function(deltaTime)
 	if isDestroying then return end
 	if isMinimized or isTransitioning then
@@ -3498,6 +3592,7 @@ _VH_RegConn(RunService.Heartbeat:Connect(function(deltaTime)
 		if not PingStat then PingStat = Services.Stats.Network.ServerStatsItem["Data Ping"] end
 		return math.floor(PingStat:GetValue())
 	end)
+	_VH_UpdatePerformanceDiagnostics(fps, success and ping or 0)
 	if DiagnosticsLabel and DiagnosticsLabel.Parent then
 		DiagnosticsLabel.Text = string.format("FPS: %d | Ping: %dms", fps, success and ping or 0)
 	end
@@ -5106,74 +5201,77 @@ function UpdateFilter()
 	filterVersion = filterVersion + 1
 	local currentVersion = filterVersion
 	task.defer(function()
-		if isDestroying or currentVersion ~= filterVersion then return end
-		local query = _VH_NormalizeSearchText(SearchInput.Text or "")
-		if RecommendationPanel and RecommendationPanel.Parent then
-			RecommendationPanel.Visible = #RecommendationItems > 0 and currentTab == "Scripts" and currentScriptCategory == "Games" and query == "" and _VH_GetFilterCount() == 0
-		end
+		local ok, err = xpcall(function()
+			if isDestroying or currentVersion ~= filterVersion then return end
+			local query = _VH_NormalizeSearchText(SearchInput.Text or "")
+			if RecommendationPanel and RecommendationPanel.Parent then
+				RecommendationPanel.Visible = #RecommendationItems > 0 and currentTab == "Scripts" and currentScriptCategory == "Games" and query == "" and _VH_GetFilterCount() == 0
+			end
 
-		local matches = {}
-		local currentSort = SortMode
-		local windowSort = currentSort == "Updated Today" or currentSort == "Updated This Week" or currentSort == "Updated This Month"
+			local matches = {}
+			local currentSort = SortMode
+			local windowSort = currentSort == "Updated Today" or currentSort == "Updated This Week" or currentSort == "Updated This Month"
 
-		for _, scr in ipairs(RegisteredScripts) do
+			for _, scr in ipairs(RegisteredScripts) do
+				if currentVersion ~= filterVersion then return end
+				local relevance, searchMatch = _VH_SearchRelevance(scr, query, true)
+				local visible = searchMatch and _VH_ScriptPassesFilters(scr)
+				scr.SearchRelevance = relevance
+				if scr.Instance.Visible ~= visible then scr.Instance.Visible = visible end
+				if visible then
+					if windowSort then scr.SortWindow = _VH_SortPriority(scr, currentSort) end
+					matches[#matches + 1] = scr
+				end
+			end
+
 			if currentVersion ~= filterVersion then return end
-			local relevance, searchMatch = _VH_SearchRelevance(scr, query, true)
-			local visible = searchMatch and _VH_ScriptPassesFilters(scr)
-			scr.SearchRelevance = relevance
-			if scr.Instance.Visible ~= visible then scr.Instance.Visible = visible end
-			if visible then
-				if windowSort then scr.SortWindow = _VH_SortPriority(scr, currentSort) end
-				matches[#matches + 1] = scr
-			end
-		end
 
-		if currentVersion ~= filterVersion then return end
+			table.sort(matches, function(a, b)
+				if currentSort == "Most Relevant" and query ~= "" then
+					if a.SearchRelevance ~= b.SearchRelevance then return a.SearchRelevance > b.SearchRelevance end
+				end
 
-		table.sort(matches, function(a, b)
-			if currentSort == "Most Relevant" and query ~= "" then
-				if a.SearchRelevance ~= b.SearchRelevance then return a.SearchRelevance > b.SearchRelevance end
-			end
+				if currentSort == "Most Relevant" then
+					if a.Recommended ~= b.Recommended then return a.Recommended == true end
+					if a.RecommendationScore ~= b.RecommendationScore then return a.RecommendationScore > b.RecommendationScore end
+					if a.RecommendationRank ~= b.RecommendationRank then return a.RecommendationRank < b.RecommendationRank end
+					if a.TagPriority ~= b.TagPriority then return a.TagPriority > b.TagPriority end
+					if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
+				elseif currentSort == "A-Z" then
+					if a.SearchTitle ~= b.SearchTitle then return a.SearchTitle < b.SearchTitle end
+				elseif currentSort == "Z-A" then
+					if a.SearchTitle ~= b.SearchTitle then return a.SearchTitle > b.SearchTitle end
+				elseif currentSort == "Oldest" then
+					if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber < b.LastUpdatedNumber end
+				elseif windowSort then
+					if a.SortWindow ~= b.SortWindow then return a.SortWindow > b.SortWindow end
+					if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
+				else
+					if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
+				end
 
-			if currentSort == "Most Relevant" then
-				if a.Recommended ~= b.Recommended then return a.Recommended == true end
-				if a.RecommendationScore ~= b.RecommendationScore then return a.RecommendationScore > b.RecommendationScore end
-				if a.RecommendationRank ~= b.RecommendationRank then return a.RecommendationRank < b.RecommendationRank end
-				if a.TagPriority ~= b.TagPriority then return a.TagPriority > b.TagPriority end
-				if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
-			elseif currentSort == "A-Z" then
 				if a.SearchTitle ~= b.SearchTitle then return a.SearchTitle < b.SearchTitle end
-			elseif currentSort == "Z-A" then
-				if a.SearchTitle ~= b.SearchTitle then return a.SearchTitle > b.SearchTitle end
-			elseif currentSort == "Oldest" then
-				if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber < b.LastUpdatedNumber end
-			elseif windowSort then
-				if a.SortWindow ~= b.SortWindow then return a.SortWindow > b.SortWindow end
-				if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
-			else
-				if a.LastUpdatedNumber ~= b.LastUpdatedNumber then return a.LastUpdatedNumber > b.LastUpdatedNumber end
-			end
+				return a.Id < b.Id
+			end)
 
-			if a.SearchTitle ~= b.SearchTitle then return a.SearchTitle < b.SearchTitle end
-			return a.Id < b.Id
-		end)
-
-		for order, scr in ipairs(matches) do scr.Instance.LayoutOrder = order end
-		local shouldShowEmpty = #matches == 0
-		if dbRefreshing then
-			HideScriptEmptyState()
-		elseif shouldShowEmpty then
-			if #RegisteredScripts > 0 then
-				SetScriptEmptyState("no_matches", currentScriptCategory)
+			for order, scr in ipairs(matches) do scr.Instance.LayoutOrder = order end
+			local shouldShowEmpty = #matches == 0
+			if dbRefreshing then
+				HideScriptEmptyState()
+			elseif shouldShowEmpty then
+				if #RegisteredScripts > 0 then
+					SetScriptEmptyState("no_matches", currentScriptCategory)
+				else
+					SetScriptEmptyState("blank", currentScriptCategory)
+				end
 			else
-				SetScriptEmptyState("blank", currentScriptCategory)
+				HideScriptEmptyState()
 			end
-		else
-			HideScriptEmptyState()
-		end
-		EmptyStateMessage.Text = shouldShowEmpty and "No scripts matched your search or filters." or ""
-		AppliedSearchQuery = query
-		_VH_ScheduleImageLoad()
+			EmptyStateMessage.Text = shouldShowEmpty and "No scripts matched your search or filters." or ""
+				AppliedSearchQuery = query
+				_VH_ScheduleImageLoad()
+		end, function(message) return tostring(message) end)
+		if not ok then _VH_Log("error", "catalog filter feature failed: " .. tostring(err)) end
 	end)
 end
 
@@ -7491,10 +7589,12 @@ function _VH_RefreshRecommendations()
 	local items, currentCount = _VH_BuildRecommendationState()
 	for _, entry in ipairs(RegisteredScripts) do
 		if type(entry.SetRecommendation) == "function" then
-			entry.SetRecommendation(entry.Recommended == true, entry.RecommendationReason or "", entry.RecommendationType or "OTHER", entry.RecommendationScore or 0)
+			local ok, err = pcall(entry.SetRecommendation, entry.Recommended == true, entry.RecommendationReason or "", entry.RecommendationType or "OTHER", entry.RecommendationScore or 0)
+			if not ok then _VH_Log("warn", "recommendation card update failed: " .. tostring(err)) end
 		end
 	end
-	_VH_RefreshRecommendationPanel(items, currentCount)
+	local ok, err = pcall(_VH_RefreshRecommendationPanel, items, currentCount)
+	if not ok then _VH_Log("warn", "recommendation panel update failed: " .. tostring(err)) end
 end
 function _VH_NormalizeAutoExecuteName(value)
 	if type(value) ~= "string" then return "" end
@@ -7636,19 +7736,22 @@ function MigrateSavedEntries(entries)
 end
 function RefreshAllCardStates()
 	for _, scrData in ipairs(RegisteredScripts) do
-		if currentScriptCategory ~= "Games" and scrData.Recommended then
-			if type(scrData.SetRecommendation) == "function" then
-				scrData.SetRecommendation(false, "", "OTHER", 0)
-			else
-				scrData.Recommended = false
-				if type(scrData.UpdateUI) == "function" then scrData.UpdateUI() end
+		local ok, err = pcall(function()
+			if currentScriptCategory ~= "Games" and scrData.Recommended then
+				if type(scrData.SetRecommendation) == "function" then
+					scrData.SetRecommendation(false, "", "OTHER", 0)
+				else
+					scrData.Recommended = false
+					if type(scrData.UpdateUI) == "function" then scrData.UpdateUI() end
+				end
+			elseif type(scrData.UpdateUI) == "function" then
+				scrData.UpdateUI()
 			end
-		elseif type(scrData.UpdateUI) == "function" then
-			scrData.UpdateUI()
-		end
-		if scrData.TimeLabel and scrData.TimeLabel.Parent then
-			scrData.TimeLabel.Text = FormatLastUpdatedLabel(scrData.LastUpdatedNumber)
-		end
+			if scrData.TimeLabel and scrData.TimeLabel.Parent then
+				scrData.TimeLabel.Text = FormatLastUpdatedLabel(scrData.LastUpdatedNumber)
+			end
+		end)
+		if not ok then _VH_Log("warn", "card state update failed for " .. tostring(scrData.ExactName or scrData.Name or "unknown card") .. ": " .. tostring(err)) end
 	end
 end
 local VELOX_LAUNCH_CONTEXT_KEY = "__VELOX_HUB_AUTH"
@@ -7742,18 +7845,29 @@ function _VH_LoadVisibleImages()
 	local viewTop = ScriptsView.AbsolutePosition.Y
 	local viewHeight = ScriptsView.AbsoluteSize.Y
 	local margin = viewHeight * 0.5 + 120
+	local loadLimit = IsMobile and 2 or 4
+	local loadedCount = 0
+	local moreVisibleImages = false
 	for _, entry in ipairs(RegisteredScripts) do
 		local pending = entry.PendingImage
 		local holder = entry.Instance
 		if pending and holder and holder.Parent and holder.Visible then
 			local top = holder.AbsolutePosition.Y
 			if viewHeight <= 0 or (top < viewTop + viewHeight + margin and top + holder.AbsoluteSize.Y > viewTop - margin) then
-				entry.PendingImage = nil
+				if loadedCount >= loadLimit then
+					moreVisibleImages = true
+					break
+				end
 				local label = entry.ImageLabel
-				if label and label.Parent then label.Image = pending end
+				if label and label.Parent then
+					label.Image = pending
+					entry.PendingImage = nil
+					loadedCount = loadedCount + 1
+				end
 			end
 		end
 	end
+	if moreVisibleImages and not isDestroying then task.delay(0.04, _VH_ScheduleImageLoad) end
 end
 function _VH_ScheduleImageLoad()
 	if ImageLoadQueued or isDestroying then return end
@@ -8224,7 +8338,7 @@ function CreateScriptCard(data, renderParent, registerImmediately, originalIndex
 			end
 			ShowNotification("Starting [" .. exactName .. "]...", "Execution")
 			titleLbl.Text = "Running script..."; titleLbl.TextColor3 = Theme.Accent
-			task.spawn(function()
+			_VH_TrackTask(function()
 				local raw, status = FetchWithRetry(type(data.RawUrl) == "string" and data.RawUrl or "", 2)
 				if isDestroying then return end
 				if not raw then
@@ -8237,7 +8351,7 @@ function CreateScriptCard(data, renderParent, registerImmediately, originalIndex
 				if titleLbl and titleLbl.Parent then
 					titleLbl.Text = exactName; titleLbl.TextColor3 = Theme.TextPrimary
 				end
-			end)
+			end, "script download")
 		end
 		if _VH_IsAutoExecuteActive(scriptId) then
 			AttemptActionWithCooldown(executeScript)
@@ -8286,31 +8400,8 @@ function _VH_GetCatalogSources(category, primaryUrl)
 end
 function _VH_FetchCatalogUrl(url, timeout, cacheBust)
 	if type(url) ~= "string" or url == "" then return nil, nil, "no catalog URL" end
-	local finished = false
-	local response, status, err
 	local requestUrl = cacheBust and AddCacheBuster(url) or url
-	local requestThread = task.spawn(function()
-		local ok, body, code, requestError = pcall(function()
-			return UniversalHttpGet(requestUrl)
-		end)
-		if ok then
-			response, status, err = body, code, requestError
-		else
-			err = tostring(body or "catalog request failed")
-		end
-		finished = true
-	end)
-	local deadline = os.clock() + timeout
-	while not finished and os.clock() < deadline do
-		task.wait(0.1)
-	end
-	if not finished and type(task.cancel) == "function" then
-		pcall(task.cancel, requestThread)
-	end
-	if finished and type(response) == "string" and #response > 0 then
-		return response, status, nil
-	end
-	return nil, status, finished and err or "catalog request timed out"
+	return _VH_HttpGetWithTimeout(requestUrl, timeout or 8)
 end
 function _VH_ParseCatalog(raw)
 	local result = { Entries = {}, Issues = {}, IssueCount = 0, Total = 0, Version = 0 }
@@ -8419,6 +8510,7 @@ function _VH_RecordCatalogFailure(category, reason, startedAt)
 	CatalogDiagnostics[category] = record
 end
 function _VH_BuildDiagnosticsReport()
+	_VH_UpdatePerformanceDiagnostics(PerformanceDiagnostics.FPS, PerformanceDiagnostics.Ping)
 	local lines = {}
 	local executorName = _VH_GetExecutorName()
 	lines[#lines + 1] = "Velox Hub v" .. HubVersion .. " | config v" .. CONFIG_VERSION .. " | " .. tostring(executorName)
@@ -8427,6 +8519,12 @@ function _VH_BuildDiagnosticsReport()
 	for _ in pairs(SavedData.Favorites) do favorites = favorites + 1 end
 	for _ in pairs(SavedData.AutoExecutes) do autos = autos + 1 end
 	lines[#lines + 1] = "Config loaded: " .. tostring(ConfigurationLoaded) .. (ConfigurationLoadError and (" (" .. ConfigurationLoadError .. ")") or "") .. " | favorites " .. favorites .. " | auto-execute " .. autos
+	local perf = PerformanceDiagnostics or {}
+	local network = NetworkDiagnostics or {}
+	lines[#lines + 1] = string.format("Performance: FPS %s | min FPS %s | Ping %sms | tracked tasks %s | connections %s | catalog cards %s", tostring(perf.FPS or "--"), tostring(perf.MinFPS or "--"), tostring(perf.Ping or "--"), tostring(_VH_CountTrackedTasks()), tostring(#VeloxConnections), tostring(#RegisteredScripts))
+	lines[#lines + 1] = "Memory: " .. (type(perf.MemoryMB) == "number" and string.format("%.1f MB total", perf.MemoryMB) or "total memory unavailable") .. " | " .. (type(perf.LuaHeapKB) == "number" and string.format("%.0f KB Lua heap", perf.LuaHeapKB) or "Lua heap unavailable")
+	lines[#lines + 1] = string.format("Network: %s requests | %s failed | %s timed out | %s retries | %s rejected | active %s | last request %.2fs", tostring(network.Total or 0), tostring(network.Failed or 0), tostring(network.Timeouts or 0), tostring(network.Retries or 0), tostring(network.Rejected or 0), tostring(NetworkRequestActive or 0), tonumber(network.LastRequestSeconds) or 0)
+	lines[#lines + 1] = string.format("Last catalog render: %.2fs | %s cards created | %s entries processed", tonumber(perf.LastRenderSeconds) or 0, tostring(perf.LastRenderCreated or 0), tostring(perf.LastRenderProcessed or 0))
 	for _, category in ipairs({ "Games", "Utilities" }) do
 		local record = CatalogDiagnostics[category]
 		local state = CategoryCatalogStates[category]
@@ -8676,6 +8774,8 @@ PendingTasks.__LoadCatalog = function(force, isAutoRefresh, expectedCategory)
 			replacedEntries = {}
 			table.clear(activeNewEntries)
 			local cardFailures = 0
+			local renderStartedAt = os.clock()
+			local processedEntries = 0
 			activeBuildFolder = Instance.new("Folder")
 			activeBuildFolder.Name = "__VeloxCatalogBuild"
 			activeBuildFolder.Parent = ScriptsView
@@ -8696,6 +8796,7 @@ PendingTasks.__LoadCatalog = function(force, isAutoRefresh, expectedCategory)
 			end
 			for index, scriptData in ipairs(validEntries) do
 				if not _VH_IsTaskCurrent(generation) then CleanupNewEntries(); FinishRefresh(); return end
+				processedEntries = processedEntries + 1
 				key = tostring(scriptData.Id or StableScriptId(scriptData) or scriptData.Name or "")
 				entryFingerprint = BuildEntryFingerprint(scriptData)
 				existing = previousByKey[key]
@@ -8717,14 +8818,18 @@ PendingTasks.__LoadCatalog = function(force, isAutoRefresh, expectedCategory)
 						_VH_Log("error", "card for " .. tostring(scriptData.Name) .. " could not be built: " .. tostring(builtEntry))
 						if existing then replacedEntries[#replacedEntries] = nil; entry = existing end
 					end
-					if #activeNewEntries % CARD_BUILD_CHUNK == 0 and cardOk then task.wait() end
 				end
+				if processedEntries % CARD_BUILD_CHUNK == 0 then task.wait() end
 				if entry then
 					nextEntries[#nextEntries + 1] = entry
 					nextByKey[key] = entry
 					nextKeys[key] = true
 				end
 			end
+			PerformanceDiagnostics.LastRenderSeconds = os.clock() - renderStartedAt
+			PerformanceDiagnostics.LastRenderCreated = #activeNewEntries
+			PerformanceDiagnostics.LastRenderProcessed = processedEntries
+			PerformanceDiagnostics.LastRenderAt = os.time()
 			if not _VH_IsTaskCurrent(generation) then CleanupNewEntries(); FinishRefresh(); return end
 			for key, oldEntry in pairs(previousByKey) do
 				if not nextKeys[key] then DestroyEntry(oldEntry) end
