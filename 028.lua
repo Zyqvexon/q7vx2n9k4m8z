@@ -1,3 +1,4 @@
+-- Velox Decompiler V15 | Bytecode indexing and reconstruction diagnostics
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -106,6 +107,8 @@ function Proto.new(index)
     self.lastLineDefined = 0
     self.hasLineInfo = false
     self.hasDebugInfo = false
+    self.parseWarnings = {}
+    self.cfgWarnings = {}
     return self
 end
 local function isBuiltin(name)
@@ -536,16 +539,24 @@ local defaultOpcodeMeta = {
 	[87] = { name = "CALLFB",         fmt = "ABC", aux = true },
 	[88] = { name = "CMPPROTO",       fmt = "AD",  aux = true },
 	[89] = { name = "FASTPCALL",      fmt = "ABC" },
-	[90] = { name = "_COUNT",         fmt = "NONE" },
 }
 Config.opcodeMeta = defaultOpcodeMeta
 local opcodeMeta = Config.opcodeMeta
 local function skipProto(bytecode, pos, version)
-	local protoSize, protoBodyStart
+	-- Versions 12-14 prefix every proto with its serialized body size.
+	-- Use that boundary directly instead of reinterpreting every field here.
+	-- This keeps the proto indexer forward-compatible with fields appended inside
+	-- the sized proto body (for example newer feedback / optimization metadata).
 	if version >= 12 then
-		protoSize, pos = readVarInt(bytecode, pos)
-		if not protoSize then return nil end
-		protoBodyStart = pos
+		local protoSize, bodyStart = readVarInt(bytecode, pos)
+		if protoSize == nil or protoSize < 4 then
+			return nil
+		end
+		local expectedEnd = bodyStart + protoSize
+		if expectedEnd > #bytecode or expectedEnd < bodyStart then
+			return nil
+		end
+		return expectedEnd
 	end
 
 	pos = pos + 4
@@ -692,11 +703,6 @@ local function skipProto(bytecode, pos, version)
 		end
 	end
 
-	if version >= 12 then
-		local expectedEnd = protoBodyStart + protoSize
-		if pos > expectedEnd then return nil end
-		pos = expectedEnd
-	end
 	return pos
 end
 local function determineEncodingKey(bytecode, config)
@@ -842,7 +848,7 @@ local function decodeInstruction(word, encodingKey)
 	end
 	local fmt = meta.fmt
 	if fmt == "NONE" then
-		return insn, nil, 1
+		return insn, meta, 1
 	elseif fmt == "A" then
 		insn.A = bit_band(bit_rshift(decodedWord, 8), 0xFF)
 	elseif fmt == "AB" then
@@ -1177,120 +1183,222 @@ local function formatPseudo(insn, auxWord, strings, constants)
 	return n
 end
 local function buildCFGFromProto(proto)
-	local instructions = {}
 	if not proto or type(proto.instructions) ~= "table" then
 		return {}
 	end
-	for j, insnData in ipairs(proto.instructions) do
-		local pc = j - 1
-		instructions[pc] = {
-			insn = insnData.insn,
-			aux = insnData.aux,
-			meta = insnData.meta,
-			pc = pc,
-			ssaVersions = insnData.ssaVersions,
-			variable = insnData.variable,
-			ssaVersion = insnData.ssaVersion,
-			ssaReg = insnData.ssaReg,
-		}
+
+	local wordCount = tonumber(proto.instructionCount) or 0
+	if wordCount <= 0 then
+		return {}
 	end
-	local instructionCount = #proto.instructions
-	local leaders = {[0] = true}
-	for pc = 0, instructionCount - 1 do
-		local insnData = instructions[pc]
-		if insnData then
-			local insn = insnData.insn
-			local n = insn.name
-			local target
-			if n == "JUMPX" then
-				target = pc + (insn.E or 0)
-			elseif n and n:sub(1, 4) == "JUMP" or n and n:sub(1, 4) == "FORG" or n and n:sub(1, 4) == "FORN" then
-				target = pc + (insn.D or 0)
-			end
-			if target and target >= 0 and target < instructionCount then
-				leaders[target] = true
-			end
-			if n and n:sub(1, 4) == "JUMP" or n and n:sub(1, 4) == "FORG" or n and n:sub(1, 4) == "FORN" or n == "RETURN" then
-				local nextPc = pc + 1
-				if instructions[nextPc] then
-					leaders[nextPc] = true
-				end
+
+	local byPc = {}
+	local auxWordOwners = {}
+	local ordered = {}
+	proto.cfgWarnings = {}
+
+	for _, sourceData in ipairs(proto.instructions) do
+		local rawWordPc = tonumber(sourceData.wordPc)
+		if not rawWordPc and sourceData.insn then
+			rawWordPc = tonumber(sourceData.insn.pc) and (tonumber(sourceData.insn.pc) + 1) or nil
+		end
+		local pc = rawWordPc and (rawWordPc - 1) or nil
+		local wordLength = (sourceData.meta and sourceData.meta.aux) and 2 or 1
+
+		if pc == nil or pc < 0 or pc >= wordCount or byPc[pc] then
+			table_insert(proto.cfgWarnings, "Invalid or duplicate instruction word PC: " .. tostring(rawWordPc))
+		else
+			local data = {
+				insn = sourceData.insn,
+				aux = sourceData.aux,
+				meta = sourceData.meta,
+				pc = pc,
+				wordPc = rawWordPc,
+				wordLength = wordLength,
+				ssaVersions = sourceData.ssaVersions,
+				variable = sourceData.variable,
+				ssaVersion = sourceData.ssaVersion,
+				ssaReg = sourceData.ssaReg,
+			}
+			byPc[pc] = data
+			ordered[#ordered + 1] = data
+			if wordLength == 2 then
+				auxWordOwners[pc + 1] = pc
 			end
 		end
 	end
+
+	table.sort(ordered, function(a, b)
+		return a.pc < b.pc
+	end)
+
+	if #ordered == 0 then
+		return {}
+	end
+
+	local unconditionalJumps = {
+		JUMP = true,
+		JUMPBACK = true,
+		JUMPX = true,
+		FORGPREP = true,
+		FORGPREP_INEXT = true,
+		FORGPREP_NEXT = true,
+	}
+	local conditionalJumps = {
+		JUMPIF = true,
+		JUMPIFNOT = true,
+		JUMPIFEQ = true,
+		JUMPIFLE = true,
+		JUMPIFLT = true,
+		JUMPIFNOTEQ = true,
+		JUMPIFNOTLE = true,
+		JUMPIFNOTLT = true,
+		JUMPXEQKNIL = true,
+		JUMPXEQKB = true,
+		JUMPXEQKN = true,
+		JUMPXEQKS = true,
+		FORNPREP = true,
+		FORNLOOP = true,
+		FORGLOOP = true,
+		CMPPROTO = true,
+	}
+	local fastCallOps = {
+		FASTCALL = true,
+		FASTCALL1 = true,
+		FASTCALL2 = true,
+		FASTCALL2K = true,
+		FASTCALL3 = true,
+		FASTPCALL = true,
+	}
+
+	local function getJumpTarget(data)
+		local insn = data.insn
+		if not insn then
+			return nil
+		end
+		local name = insn.name
+		if name == "JUMPX" then
+			return data.pc + (insn.E or 0) + 1
+		elseif unconditionalJumps[name] or conditionalJumps[name] then
+			return data.pc + (insn.D or 0) + 1
+		elseif fastCallOps[name] then
+			return data.pc + (insn.C or 0) + 2
+		elseif name == "LOADB" and (insn.C or 0) ~= 0 then
+			return data.pc + (insn.C or 0) + 1
+		end
+		return nil
+	end
+
+	local function hasControlTarget(data)
+		local name = data.insn and data.insn.name or ""
+		-- FASTCALL has a VM shortcut target, but Luau's bytecode CFG intentionally
+		-- models the fallback sequence linearly rather than as a source CFG edge.
+		return not fastCallOps[name] and getJumpTarget(data) ~= nil
+	end
+
+	local leaders = {}
+	leaders[ordered[1].pc] = true
+
+	for _, data in ipairs(ordered) do
+		local name = data.insn and data.insn.name or ""
+		local target = getJumpTarget(data)
+		if target ~= nil and hasControlTarget(data) then
+			if byPc[target] then
+				leaders[target] = true
+			elseif auxWordOwners[target] then
+				table_insert(proto.cfgWarnings, string.format(
+					"Branch at word PC %d targets AUX word %d owned by instruction %d",
+					data.pc, target, auxWordOwners[target]
+				))
+			else
+				table_insert(proto.cfgWarnings, string.format(
+					"Branch at word PC %d targets missing/out-of-range instruction word PC %d (code words: %d)",
+					data.pc, target, wordCount
+				))
+			end
+		end
+
+		if hasControlTarget(data) or name == "RETURN" then
+			local nextPc = data.pc + data.wordLength
+			if byPc[nextPc] then
+				leaders[nextPc] = true
+			end
+		end
+	end
+
 	local blocks = {}
-	local currentBlock = nil
-	for pc = 0, instructionCount - 1 do
-		if leaders[pc] then
+	local currentBlock
+	for _, data in ipairs(ordered) do
+		if leaders[data.pc] then
 			if currentBlock then
-				currentBlock.endPc = pc - 1
 				table_insert(blocks, currentBlock)
 			end
 			currentBlock = {
-				startPc = pc,
-				endPc = pc,
+				startPc = data.pc,
+				endPc = data.pc,
 				instructions = {},
 				successors = {},
 				predecessors = {},
 			}
 		end
-		if currentBlock and instructions[pc] then
-			table_insert(currentBlock.instructions, instructions[pc])
-			currentBlock.endPc = pc
+
+		if currentBlock then
+			table_insert(currentBlock.instructions, data)
+			currentBlock.endPc = data.pc
 		end
 	end
 	if currentBlock then
 		table_insert(blocks, currentBlock)
 	end
+
 	local pcToBlock = {}
 	for _, block in ipairs(blocks) do
-		for blockPc = block.startPc, block.endPc do
-			pcToBlock[blockPc] = block
+		for _, data in ipairs(block.instructions) do
+			pcToBlock[data.pc] = block
 		end
 	end
-	local function findTargetBlock(targetPc)
-		return pcToBlock[targetPc]
-	end
+
 	local function addEdge(fromBlock, toBlock)
-		if toBlock then
-			table_insert(fromBlock.successors, toBlock)
-			table_insert(toBlock.predecessors, fromBlock)
+		if not toBlock then
+			return
 		end
+		for _, existing in ipairs(fromBlock.successors) do
+			if existing == toBlock then
+				return
+			end
+		end
+		table_insert(fromBlock.successors, toBlock)
+		table_insert(toBlock.predecessors, fromBlock)
 	end
+
 	for _, block in ipairs(blocks) do
-		local lastInsn = block.instructions[#block.instructions]
-		if lastInsn then
-			local insn = lastInsn.insn
-			local n = insn.name
-			local target
-			if n == "JUMPX" then
-				target = lastInsn.pc + (insn.E or 0)
-				addEdge(block, findTargetBlock(target))
-			elseif n == "JUMP" or n == "JUMPBACK" then
-				target = lastInsn.pc + (insn.D or 0)
-				addEdge(block, findTargetBlock(target))
-			elseif n == "JUMPIF" or n == "JUMPIFNOT" then
-				target = lastInsn.pc + (insn.D or 0)
-				addEdge(block, findTargetBlock(target))
-				addEdge(block, findTargetBlock(lastInsn.pc + 1))
-			elseif n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT" then
-				target = lastInsn.pc + (insn.D or 0)
-				addEdge(block, findTargetBlock(target))
-				addEdge(block, findTargetBlock(lastInsn.pc + 1))
-			elseif n == "JUMPXEQKNIL" or n == "JUMPXEQKB" or n == "JUMPXEQKN" or n == "JUMPXEQKS" then
-				target = lastInsn.pc + (insn.D or 0)
-				addEdge(block, findTargetBlock(target))
-				addEdge(block, findTargetBlock(lastInsn.pc + 1))
-			elseif n == "RETURN" then
-			elseif n and n:sub(1, 4) == "FORG" or n and n:sub(1, 4) == "FORN" then
-				target = lastInsn.pc + (insn.D or 0)
-				addEdge(block, findTargetBlock(target))
-				addEdge(block, findTargetBlock(lastInsn.pc + 1))
+		local lastData = block.instructions[#block.instructions]
+		if lastData then
+			local name = lastData.insn and lastData.insn.name or ""
+			local target = getJumpTarget(lastData)
+			local hasTarget = hasControlTarget(lastData)
+			local nextPc = lastData.pc + lastData.wordLength
+			local nextBlock = pcToBlock[nextPc]
+
+			if unconditionalJumps[name] then
+				addEdge(block, target and pcToBlock[target] or nil)
+			elseif conditionalJumps[name] then
+				addEdge(block, target and pcToBlock[target] or nil)
+				addEdge(block, nextBlock)
+			elseif name == "LOADB" and (lastData.insn.C or 0) ~= 0 then
+				-- LOADB's C operand skips forward and has no ordinary fallthrough.
+				addEdge(block, target and pcToBlock[target] or nil)
+			elseif name == "RETURN" then
+				-- Return has no successor.
+			elseif hasTarget then
+				addEdge(block, target and pcToBlock[target] or nil)
+				addEdge(block, nextBlock)
 			else
-				addEdge(block, findTargetBlock(lastInsn.pc + 1))
+				addEdge(block, nextBlock)
 			end
 		end
 	end
+
 	return blocks
 end
 local copyTable
@@ -3771,25 +3879,9 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         return "-- structureBlock returned empty string"
     end
 
-    local blockCount = 0
-    for line in result:gmatch("[^\n]+") do
-
-        if line:match("^%s*if%s") or line:match("^%s*while%s") or line:match("^%s*for%s") or line:match("^%s*function%s") then
-            blockCount = blockCount + 1
-        elseif line:match("^%s*repeat%s*$") then
-            blockCount = blockCount + 1
-
-        elseif line:match("^%s*end%s*$") then
-            blockCount = blockCount - 1
-        elseif line:match("^%s*until%s") then
-            blockCount = blockCount - 1
-        end
-    end
-
-    for i = 1, blockCount do
-        local indentStr = string_rep("  ", indent)
-        result = result .. "\n" .. indentStr .. "end -- auto-added end"
-    end
+    -- Do not auto-insert missing "end" tokens. That can hide CFG errors and
+    -- make an incomplete reconstruction look like valid source. The scanner
+    -- classifies syntax-invalid or placeholder-filled output as PARTIAL.
 
     if #ssaDeclarations > 0 then
         local indentStr = string_rep("  ", indent)
@@ -3801,11 +3893,33 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     end
 
     result = result:gsub("table: 0x%x+", "nil --[[table reference removed]]")
+
+    local diagnosticLines = {}
+    for _, warning in ipairs(proto.parseWarnings or {}) do
+        warning = tostring(warning):gsub("[\r\n]+", " ")
+        table_insert(diagnosticLines, "-- VELOX_DIAGNOSTIC: parser: " .. warning)
+    end
+    for _, warning in ipairs(proto.cfgWarnings or {}) do
+        warning = tostring(warning):gsub("[\r\n]+", " ")
+        table_insert(diagnosticLines, "-- VELOX_DIAGNOSTIC: CFG: " .. warning)
+    end
+    if #diagnosticLines > 0 then
+        result = table_concat(diagnosticLines, "\n") .. "\n" .. result
+    end
     return result
 end
 local function generateDisassemblyText(decoded)
     if not decoded or not decoded.protos then
         return "-- No disassembly available"
+    end
+
+    -- Populate CFG diagnostics for every proto, including non-entry child protos.
+    for _, proto in ipairs(decoded.protos) do
+        local cfgOk, cfgResult = pcall(buildCFGFromProto, proto)
+        if not cfgOk then
+            proto.cfgWarnings = proto.cfgWarnings or {}
+            table_insert(proto.cfgWarnings, "CFG diagnostics failed: " .. tostring(cfgResult))
+        end
     end
 
     local lines = {}
@@ -3821,14 +3935,20 @@ local function generateDisassemblyText(decoded)
         table.insert(lines, string_format("-- Proto %d: %s", protoIdx - 1, proto.name or "<anonymous>"))
         table.insert(lines, string_format("--   Parameters: %d%s", proto.parameterCount or 0, proto.isVararg and " (vararg)" or ""))
         table.insert(lines, string_format("--   Upvalues: %d", proto.upvalueCount or 0))
-        table.insert(lines, string_format("--   Instructions: %d", proto.logicalInstructionCount or #proto.instructions))
+        table.insert(lines, string_format("--   Instructions: %d logical / %d code words", proto.logicalInstructionCount or #proto.instructions, proto.instructionCount or 0))
+        for _, warning in ipairs(proto.parseWarnings or {}) do
+            table.insert(lines, "--   Parser warning: " .. tostring(warning))
+        end
+        for _, warning in ipairs(proto.cfgWarnings or {}) do
+            table.insert(lines, "--   CFG warning: " .. tostring(warning))
+        end
         table.insert(lines, "")
 
         if proto.instructions then
             for insnIdx, insnData in ipairs(proto.instructions) do
                 local insn = insnData.insn
                 local aux = insnData.aux
-                local pc = insnIdx - 1
+                local pc = (insnData.wordPc and (insnData.wordPc - 1)) or (insnIdx - 1)
                 local pseudo = formatPseudo(insn, aux, decoded.strings, proto.constants)
                 local line = string_format("  [%4d] %s", pc, pseudo or "-- <no pseudo>")
                 table.insert(lines, line)
@@ -5321,13 +5441,17 @@ end
 local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, version, deserializer, encodingKey)
 	addDebugCommentf("parseProto: Parsing proto %d at position %d", protoIndex, pos)
 	local startPos = pos
-	local protoSize, protoBodyStart
+	local protoSize, protoBodyStart, protoEnd
 	if version >= 12 then
 		protoSize, pos = readVarInt(bytecode, pos)
-		if not protoSize then
+		if protoSize == nil or protoSize < 4 then
 			return nil, pos
 		end
 		protoBodyStart = pos
+		protoEnd = protoBodyStart + protoSize
+		if protoEnd < protoBodyStart or protoEnd > #bytecode then
+			return nil, pos
+		end
 	end
 	local proto = Proto.new(protoIndex)
 	proto.maxStackSize = readU8(bytecode, pos)
@@ -5372,9 +5496,15 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		if not word then print("Failed to read instruction word at", pos); return nil, pos end
 		local insn, meta, words = decodeInstruction(word, encodingKey)
 		if not meta then
-			print("Warning: Unknown opcode " .. tostring(insn.opcode) .. " at word position " .. tostring(wordsConsumed + 1)
-				.. " (byte pos " .. tostring(pos) .. "). Stopping instruction parsing.")
-			addDebugCommentf("parseProto: Proto %d - Unknown opcode %d at word %d, stopping parse", protoIndex, insn.opcode, wordsConsumed + 1)
+			local warning = string.format(
+				"Unknown opcode %d at word PC %d (byte offset %d); remaining instruction words were not decoded.",
+				insn.opcode,
+				wordsConsumed,
+				pos
+			)
+			table_insert(proto.parseWarnings, warning)
+				print("[Velox Decompiler] " .. warning)
+			addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
 			pos = pos + (proto.instructionCount - wordsConsumed) * 4
 			break
 		end
@@ -5386,7 +5516,8 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 		insn.aux = auxWord
 		insn.meta = meta
-		insn.pc = logicalIndex
+		insn.pc = wordsConsumed
+		insn.logicalPc = logicalIndex
 		table.insert(proto.instructions, {insn = insn, aux = auxWord, meta = meta, wordPc = wordsConsumed + 1})
 		logicalIndex = logicalIndex + 1
 		pos = pos + 4
@@ -5399,7 +5530,10 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	proto.logicalInstructionCount = logicalIndex
 	addDebugCommentf("parseProto: Proto %d - Parsed %d logical instructions", protoIndex, logicalIndex)
 	local constants, newPos = parseConstants(bytecode, pos, strings)
-	if not newPos then print("Failed to parse constants at", pos); return nil, pos end
+	if not constants or not newPos then
+		print("Failed to parse constants at", pos)
+		return nil, pos
+	end
 	pos = newPos
 	for _, const in ipairs(constants) do
 		table.insert(proto.constants, const)
@@ -5531,10 +5665,18 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	if version >= 12 then
-		local protoEnd = protoBodyStart + protoSize
 		if pos > protoEnd then
 			addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
 			return nil, pos
+		end
+		if pos < protoEnd then
+			local skippedBytes = protoEnd - pos
+			local warning = string.format(
+				"Skipped %d unparsed trailing bytes inside the declared prototype body.",
+				skippedBytes
+			)
+			table_insert(proto.parseWarnings, warning)
+			addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
 		end
 		pos = protoEnd
 	end
@@ -5695,6 +5837,7 @@ local DecompilerState = {
     localScripts = 0,
     moduleScripts = 0,
     exported = 0,
+    partials = 0,
     duplicates = 0,
     failures = 0,
     activity = "Ready to scan client-visible scripts.",
@@ -5860,7 +6003,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX  /  AUTO DECOMPILER",
+        "VELOX  /  DECOMPILER V15",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6118,40 +6261,94 @@ local function getRawBytecode(instance)
     return nil
 end
 
-local function getDecompileFailure(source)
-    if type(source) ~= "string" then
-        return "Decompiler returned a non-string result."
-    end
+local function assessDecompiledSource(source)
+	if type(source) ~= "string" then
+		return "FAILED", "Decompiler returned a non-string result."
+	end
 
-    local trimmed = source:match("^%s*(.-)%s*$") or source
-    local lowered = string.lower(trimmed)
-    local failurePrefixes = {
-        "-- failed to dump bytecode:",
-        "-- failed to disassemble bytecode:",
-        "-- decompiler crashed internally:",
-        "-- decompiler returned nil instead of string",
-        "-- no entry proto",
-        "-- no instructions or decompilation failed",
-    }
+	local trimmed = source:match("^%s*(.-)%s*$") or source
+	local lowered = string.lower(trimmed)
+	if trimmed == "" then
+		return "FAILED", "Decompiler returned empty source."
+	end
 
-    for _, prefix in ipairs(failurePrefixes) do
-        if string.sub(lowered, 1, #prefix) == prefix then
-            return trimmed
-        end
-    end
+	local failurePrefixes = {
+		"-- failed to dump bytecode:",
+		"-- failed to disassemble bytecode:",
+		"-- decompiler crashed internally:",
+		"-- decompiler returned nil instead of string",
+		"-- no entry proto",
+		"-- no instructions or decompilation failed",
+	}
+	for _, prefix in ipairs(failurePrefixes) do
+		if string.sub(lowered, 1, #prefix) == prefix then
+			return "FAILED", trimmed
+		end
+	end
 
-    if trimmed == "" then
-        return "Decompiler returned empty source."
-    end
+	local issues = {}
+	local knownMarkers = {
+		"-- failed to build cfg:",
+		"-- failed to build ssa:",
+		"-- failed to structure block:",
+		"-- structureblock returned nil",
+		"-- structureblock returned empty string",
+		"-- recursive structureblock returned nil",
+		"-- blocks[1] is nil",
+		"-- auto-added end",
+		"velox_diagnostic:",
+		"table reference removed",
+		"ssa variable",
+	}
+	for _, marker in ipairs(knownMarkers) do
+		if lowered:find(marker, 1, true) then
+			table_insert(issues, "Reconstruction marker detected: " .. marker)
+		end
+	end
 
-    return nil
+	local syntaxChecked = false
+	if type(loadstring) == "function" then
+		local ok, chunk, compileError = pcall(loadstring, trimmed)
+		if not ok then
+			table_insert(issues, "Luau syntax checker raised an error: " .. tostring(chunk))
+		elseif type(chunk) ~= "function" then
+			table_insert(issues, "Luau syntax validation failed: " .. tostring(compileError or "unknown compiler error"))
+		else
+			syntaxChecked = true
+		end
+	else
+		table_insert(issues, "Luau syntax validation unavailable in this executor.")
+	end
+
+	if #issues > 0 then
+		return "PARTIAL", table_concat(issues, "\n")
+	end
+	if not syntaxChecked then
+		return "PARTIAL", "Source was not syntax-validated."
+	end
+	return "SUCCESS", "Luau syntax validation passed; semantic equivalence is not guaranteed."
 end
 
+local function buildDisassemblyDiagnostic(rawBytecode)
+	if type(rawBytecode) ~= "string" or type(disassemble) ~= "function" then
+		return "Disassembly unavailable: bytecode or disassembler is unavailable."
+	end
+
+	local ok, decoded, decodeError = pcall(disassemble, rawBytecode)
+	if not ok then
+		return "Disassembly diagnostic failed: " .. tostring(decoded)
+	end
+	if not decoded then
+		return "Disassembly diagnostic failed: " .. tostring(decodeError or "unknown parser error")
+	end
+	return generateDisassemblyText(decoded)
+end
 local function resetDecompilerStats()
     DecompilerState.instances = 0
     DecompilerState.localScripts = 0
     DecompilerState.moduleScripts = 0
     DecompilerState.exported = 0
+    DecompilerState.partials = 0
     DecompilerState.duplicates = 0
     DecompilerState.failures = 0
     DecompilerState.current = 0
@@ -6192,8 +6389,11 @@ local function startAutoDecompile()
         local startedAt = os.clock()
         local targets = {}
         local output = {}
+        local partialOutput = {}
         local failures = {}
+        local disassemblyDiagnostics = {}
         local successfulBytecode = {}
+        local partialBytecode = {}
         local failedBytecode = {}
 
         local okDescendants, descendants = pcall(function()
@@ -6284,11 +6484,18 @@ local function startAutoDecompile()
 
             local rawBytecode = getRawBytecode(item.instance)
             local duplicatePath = nil
+            local duplicateKind = nil
             local failureReason = nil
             local sourceText = nil
+            local resultStatus = nil
 
             if rawBytecode and successfulBytecode[rawBytecode] then
                 duplicatePath = successfulBytecode[rawBytecode]
+                duplicateKind = "validated"
+                DecompilerState.duplicates += 1
+            elseif rawBytecode and partialBytecode[rawBytecode] then
+                duplicatePath = partialBytecode[rawBytecode]
+                duplicateKind = "partial"
                 DecompilerState.duplicates += 1
             elseif rawBytecode and failedBytecode[rawBytecode] then
                 failureReason = failedBytecode[rawBytecode]
@@ -6301,13 +6508,19 @@ local function startAutoDecompile()
                 )
             else
                 local callOk, result = pcall(decompileFunction, item.instance)
+                local quality = "FAILED"
+                local qualityReason
                 if not callOk then
                     failureReason = "Decompiler call error: " .. tostring(result)
+                    resultStatus = "FAILED"
                 else
-                    failureReason = getDecompileFailure(result)
+                    quality, qualityReason = assessDecompiledSource(result)
+                    resultStatus = quality
+                    sourceText = result
                 end
 
-                if failureReason then
+                if failureReason or quality == "FAILED" then
+                    failureReason = failureReason or qualityReason or "Decompiler failed without a reason."
                     DecompilerState.failures += 1
                     failures[#failures + 1] = string.format(
                         "[%s] %s\n%s",
@@ -6318,30 +6531,55 @@ local function startAutoDecompile()
                     if rawBytecode then
                         failedBytecode[rawBytecode] = failureReason
                     end
+                    disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
+                        "\n\n============================================================\n[%s] %s\nReason: %s\n============================================================\n%s",
+                        item.kind,
+                        item.path,
+                        failureReason,
+                        buildDisassemblyDiagnostic(rawBytecode)
+                    )
+                elseif quality == "PARTIAL" then
+                    DecompilerState.partials += 1
+                    if rawBytecode then
+                        partialBytecode[rawBytecode] = item.path
+                    end
+                    partialOutput[#partialOutput + 1] = string.format(
+                        "\n\n============================================================\n[%s] %s\nValidation: PARTIAL / UNVERIFIED\nReason:\n%s\n============================================================\n%s",
+                        item.kind,
+                        item.path,
+                        tostring(qualityReason),
+                        sourceText
+                    )
+                    disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
+                        "\n\n============================================================\n[%s] %s\nPartial-output diagnostics\n============================================================\n%s",
+                        item.kind,
+                        item.path,
+                        buildDisassemblyDiagnostic(rawBytecode)
+                    )
                 else
-                    sourceText = result
                     DecompilerState.exported += 1
                     if rawBytecode then
                         successfulBytecode[rawBytecode] = item.path
                     end
                     output[#output + 1] = string.format(
-                        "\n\n============================================================\n[%s] %s\n============================================================\n%s",
+                        "\n\n============================================================\n[%s] %s\nValidation: Luau syntax passed; semantics not guaranteed\n============================================================\n%s",
                         item.kind,
                         item.path,
                         sourceText
                     )
                 end
             end
-
             DecompilerState.current = index
 
             local activity
             if duplicatePath then
-                activity = string.format("Duplicate bytecode skipped: %s", item.path)
+                activity = string.format("Duplicate %s bytecode skipped: %s", duplicateKind or "", item.path)
             elseif failureReason then
                 activity = string.format("Failed: %s", item.path)
+            elseif resultStatus == "PARTIAL" then
+                activity = string.format("Partial / unverified: %s", item.path)
             else
-                activity = string.format("Exported: %s", item.path)
+                activity = string.format("Validated: %s", item.path)
             end
 
             if index % 3 == 0 or index == #targets then
@@ -6350,9 +6588,10 @@ local function startAutoDecompile()
                     index,
                     #targets,
                     string.format(
-                        "%s\nExported: %d | Duplicates: %d | Errors: %d",
+                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d",
                         activity,
                         DecompilerState.exported,
+                        DecompilerState.partials,
                         DecompilerState.duplicates,
                         DecompilerState.failures
                     ),
@@ -6379,16 +6618,30 @@ local function startAutoDecompile()
             string.format("Client-visible instances: %d", DecompilerState.instances),
             string.format("LocalScripts discovered: %d", DecompilerState.localScripts),
             string.format("ModuleScripts discovered: %d", DecompilerState.moduleScripts),
-            string.format("Successful sources exported: %d", DecompilerState.exported),
+            string.format("Syntax-validated source sections: %d", DecompilerState.exported),
+            string.format("Partial / unverified source sections: %d", DecompilerState.partials),
             string.format("Duplicate bytecode skipped: %d", DecompilerState.duplicates),
             string.format("Decompilation failures: %d", DecompilerState.failures),
+            "Validation: loadstring compilation only; semantic equivalence is not proven.",
             string.format("Elapsed seconds: %.2f", os.clock() - startedAt),
             "",
-            "DECOMPILED SOURCE",
+            "SYNTAX-VALIDATED SOURCE OUTPUT",
         }
 
+        if #output == 0 then
+            report[#report + 1] = "No source sections passed syntax validation."
+        end
         for _, section in ipairs(output) do
             report[#report + 1] = section
+        end
+
+        report[#report + 1] = "\n\nPARTIAL / UNVERIFIED SOURCE OUTPUT"
+        if #partialOutput == 0 then
+            report[#report + 1] = "None."
+        else
+            for _, section in ipairs(partialOutput) do
+                report[#report + 1] = section
+            end
         end
 
         report[#report + 1] = "\n\nDECOMPILATION FAILURES"
@@ -6397,6 +6650,15 @@ local function startAutoDecompile()
         else
             for _, failure in ipairs(failures) do
                 report[#report + 1] = failure
+            end
+        end
+
+        report[#report + 1] = "\n\nBYTECODE DISASSEMBLY DIAGNOSTICS"
+        if #disassemblyDiagnostics == 0 then
+            report[#report + 1] = "No failure diagnostics were generated."
+        else
+            for _, section in ipairs(disassemblyDiagnostics) do
+                report[#report + 1] = section
             end
         end
 
@@ -6428,18 +6690,21 @@ local function startAutoDecompile()
             DecompilerState.current,
             DecompilerState.total,
             string.format(
-                "Saved %s (%d characters). %d source sections exported.",
+                "Saved %s (%d characters). Validated: %d | Partial: %d | Errors: %d.",
                 DecompilerSettings.outputFile,
                 #finalText,
-                DecompilerState.exported
+                DecompilerState.exported,
+                DecompilerState.partials,
+                DecompilerState.failures
             ),
             cancelled and "CANCELLED" or "COMPLETE"
         )
 
         print(string.format(
-            "[Velox Decompiler] %s | exported: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Decompiler V15] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             DecompilerState.exported,
+            DecompilerState.partials,
             DecompilerState.duplicates,
             DecompilerState.failures,
             DecompilerSettings.outputFile
@@ -6459,7 +6724,7 @@ else
         "Ready",
         0,
         0,
-        "No script path needed. The scanner discovers client-visible LocalScripts and ModuleScripts automatically.",
+        "V15: word-PC control flow, sized-proto indexing, and source validation are enabled.",
         "READY"
     )
 end
