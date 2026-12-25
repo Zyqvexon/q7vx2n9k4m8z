@@ -1,4 +1,4 @@
--- Velox Decompiler V16 | Bytecode reconstruction and CFG accuracy improvements
+-- Velox Decompiler V17 | Report-style export layout
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,7 +6039,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts_V16.txt",
+    outputFile = "Decompiled_Scripts_V17.txt",
     yieldEvery = 3,
     inventoryYieldEvery = 400,
     autoStart = true,
@@ -6221,7 +6221,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX  /  DECOMPILER V16",
+        "VELOX  /  DECOMPILER V17",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6827,37 +6827,58 @@ local function startAutoDecompile()
         end
 
         local cancelled = DecompilerState.stopRequested
+        -- Report layout follows the requested plain-text report style.
+        -- This formatter does not enumerate remote endpoints, remote payloads,
+        -- hidden connections, or game-wide attributes. Those sections are
+        -- explicitly marked as not collected rather than implying they are empty.
+        local decompiledCount = #output + #partialOutput
         local report = {
-            "VELOX DECOMPILER V16 OUTPUT",
+            "__   __ ______ _      ____  __",
+            "\\ \\ / /|  ____| |    / __ \\ / /",
+            " \\ V / | |__  | |   | |  | / /",
+            "  > <  |  __| | |   | |  | \\ \\",
+            " / . \\ | |____| |___| |__| |\\ \\",
+            "/_/ \\_\\|______|______\\____/ |_\\",
+            "             VELOX DECOMPILER V17",
             "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"),
-            string.rep("=", 68),
-            "Scope: client-visible LocalScripts and ModuleScripts only.",
-            "Server-only source is not accessible from the client.",
-            "Decompiled code is reconstructed and may not match original source exactly.",
+            "Status: " .. (cancelled and "Cancelled (partial report)" or "Completed"),
+            "Scope: Client-visible LocalScripts and ModuleScripts only; server-only source is unavailable here.",
+            "Reconstructed source may differ from the original; syntax checks do not prove equivalent behavior.",
             "",
-            "SUMMARY",
-            "Status: " .. (cancelled and "Cancelled (partial output)" or "Completed"),
-            string.format("Client-visible instances: %d", DecompilerState.instances),
-            string.format("LocalScripts discovered: %d", DecompilerState.localScripts),
-            string.format("ModuleScripts discovered: %d", DecompilerState.moduleScripts),
-            string.format("Syntax-validated source sections: %d", DecompilerState.exported),
-            string.format("Partial / unverified source sections: %d", DecompilerState.partials),
-            string.format("Duplicate bytecode skipped: %d", DecompilerState.duplicates),
-            string.format("Decompilation failures: %d", DecompilerState.failures),
-            "Validation: loadstring compilation only; semantic equivalence is not proven.",
-            string.format("Elapsed seconds: %.2f", os.clock() - startedAt),
+            string.format(
+                "Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
+                decompiledCount,
+                DecompilerState.failures,
+                DecompilerState.duplicates
+            ),
+            "-- Anticheat status: Not assessed.",
+            "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
             "",
-            "SYNTAX-VALIDATED SOURCE OUTPUT",
+            "---- Remotes ----",
+            "-- Remote inventory was not collected by this report formatter.",
+            "",
+            "---- Remote References ----",
+            "-- Remote-call details and argument payloads are not exported as a separate index.",
+            "",
+            "---- Nil Instances (Hidden Connections) ----",
+            "-- Hidden-connection and nil-instance metadata was not collected.",
+            "",
+            "---- Attributes ----",
+            "-- Game-wide instance attributes were not collected.",
+            "",
+            "---- Source Code ----",
+            "-- Reconstructed output; syntax validation does not prove semantic equivalence.",
         }
 
         if #output == 0 then
-            report[#report + 1] = "No source sections passed syntax validation."
-        end
-        for _, section in ipairs(output) do
-            report[#report + 1] = section
+            report[#report + 1] = "\n-- No source sections passed syntax validation."
+        else
+            for _, section in ipairs(output) do
+                report[#report + 1] = section
+            end
         end
 
-        report[#report + 1] = "\n\nPARTIAL / UNVERIFIED SOURCE OUTPUT"
+        report[#report + 1] = "\n\n---- Partial / Unverified Source ----"
         if #partialOutput == 0 then
             report[#report + 1] = "None."
         else
@@ -6866,7 +6887,7 @@ local function startAutoDecompile()
             end
         end
 
-        report[#report + 1] = "\n\nDECOMPILATION FAILURES"
+        report[#report + 1] = "\n\n---- Decompilation Failures ----"
         if #failures == 0 then
             report[#report + 1] = "None."
         else
@@ -6875,7 +6896,7 @@ local function startAutoDecompile()
             end
         end
 
-        report[#report + 1] = "\n\nBYTECODE DISASSEMBLY DIAGNOSTICS"
+        report[#report + 1] = "\n\n---- Bytecode Diagnostics ----"
         if #disassemblyDiagnostics == 0 then
             report[#report + 1] = "No failure diagnostics were generated."
         else
@@ -6923,7 +6944,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Decompiler V16] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Decompiler V17] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             DecompilerState.exported,
             DecompilerState.partials,
@@ -6946,7 +6967,7 @@ else
         "Ready",
         0,
         0,
-        "V16: CFG, closure capture, AUX operands, SSA register uses, and stricter diagnostics are improved.",
+        "V17: Report-style export with validated, partial, and failure sections.",
         "READY"
     )
 end
