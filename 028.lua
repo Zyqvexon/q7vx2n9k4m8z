@@ -1,4 +1,4 @@
--- Velox Decompiler V18 | Minimal export and worker-recovery update
+-- Velox Hub Decompiler V19 | Minimal export and worker-recovery update
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,9 +6039,11 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts_V18.txt",
-    yieldEvery = 3,
-    inventoryYieldEvery = 400,
+    outputFile = "Decompiled_Scripts_V19.txt",
+    -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
+    frameBudgetSeconds = 0.012,
+    inventoryYieldEvery = 160,
+    progressUpdateEvery = 5,
     autoStart = true,
 }
 
@@ -6062,6 +6064,40 @@ local DecompilerState = {
 }
 
 local DecompilerUI = {}
+
+local function getExecutorLabel()
+    local candidates = {}
+    local function addCandidate(fn)
+        if type(fn) == "function" then
+            candidates[#candidates + 1] = fn
+        end
+    end
+
+    -- Prefer executor-provided identification APIs; never fingerprint the environment.
+    addCandidate(DecompilerEnvironment.identifyexecutor)
+    addCandidate(DecompilerEnvironment.getexecutorname)
+    addCandidate(identifyexecutor)
+    addCandidate(getexecutorname)
+
+    for _, fn in ipairs(candidates) do
+        local ok, name, version = pcall(fn)
+        if ok then
+            if type(name) == "table" then
+                name = name.Name or name.name or name.ExecutorName or name.executorName
+            end
+            if type(name) == "string" and name:match("%S") then
+                name = name:gsub("[%c]", " "):sub(1, 80)
+                if type(version) == "string" and version:match("%S") then
+                    version = version:gsub("[%c]", " "):sub(1, 40)
+                    return name .. " " .. version
+                end
+                return name
+            end
+        end
+    end
+
+    return "Unknown / not exposed"
+end
 
 local function uiCreate(className, parent, properties)
     local object = Instance.new(className)
@@ -6221,7 +6257,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX  /  DECOMPILER V18",
+        "VELOX HUB  /  DECOMPILER V19",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6642,6 +6678,7 @@ local function startAutoDecompile()
             "SCANNING"
         )
 
+        local inventorySliceStartedAt = os.clock()
         for index, instance in ipairs(descendants) do
             if DecompilerState.stopRequested then
                 break
@@ -6669,19 +6706,20 @@ local function startAutoDecompile()
                 end
             end
 
-            if index % DecompilerSettings.inventoryYieldEvery == 0
-                or index == #descendants then
+            local inventorySliceElapsed = os.clock() - inventorySliceStartedAt
+            local inventoryYieldDue = index % DecompilerSettings.inventoryYieldEvery == 0
+                or (index % 32 == 0 and inventorySliceElapsed >= DecompilerSettings.frameBudgetSeconds)
+                or index == #descendants
+            if inventoryYieldDue then
                 updateDecompilerGui(
                     "Discovering",
                     index,
                     #descendants,
-                    string.format(
-                        "Searching instances... %d scripts found.",
-                        #targets
-                    ),
+                    string.format("Searching instances... %d scripts found.", #targets),
                     "SCANNING"
                 )
                 task.wait()
+                inventorySliceStartedAt = os.clock()
             end
         end
 
@@ -6702,6 +6740,8 @@ local function startAutoDecompile()
             "SCANNING"
         )
 
+        local decompileSliceStartedAt = os.clock()
+        local lastProgressUpdateAt = os.clock()
         for index, item in ipairs(targets) do
             if DecompilerState.stopRequested then
                 break
@@ -6807,7 +6847,10 @@ local function startAutoDecompile()
                 activity = string.format("Validated: %s", item.path)
             end
 
-            if index % 3 == 0 or index == #targets then
+            local progressElapsed = os.clock() - lastProgressUpdateAt
+            if index % DecompilerSettings.progressUpdateEvery == 0
+                or progressElapsed >= 0.15
+                or index == #targets then
                 updateDecompilerGui(
                     "Decompiling",
                     index,
@@ -6822,20 +6865,35 @@ local function startAutoDecompile()
                     ),
                     "SCANNING"
                 )
+                lastProgressUpdateAt = os.clock()
             end
 
-            if index % DecompilerSettings.yieldEvery == 0 then
+            -- Yield when the current work slice reaches its time budget. This
+            -- spreads work across frames without forcing a wait after every item.
+            if os.clock() - decompileSliceStartedAt >= DecompilerSettings.frameBudgetSeconds
+                or index == #targets then
                 task.wait()
+                decompileSliceStartedAt = os.clock()
             end
         end
 
         local cancelled = DecompilerState.stopRequested
+        local elapsedSeconds = math.max(0, os.clock() - startedAt)
+        local generatedAt = os.date("%Y-%m-%d %H:%M:%S")
+        local executorLabel = getExecutorLabel()
         -- Report layout follows the requested plain-text report style.
         -- This formatter does not enumerate remote endpoints, remote payloads,
         -- hidden connections, or game-wide attributes. Those sections are
         -- explicitly marked as not collected rather than implying they are empty.
         local decompiledCount = #output + #partialOutput
         local report = {
+            "============================================================",
+            "                    VELOX HUB DECOMPILER",
+            "Generated: " .. generatedAt,
+            "Executor: " .. executorLabel,
+            string.format("Decompile time: %.2f seconds", elapsedSeconds),
+            "Status: " .. (cancelled and "Cancelled (partial results)" or "Completed"),
+            "============================================================",
             string.format(
                 "Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
                 decompiledCount,
@@ -6924,9 +6982,10 @@ local function startAutoDecompile()
             DecompilerState.current,
             DecompilerState.total,
             string.format(
-                "Saved %s (%d characters). Validated: %d | Partial: %d | Errors: %d.",
+                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d.",
                 DecompilerSettings.outputFile,
                 #finalText,
+                elapsedSeconds,
                 DecompilerState.exported,
                 DecompilerState.partials,
                 DecompilerState.failures
@@ -6935,8 +6994,10 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Decompiler V18] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Hub Decompiler V19] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
+            elapsedSeconds,
+            executorLabel,
             DecompilerState.exported,
             DecompilerState.partials,
             DecompilerState.duplicates,
@@ -6979,7 +7040,7 @@ else
         "Ready",
         0,
         0,
-        "V18: minimal export with scan-worker recovery and validated, partial, and failure reporting.",
+        "V19: timestamped export header, elapsed-time reporting, and frame-budgeted scan scheduling.",
         "READY"
     )
 end
