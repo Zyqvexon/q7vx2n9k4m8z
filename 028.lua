@@ -1,4 +1,4 @@
--- Velox Decompiler V15 | Bytecode indexing and reconstruction diagnostics
+-- Velox Decompiler V16 | Bytecode reconstruction and CFG accuracy improvements
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -49,6 +49,10 @@ function Constant.new(constType, value)
     self.type = constType
     self.value = value
     return self
+end
+
+function Constant:getValue()
+    return self.value
 end
 
 local Upvalue = {}
@@ -401,34 +405,51 @@ local function readF64(data, pos)
 	end
 end
 local function readVarInt(data, pos)
-	local result = 0
-	local shift = 0
-	local byte
-	repeat
-		byte = readU8(data, pos)
-		if not byte then
-			return nil, pos
-		end
-		pos = pos + 1
-		result = result + bit_lshift(bit_band(byte, 0x7F), shift)
-		shift = shift + 7
-	until bit_band(byte, 0x80) == 0
-	return result, pos
+    local result = 0
+    local shift = 0
+    for byteIndex = 1, 5 do
+        local byte = readU8(data, pos)
+        if not byte then
+            return nil, pos
+        end
+        pos = pos + 1
+
+        -- A 32-bit unsigned varint may use only the low four bits of byte 5.
+        if byteIndex == 5 and bit_band(byte, 0xF0) ~= 0 then
+            return nil, pos
+        end
+
+        result = result + bit_band(byte, 0x7F) * (2 ^ shift)
+        if bit_band(byte, 0x80) == 0 then
+            return result, pos
+        end
+        shift = shift + 7
+    end
+    return nil, pos
 end
 local function readVarInt64(data, pos)
-	local result = 0
-	local shift = 0
-	local byte
-	repeat
-		byte = readU8(data, pos)
-		if not byte then
-			return nil, pos
-		end
-		pos = pos + 1
-		result = result + bit_band(byte, 0x7F) * (2 ^ shift)
-		shift = shift + 7
-	until bit_band(byte, 0x80) == 0
-	return result, pos
+    local result = 0
+    local shift = 0
+    for byteIndex = 1, 10 do
+        local byte = readU8(data, pos)
+        if not byte then
+            return nil, pos
+        end
+        pos = pos + 1
+
+        -- Lua numbers cannot exactly represent every 64-bit integer; the
+        -- bytecode fields parsed through this helper are retained as numbers.
+        if byteIndex == 10 and bit_band(byte, 0xFE) ~= 0 then
+            return nil, pos
+        end
+
+        result = result + bit_band(byte, 0x7F) * (2 ^ shift)
+        if bit_band(byte, 0x80) == 0 then
+            return result, pos
+        end
+        shift = shift + 7
+    end
+    return nil, pos
 end
 local function parseStringTable(data, pos)
 	local strings = {}
@@ -1404,109 +1425,169 @@ end
 local copyTable
 local tableEqual
 local function computeDominators(blocks)
-	local dominators = {}
-	for i, block in ipairs(blocks) do
-		dominators[block] = {}
-		for j, b in ipairs(blocks) do
-			dominators[block][b] = false
-		end
-		dominators[block][block] = true
-	end
-	local changed = true
-	while changed do
-		changed = false
-		for i, block in ipairs(blocks) do
-			if i == 1 then
-				local newDom = {}
-				newDom[block] = true
-				for j, b in ipairs(blocks) do
-					if b ~= block then
-						newDom[b] = false
-					end
-				end
-				if not tableEqual(dominators[block], newDom) then
-					dominators[block] = newDom
-					changed = true
-				end
-			else
-				local predDom = nil
-				for _, pred in ipairs(block.predecessors) do
-					if not predDom then
-						predDom = copyTable(dominators[pred])
-					else
-						for b, _ in pairs(predDom) do
-							if not dominators[pred][b] then
-								predDom[b] = nil
-							end
-						end
-					end
-				end
-				if predDom then
-					predDom[block] = true
-					if not tableEqual(dominators[block], predDom) then
-						dominators[block] = predDom
-						changed = true
-					end
-				end
-			end
-		end
-	end
-	return dominators
+    local dominators = {}
+    local reachable = {}
+    local entry = blocks and blocks[1]
+    if not entry then
+        return dominators, reachable
+    end
+
+    -- Compute entry reachability first so dead blocks do not contaminate
+    -- predecessor intersections or natural-loop detection.
+    local queue = {entry}
+    local queueIndex = 1
+    reachable[entry] = true
+    while queueIndex <= #queue do
+        local current = queue[queueIndex]
+        queueIndex = queueIndex + 1
+        for _, successor in ipairs(current.successors or {}) do
+            if successor and not reachable[successor] then
+                reachable[successor] = true
+                queue[#queue + 1] = successor
+            end
+        end
+    end
+
+    local allReachable = {}
+    for _, block in ipairs(blocks) do
+        if reachable[block] then
+            allReachable[block] = true
+        end
+    end
+
+    for _, block in ipairs(blocks) do
+        dominators[block] = {}
+        if block == entry or not reachable[block] then
+            dominators[block][block] = true
+        else
+            for reachableBlock in pairs(allReachable) do
+                dominators[block][reachableBlock] = true
+            end
+        end
+    end
+
+    local changed = true
+    local passCount = 0
+    local maxPasses = math.max(1, #blocks * #blocks + 1)
+    while changed and passCount < maxPasses do
+        changed = false
+        passCount = passCount + 1
+
+        for _, block in ipairs(blocks) do
+            if block ~= entry and reachable[block] then
+                local intersection = nil
+                for _, predecessor in ipairs(block.predecessors or {}) do
+                    if reachable[predecessor] then
+                        if not intersection then
+                            intersection = copyTable(dominators[predecessor] or {})
+                        else
+                            for candidate in pairs(intersection) do
+                                if not (dominators[predecessor] and dominators[predecessor][candidate]) then
+                                    intersection[candidate] = nil
+                                end
+                            end
+                        end
+                    end
+                end
+
+                local nextSet = intersection or {}
+                nextSet[block] = true
+                if not tableEqual(dominators[block], nextSet) then
+                    dominators[block] = nextSet
+                    changed = true
+                end
+            end
+        end
+    end
+
+    if changed then
+        for _, block in ipairs(blocks) do
+            if reachable[block] then
+                block.dominatorWarning = "Dominator analysis reached its iteration limit."
+            end
+        end
+    end
+
+    return dominators, reachable
 end
-local function computeImmediateDominators(blocks, dominators)
-	local idom = {}
-	for i, block in ipairs(blocks) do
-		if i == 1 then
-			idom[block] = nil
-		else
-			for j, candidate in ipairs(blocks) do
-				if candidate ~= block and dominators[block][candidate] then
-					local isImmediate = true
-					for k, other in ipairs(blocks) do
-						if other ~= block and other ~= candidate and dominators[block][other] and dominators[other][candidate] then
-							isImmediate = false
-							break
-						end
-					end
-					if isImmediate then
-						idom[block] = candidate
-						break
-					end
-				end
-			end
-		end
-	end
-	return idom
+local function computeImmediateDominators(blocks, dominators, reachable)
+    local idom = {}
+    for _, block in ipairs(blocks) do
+        if not reachable or reachable[block] then
+            for _, candidate in ipairs(blocks) do
+                if candidate ~= block
+                    and (not reachable or reachable[candidate])
+                    and dominators[block]
+                    and dominators[block][candidate] then
+                    local isImmediate = true
+                    for _, other in ipairs(blocks) do
+                        if other ~= block and other ~= candidate
+                            and (not reachable or reachable[other])
+                            and dominators[block][other]
+                            and dominators[other]
+                            and dominators[other][candidate] then
+                            isImmediate = false
+                            break
+                        end
+                    end
+                    if isImmediate then
+                        idom[block] = candidate
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return idom
 end
-local function computeDominanceFrontier(blocks, idom)
-	local frontier = {}
-	for i, block in ipairs(blocks) do
-		frontier[block] = {}
-	end
-	for i, block in ipairs(blocks) do
-		if #block.predecessors >= 2 then
-			for _, pred in ipairs(block.predecessors) do
-				local runner = pred
-				while runner ~= idom[block] do
-					frontier[runner][block] = true
-					runner = idom[runner]
-					if not runner then break end
-				end
-			end
-		end
-	end
-	return frontier
+local function computeDominanceFrontier(blocks, idom, reachable)
+    local frontier = {}
+    for _, block in ipairs(blocks) do
+        frontier[block] = {}
+    end
+
+    for _, block in ipairs(blocks) do
+        if not reachable or reachable[block] then
+            local predecessors = {}
+            for _, predecessor in ipairs(block.predecessors or {}) do
+                if not reachable or reachable[predecessor] then
+                    predecessors[#predecessors + 1] = predecessor
+                end
+            end
+
+            if #predecessors >= 2 then
+                for _, predecessor in ipairs(predecessors) do
+                    local runner = predecessor
+                    local steps = 0
+                    while runner and runner ~= idom[block] and steps <= #blocks do
+                        if frontier[runner] then
+                            frontier[runner][block] = true
+                        end
+                        runner = idom[runner]
+                        steps = steps + 1
+                    end
+                end
+            end
+        end
+    end
+    return frontier
 end
-local function findBackEdges(blocks, idom)
-	local backEdges = {}
-	for _, block in ipairs(blocks) do
-		for _, succ in ipairs(block.successors) do
-			if idom[block] == succ then
-				table_insert(backEdges, {from = block, to = succ})
-			end
-		end
-	end
-	return backEdges
+local function findBackEdges(blocks, dominators, reachable)
+    local backEdges = {}
+    for _, block in ipairs(blocks) do
+        if not reachable or reachable[block] then
+            for _, successor in ipairs(block.successors or {}) do
+                -- An edge source -> target is a natural-loop back edge when
+                -- target dominates source (not merely when it is its idom).
+                if (not reachable or reachable[successor])
+                    and dominators[block]
+                    and dominators[block][successor] then
+                    table_insert(backEdges, {from = block, to = successor})
+                end
+            end
+        end
+    end
+    return backEdges
 end
 copyTable = function(t)
 	local result = {}
@@ -1654,117 +1735,139 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		local n = insn.name
 		if n == "NEWCLOSURE" then
 			local A = insn.A or 0
-			local D = insn.D
+			local D = insn.D or 0
 			local directAssign = insnData.directTableAssign
-			local captures = {}
-			local captureParams = {}
+			local captureInfos = {}
+			local captureLabels = {}
 			local captureCount = 0
+			local hasUnknownCaptureType = false
 			local nextIdx = idx + 1
+
+			-- CAPTURE instructions immediately follow NEWCLOSURE. Their order
+			-- defines the corresponding child-prototype upvalue indices.
 			while nextIdx <= #block.instructions and captureCount < 255 do
-				local nextInsn = block.instructions[nextIdx].insn
-				if nextInsn.name == "CAPTURE" then
-					local captType = nextInsn.A or 0
-					local src = nextInsn.B or 0
-					local typeStr = ""
-					local paramName = nil
-					if captType == 0 then
-						typeStr = "VAL"
-						paramName = getReg(src, nextInsnData and nextInsnData.ssaVersions)
-					elseif captType == 1 then
-						typeStr = "REF"
-						paramName = getReg(src, nextInsnData and nextInsnData.ssaVersions)
-					elseif captType == 2 then
-						typeStr = "UPVAL"
-						local upvalName = proto and proto.upvalues and proto.upvalues[src + 1] and proto.upvalues[src + 1].name
-						paramName = upvalName or ("_upval" .. tostring(src))
-					elseif captType == 3 then
-						typeStr = "UPREF"
-						local upvalName = proto and proto.upvalues and proto.upvalues[src + 1] and proto.upvalues[src + 1].name
-						paramName = upvalName or ("_upval" .. tostring(src))
-					end
-					captures[#captures + 1] = typeStr .. "(" .. (paramName or getReg(src, nextInsnData and nextInsnData.ssaVersions)) .. ")"
-					if paramName then
-						captureParams[#captureParams + 1] = paramName
-					end
-					skipNext[nextIdx] = true
-					captureCount = captureCount + 1
-					nextIdx = nextIdx + 1
-				else
+				local captureData = block.instructions[nextIdx]
+				local captureInsn = captureData and captureData.insn
+				if not captureInsn or captureInsn.name ~= "CAPTURE" then
 					break
 				end
-			end
-			local captureStr = ""
-			if #captures > 0 then
 
+				local captureType = captureInsn.A or 0
+				local sourceIndex = captureInsn.B or 0
+				local captureName
+				local captureKind
+
+				if captureType == 0 then
+					captureKind = "VAL"
+					captureName = getReg(sourceIndex, captureData.ssaVersions or insnData.ssaVersions)
+				elseif captureType == 1 then
+					captureKind = "REF"
+					captureName = getReg(sourceIndex, captureData.ssaVersions or insnData.ssaVersions)
+				elseif captureType == 2 then
+					captureKind = "UPVAL"
+					captureName = getUpvalName(sourceIndex)
+				else
+					hasUnknownCaptureType = true
+					captureKind = "UNKNOWN"
+					captureName = "_capture" .. tostring(captureCount)
+				end
+
+				captureInfos[#captureInfos + 1] = {
+					kind = captureKind,
+					name = captureName,
+					source = sourceIndex,
+					type = captureType,
+				}
+				captureLabels[#captureLabels + 1] = captureKind .. "(" .. tostring(captureName) .. ")"
+				skipNext[nextIdx] = true
+				captureCount = captureCount + 1
+				nextIdx = nextIdx + 1
 			end
+
 			local childId = proto.children and proto.children[D + 1]
 			local childProto = decoded and decoded.protos and childId ~= nil and decoded.protos[childId + 1]
-
 			local upvalueMapping = {}
-			local function buildParamListWithCaptures(childProto)
-				if not childProto then
-					return ""
-				end
-				local params = {}
+			local closureDiagnostic = nil
 
-				for i, param in ipairs(captureParams) do
-					params[#params + 1] = param
-
-					upvalueMapping[i - 1] = param
+			if childProto then
+				local childUpvalues = childProto.upvalues or {}
+				local expectedUpvalues = tonumber(childProto.upvalueCount) or #childUpvalues
+				for upvalueIndex = 0, expectedUpvalues - 1 do
+					local capture = captureInfos[upvalueIndex + 1]
+					local debugUpvalue = childUpvalues[upvalueIndex + 1]
+					local mappedName = capture and capture.name
+					if not mappedName and debugUpvalue and debugUpvalue.name then
+						mappedName = debugUpvalue.name
+					end
+					upvalueMapping[upvalueIndex] = mappedName or ("_upval" .. tostring(upvalueIndex))
 				end
 
-				for i = 0, (childProto.parameterCount or 0) - 1 do
-					local paramName = getDebugNameForReg(childProto, i, 0) or ("p" .. tostring(i + 1))
-					params[#params + 1] = paramName
+				if #captureInfos ~= expectedUpvalues then
+					closureDiagnostic = string.format(
+						"-- VELOX_UNVERIFIED_CAPTURE_MAP: child expects %d upvalues; %d CAPTURE instructions were recovered.",
+						expectedUpvalues,
+						#captureInfos
+					)
+				elseif hasUnknownCaptureType then
+					closureDiagnostic = "-- VELOX_UNVERIFIED_CAPTURE_MAP: an unsupported CAPTURE type was encountered."
 				end
-				return table_concat(params, ", ")
 			end
 
-			if directAssign then
+			local function getClosureTarget()
+				if not directAssign then
+					return nil
+				end
 				local tableReg = directAssign.tableReg
+				local base = getReg(tableReg, insnData.ssaVersions)
 				local field = resolveConstString(proto and proto.constants, directAssign.field)
-				if childProto then
-					local paramList = buildParamListWithCaptures(childProto)
-					if field and isValidIdentifier(field) then
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "." .. field .. " = function(" .. paramList .. ")" .. captureStr)
-					else
-						local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "[" .. key .. "] = function(" .. paramList .. ")" .. captureStr)
-					end
-					local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
-					if bodyCode ~= "" then
-						table_insert(lines, bodyCode)
-					end
-					table_insert(lines, indentStr .. "end")
-				else
-					if field and isValidIdentifier(field) then
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "." .. field .. " = function() -- proto=" .. tostring(D) .. captureStr .. " end")
-					else
-						local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "[" .. key .. "] = function() -- proto=" .. tostring(D) .. captureStr .. " end")
-					end
+				if field and isValidIdentifier(field) then
+					return base .. "." .. field
 				end
-			else
-				local declPrefix = regValues[A] and "" or "local "
-				regValues[A] = true
-				regContents[A] = nil
-				if childProto then
-					local paramList = buildParamListWithCaptures(childProto)
-					local header = declPrefix .. getReg(A, insnData.ssaVersions) .. " = function(" .. paramList .. ")" .. captureStr
-					table_insert(lines, indentStr .. header)
-					local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
-					if bodyCode ~= "" then
-						table_insert(lines, bodyCode)
-					end
-					table_insert(lines, indentStr .. "end")
-				else
-					local code = declPrefix .. getReg(A, insnData.ssaVersions) .. " = function() -- proto=" .. tostring(D) .. captureStr .. " end"
-					table_insert(lines, indentStr .. code)
-				end
+				local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
+				return base .. "[" .. key .. "]"
 			end
+
+			local target = getClosureTarget()
+			local captureComment = #captureLabels > 0
+				and (" --[[ captures: " .. table_concat(captureLabels, ", ") .. " ]] ")
+				or ""
+
+			if childProto then
+				if closureDiagnostic then
+					table_insert(lines, indentStr .. closureDiagnostic)
+				end
+				local paramList = buildParamList(childProto, decoded)
+				if target then
+					table_insert(lines, indentStr .. target .. " = function(" .. paramList .. ")" .. captureComment)
+				else
+					local declPrefix = regValues[A] and "" or "local "
+					regValues[A] = true
+					regContents[A] = nil
+					table_insert(lines, indentStr .. declPrefix .. getReg(A, insnData.ssaVersions) .. " = function(" .. paramList .. ")" .. captureComment)
+				end
+
+				local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
+				if bodyCode ~= "" then
+					table_insert(lines, bodyCode)
+				end
+				table_insert(lines, indentStr .. "end")
+			else
+				local missingProto = "-- VELOX_MISSING_CHILD_PROTO: NEWCLOSURE child index " .. tostring(D) .. " could not be resolved."
+				table_insert(lines, indentStr .. missingProto)
+				if target then
+					table_insert(lines, indentStr .. target .. " = function()")
+				else
+					local declPrefix = regValues[A] and "" or "local "
+					regValues[A] = true
+					table_insert(lines, indentStr .. declPrefix .. getReg(A, insnData.ssaVersions) .. " = function()")
+				end
+				table_insert(lines, indentStr .. "  -- child function body unavailable")
+				table_insert(lines, indentStr .. "end")
+			end
+
 		elseif n == "DUPCLOSURE" then
 			local A = insn.A or 0
-			local D = insn.D
+			local D = insn.D or 0
 			local directAssign = insnData.directTableAssign
 			local childProto = nil
 			local constEntry = proto.constants and proto.constants[D + 1]
@@ -1772,75 +1875,80 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			if closureIdx ~= nil then
 				childProto = decoded and decoded.protos and decoded.protos[closureIdx + 1]
 			end
-			if not childProto then
-				childProto = decoded and decoded.protos and decoded.protos[D + 1]
-			end
 
 			local upvalueMapping = {}
-			if childProto and childProto.upvalues then
-				for i, upval in ipairs(childProto.upvalues) do
-
-					if upval.name then
-						upvalueMapping[i - 1] = upval.name
-					else
-
-						local parentUpval = proto and proto.upvalues and proto.upvalues[i]
-						if parentUpval and parentUpval.name then
-							upvalueMapping[i - 1] = parentUpval.name
-						else
-							upvalueMapping[i - 1] = "_upval" .. tostring(i - 1)
-						end
+			local closureDiagnostic = nil
+			if childProto then
+				local childUpvalues = childProto.upvalues or {}
+				local expectedUpvalues = tonumber(childProto.upvalueCount) or #childUpvalues
+				local mappedCount = 0
+				for upvalueIndex = 0, expectedUpvalues - 1 do
+					local childDebugUpvalue = childUpvalues[upvalueIndex + 1]
+					local parentDebugUpvalue = proto and proto.upvalues and proto.upvalues[upvalueIndex + 1]
+					local mappedName = childDebugUpvalue and childDebugUpvalue.name
+						or (parentDebugUpvalue and parentDebugUpvalue.name)
+					if mappedName then
+						mappedCount = mappedCount + 1
 					end
+					upvalueMapping[upvalueIndex] = mappedName or ("_upval" .. tostring(upvalueIndex))
+				end
+				if mappedCount < expectedUpvalues then
+					closureDiagnostic = string.format(
+						"-- VELOX_UNVERIFIED_CAPTURE_MAP: DUPCLOSURE has %d upvalues but only %d names were recovered.",
+						expectedUpvalues,
+						mappedCount
+					)
 				end
 			end
 
-			if directAssign then
+			local function getDuplicateClosureTarget()
+				if not directAssign then
+					return nil
+				end
 				local tableReg = directAssign.tableReg
+				local base = getReg(tableReg, insnData.ssaVersions)
 				local field = resolveConstString(proto and proto.constants, directAssign.field)
-				if childProto then
-					local paramList = buildParamList(childProto, decoded)
-					if field and isValidIdentifier(field) then
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "." .. field .. " = function(" .. paramList .. ")")
-					else
-						local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "[" .. key .. "] = function(" .. paramList .. ")")
-					end
-					local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
-					if bodyCode ~= "" then
-						table_insert(lines, bodyCode)
-					end
-					table_insert(lines, indentStr .. "end")
-				else
-					local protoInfo = "proto=" .. tostring(D)
-					if closureIdx ~= nil then
-						protoInfo = protoInfo .. " (closureIdx=" .. tostring(closureIdx) .. ")"
-					end
-					if field and isValidIdentifier(field) then
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "." .. field .. " = function() -- " .. protoInfo .. " end")
-					else
-						local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
-						table_insert(lines, indentStr .. getReg(tableReg, insnData.ssaVersions) .. "[" .. key .. "] = function() -- " .. protoInfo .. " end")
-					end
+				if field and isValidIdentifier(field) then
+					return base .. "." .. field
 				end
-			else
-				local declPrefix = regValues[A] and "" or "local "
-				regValues[A] = true
-				regContents[A] = nil
-				if childProto then
-					local paramList = buildParamList(childProto, decoded)
+				local key = field and string_format("%q", field) or ("K[" .. tostring(directAssign.field) .. "]")
+				return base .. "[" .. key .. "]"
+			end
+
+			local target = getDuplicateClosureTarget()
+			if childProto then
+				if closureDiagnostic then
+					table_insert(lines, indentStr .. closureDiagnostic)
+				end
+				local paramList = buildParamList(childProto, decoded)
+				if target then
+					table_insert(lines, indentStr .. target .. " = function(" .. paramList .. ")")
+				else
+					local declPrefix = regValues[A] and "" or "local "
+					regValues[A] = true
+					regContents[A] = nil
 					table_insert(lines, indentStr .. declPrefix .. getReg(A, insnData.ssaVersions) .. " = function(" .. paramList .. ")")
-					local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
-					if bodyCode ~= "" then
-						table_insert(lines, bodyCode)
-					end
-					table_insert(lines, indentStr .. "end")
-				else
-					local protoInfo = "proto=" .. tostring(D)
-					if closureIdx ~= nil then
-						protoInfo = protoInfo .. " (closureIdx=" .. tostring(closureIdx) .. ")"
-					end
-					table_insert(lines, indentStr .. declPrefix .. getReg(A, insnData.ssaVersions) .. " = function() -- " .. protoInfo .. " end")
 				end
+				local bodyCode = decompileProtoBody(childProto, decoded, indent + 1, upvalueMapping)
+				if bodyCode ~= "" then
+					table_insert(lines, bodyCode)
+				end
+				table_insert(lines, indentStr .. "end")
+			else
+				local protoInfo = "DUPCLOSURE constant index " .. tostring(D)
+				if closureIdx ~= nil then
+					protoInfo = protoInfo .. " (child proto " .. tostring(closureIdx) .. ")"
+				end
+				table_insert(lines, indentStr .. "-- VELOX_MISSING_CHILD_PROTO: " .. protoInfo .. " could not be resolved.")
+				if target then
+					table_insert(lines, indentStr .. target .. " = function()")
+				else
+					local declPrefix = regValues[A] and "" or "local "
+					regValues[A] = true
+					table_insert(lines, indentStr .. declPrefix .. getReg(A, insnData.ssaVersions) .. " = function()")
+				end
+				table_insert(lines, indentStr .. "  -- child function body unavailable")
+				table_insert(lines, indentStr .. "end")
 			end
 		else
 			if insnData.ssaVersion and insnData.ssaReg then
@@ -2164,8 +2272,8 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 
 		if isSwitch and switchReg then
 
-			local switchVar = getReg(switchReg, lastInsnData and lastInsnData.ssaVersions)
-			table_insert(lines, indentStr .. "if " .. switchVar .. " == " .. getReg(lastInsn.insn.A, lastInsnData and lastInsnData.ssaVersions) .. " then")
+			local switchVar = getReg(switchReg, lastInsn.ssaVersions)
+			table_insert(lines, indentStr .. "if " .. switchVar .. " == " .. getReg(lastInsn.insn.A, lastInsn.ssaVersions) .. " then")
 			visited[thenBlock] = true
 			local thenCode = structureBlock(thenBlock, blocks, idom, frontier, backEdges, visited, indent + 1, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
 			if thenCode ~= "" then
@@ -2183,15 +2291,16 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		end
 
 		if lastInsn.insn.name == "JUMPIF" or lastInsn.insn.name == "JUMPIFNOT" then
-			condReg = getReg(lastInsn.insn.A, lastInsnData and lastInsnData.ssaVersions)
+			condReg = getReg(lastInsn.insn.A, lastInsn.ssaVersions)
 			local isNot = lastInsn.insn.name == "JUMPIFNOT"
 			condition = isNot and ("not " .. condReg) or condReg
 		elseif lastInsn.insn.name and lastInsn.insn.name:sub(1, 6) == "JUMPIF" then
 			local n = lastInsn.insn.name
 			local A = lastInsn.insn.A or 0
-			local aux = lastInsnData and lastInsnData.aux or 0
-			local reg1 = getReg(A, lastInsnData and lastInsnData.ssaVersions)
-			local reg2 = getReg(aux, lastInsnData and lastInsnData.ssaVersions)
+			local auxWord = lastInsn.aux or 0
+			local secondRegister = bit_band(auxWord, 0xFF)
+			local reg1 = getReg(A, lastInsn.ssaVersions)
+			local reg2 = getReg(secondRegister, lastInsn.ssaVersions)
 			if n == "JUMPIFEQ" then
 				condition = reg1 .. " == " .. reg2
 			elseif n == "JUMPIFNOTEQ" then
@@ -2205,6 +2314,26 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			elseif n == "JUMPIFNOTLT" then
 				condition = reg1 .. " >= " .. reg2
 			end
+		elseif lastInsn.insn.name and lastInsn.insn.name:sub(1, 8) == "JUMPXEQK" then
+			local n = lastInsn.insn.name
+			local A = lastInsn.insn.A or 0
+			local auxWord = lastInsn.aux or 0
+			local reg1 = getReg(A, lastInsn.ssaVersions)
+			local rhs = "nil"
+			if n == "JUMPXEQKB" then
+				rhs = bit_band(auxWord, 0x1) ~= 0 and "true" or "false"
+			elseif n == "JUMPXEQKN" then
+				local constIndex = bit_band(auxWord, 0x00FFFFFF)
+				local constEntry = proto and proto.constants and proto.constants[constIndex + 1]
+				rhs = constEntry and constEntry.type == "number" and tostring(constEntry.value)
+					or ("K[" .. tostring(constIndex) .. "]")
+			elseif n == "JUMPXEQKS" then
+				local constIndex = bit_band(auxWord, 0x00FFFFFF)
+				local constString = resolveConstString(proto and proto.constants, constIndex)
+				rhs = constString and string_format("%q", constString) or ("K[" .. tostring(constIndex) .. "]")
+			end
+			local isNot = bit_rshift(auxWord, 31) ~= 0
+			condition = reg1 .. (isNot and " ~= " or " == ") .. rhs
 		end
 		if condition then
 			local ternaryReg = nil
@@ -2777,6 +2906,30 @@ local function buildSSA(blocks, proto)
     local regValues = {}
     local constValues = {}
     local regUseCount = {}
+    local registerWriteOps = {
+        MOVE = true, LOADK = true, LOADKX = true, LOADN = true, LOADB = true, LOADNIL = true,
+        ADD = true, SUB = true, MUL = true, DIV = true, MOD = true, POW = true,
+        ADDK = true, SUBK = true, MULK = true, DIVK = true, MODK = true, POWK = true,
+        AND = true, OR = true, ANDK = true, ORK = true, CONCAT = true,
+        NOT = true, MINUS = true, LENGTH = true, IDIV = true, IDIVK = true, SUBRK = true, DIVRK = true,
+        GETTABLE = true, GETTABLEKS = true, GETTABLEN = true, GETIMPORT = true,
+        GETGLOBAL = true, GETUPVAL = true, GETUDATAKS = true,
+        NAMECALL = true, CALL = true, NEWCLOSURE = true, DUPCLOSURE = true,
+        NEWTABLE = true, DUPTABLE = true, GETVARARGS = true,
+    }
+    local function writesRegisterA(opName)
+        return registerWriteOps[opName] == true
+    end
+    local function recordRegisterUse(register, block)
+        if type(register) ~= "number" or register < 0 then
+            return
+        end
+        if not regUses[register] then
+            regUses[register] = {}
+        end
+        regUseCount[register] = (regUseCount[register] or 0) + 1
+        table.insert(regUses[register], block)
+    end
     if proto.constants then
         for i, const in ipairs(proto.constants) do
             constValues[i - 1] = const
@@ -2790,14 +2943,7 @@ local function buildSSA(blocks, proto)
             local B = insn.B
             local C = insn.C
             local D = insn.D
-            if A ~= nil and (n == "MOVE" or n == "LOADK" or n == "LOADN" or n == "LOADB" or n == "LOADNIL" or
-                n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
-                n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
-                n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
-                n == "NOT" or n == "MINUS" or n == "LENGTH" or n == "GETTABLE" or n == "GETTABLEKS" or
-                n == "GETTABLEN" or n == "GETIMPORT" or n == "GETGLOBAL" or n == "GETUPVAL" or
-                n == "NAMECALL" or n == "CALL" or n == "NEWCLOSURE" or n == "DUPCLOSURE" or
-                n == "SETLIST" or n == "IDIV" or n == "IDIVK" or n == "SUBRK" or n == "DIVRK") then
+            if A ~= nil and writesRegisterA(n) then
                 if not regDefs[A] then regDefs[A] = {} end
                 table.insert(regDefs[A], block)
                 if n == "MOVE" and B ~= nil then
@@ -2876,47 +3022,75 @@ local function buildSSA(blocks, proto)
                     regValues[A] = nil
                 end
             end
+            -- B/C are register operands only for these opcode families. CALL
+            -- and RETURN use B as a count, so they are handled separately.
             if B ~= nil and (n == "MOVE" or n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
                 n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
                 n == "NOT" or n == "MINUS" or n == "LENGTH" or n == "GETTABLE" or n == "SETTABLE" or
                 n == "GETTABLEKS" or n == "SETTABLEKS" or n == "GETTABLEN" or n == "SETTABLEN" or
-                n == "SETGLOBAL" or n == "SETUPVAL" or n == "NAMECALL" or n == "CALL" or n == "RETURN" or
-                n == "JUMPIF" or n == "JUMPIFNOT" or n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT" or
-                n == "IDIV" or n == "IDIVK" or n == "SUBRK" or n == "DIVRK") then
-                if not regUses[B] then regUses[B] = {} end
-                regUseCount[B] = (regUseCount[B] or 0) + 1
-                table.insert(regUses[B], block)
+                n == "NAMECALL" or n == "IDIV" or n == "IDIVK" or n == "SUBRK" or n == "DIVRK") then
+                recordRegisterUse(B, block)
             end
             if C ~= nil and (n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
                 n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
                 n == "GETTABLE" or n == "SETTABLE" or n == "IDIV" or n == "IDIVK" or n == "SUBRK" or n == "DIVRK") then
-                if not regUses[C] then regUses[C] = {} end
-                regUseCount[C] = (regUseCount[C] or 0) + 1
-                table.insert(regUses[C], block)
+                recordRegisterUse(C, block)
             end
-            if (n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT") and insnData.aux ~= nil then
-                local auxReg = insnData.aux
-                if not regUses[auxReg] then regUses[auxReg] = {} end
-                regUseCount[auxReg] = (regUseCount[auxReg] or 0) + 1
-                table.insert(regUses[auxReg], block)
+
+            -- SET operations read their source/table in A; they do not define A.
+            if n == "SETGLOBAL" or n == "SETUPVAL" or n == "SETTABLE" or
+                n == "SETTABLEKS" or n == "SETTABLEN" or n == "SETLIST" then
+                recordRegisterUse(A, block)
+                if n == "SETLIST" then
+                    local valueCount = B or 0
+                    if valueCount == 0 then
+                        valueCount = math.max(0, (proto.maxStackSize or proto.maxStacksize or (A + 1)) - A - 1)
+                    end
+                    for valueOffset = 1, valueCount do
+                        recordRegisterUse(A + valueOffset, block)
+                    end
+                end
             end
-            if n == "CALL" and B ~= nil then
-                local callA = A
-                local callB = B
-                for argIdx = 1, callB - 1 do
-                    local argReg = callA + argIdx
-                    if not regUses[argReg] then regUses[argReg] = {} end
-                    regUseCount[argReg] = (regUseCount[argReg] or 0) + 1
-                    table.insert(regUses[argReg], block)
+
+            -- Conditional jump A is a source register. For comparison jumps,
+            -- AUX stores the second source register in its low byte.
+            if n == "JUMPIF" or n == "JUMPIFNOT" or n == "JUMPIFEQ" or
+                n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or
+                n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT" or n == "JUMPXEQKNIL" or
+                n == "JUMPXEQKB" or n == "JUMPXEQKN" or n == "JUMPXEQKS" then
+                recordRegisterUse(A, block)
+            end
+            if (n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or
+                n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT") and insnData.aux ~= nil then
+                recordRegisterUse(bit_band(insnData.aux, 0xFF), block)
+            end
+
+            if n == "CALL" and A ~= nil then
+                recordRegisterUse(A, block)
+                local argCount = math.max(0, (B or 1) - 1)
+                for argIdx = 1, argCount do
+                    recordRegisterUse(A + argIdx, block)
+                end
+            end
+
+            if n == "RETURN" and A ~= nil then
+                local lastReturnRegister
+                if (B or 0) == 0 then
+                    lastReturnRegister = (proto.maxStackSize or proto.maxStacksize or (A + 1)) - 1
+                else
+                    lastReturnRegister = A + B - 2
+                end
+                for resultRegister = A, lastReturnRegister do
+                    recordRegisterUse(resultRegister, block)
                 end
             end
         end
     end
-    local dominators = computeDominators(blocks)
-    local idom = computeImmediateDominators(blocks, dominators)
-    local frontier = computeDominanceFrontier(blocks, idom)
+    local dominators, reachable = computeDominators(blocks)
+    local idom = computeImmediateDominators(blocks, dominators, reachable)
+    local frontier = computeDominanceFrontier(blocks, idom, reachable)
     local phiNodes = {}
     for reg, defBlocks in pairs(regDefs) do
         if #defBlocks > 1 then
@@ -2964,21 +3138,47 @@ local function buildSSA(blocks, proto)
             local C = insn.C
 
             insnData.ssaVersions = {}
+            if A ~= nil and (not writesRegisterA(n) or n == "CALL") then
+                insnData.ssaVersions[A] = currentSSAVersions[A] or 1
+            end
             if B ~= nil then
                 insnData.ssaVersions[B] = currentSSAVersions[B] or 1
             end
             if C ~= nil then
                 insnData.ssaVersions[C] = currentSSAVersions[C] or 1
             end
+            if (n == "JUMPIFEQ" or n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or
+                n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT") and insnData.aux ~= nil then
+                local auxRegister = bit_band(insnData.aux, 0xFF)
+                insnData.ssaVersions[auxRegister] = currentSSAVersions[auxRegister] or 1
+            end
+            if n == "CALL" and A ~= nil then
+                for argIndex = 1, math.max(0, (B or 1) - 1) do
+                    local argRegister = A + argIndex
+                    insnData.ssaVersions[argRegister] = currentSSAVersions[argRegister] or 1
+                end
+            elseif n == "RETURN" and A ~= nil then
+                local lastReturnRegister
+                if (B or 0) == 0 then
+                    lastReturnRegister = (proto.maxStackSize or proto.maxStacksize or (A + 1)) - 1
+                else
+                    lastReturnRegister = A + B - 2
+                end
+                for returnRegister = A, lastReturnRegister do
+                    insnData.ssaVersions[returnRegister] = currentSSAVersions[returnRegister] or 1
+                end
+            elseif n == "SETLIST" and A ~= nil then
+                local valueCount = B or 0
+                if valueCount == 0 then
+                    valueCount = math.max(0, (proto.maxStackSize or proto.maxStacksize or (A + 1)) - A - 1)
+                end
+                for valueOffset = 1, valueCount do
+                    local valueRegister = A + valueOffset
+                    insnData.ssaVersions[valueRegister] = currentSSAVersions[valueRegister] or 1
+                end
+            end
 
-            if A ~= nil and (n == "MOVE" or n == "LOADK" or n == "LOADN" or n == "LOADB" or n == "LOADNIL" or
-                n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
-                n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
-                n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
-                n == "NOT" or n == "MINUS" or n == "LENGTH" or n == "GETTABLE" or n == "GETTABLEKS" or
-                n == "GETTABLEN" or n == "GETIMPORT" or n == "GETGLOBAL" or n == "GETUPVAL" or
-                n == "NAMECALL" or n == "CALL" or n == "NEWCLOSURE" or n == "DUPCLOSURE" or
-                n == "SETLIST" or n == "IDIV" or n == "IDIVK" or n == "SUBRK" or n == "DIVRK") then
+            if A ~= nil and writesRegisterA(n) then
                 regVersions[A] = (regVersions[A] or 0) + 1
                 local ssaVersion = regVersions[A]
                 currentSSAVersions[A] = ssaVersion
@@ -3796,10 +3996,18 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     blocks = removeEmptyIfBodies(blocks)
     blocks = removeRedundantLocals(blocks)
     blocks = collapseMultiReturns(blocks)
-    local dominators = computeDominators(blocks)
-    local idom = computeImmediateDominators(blocks, dominators)
-    local frontier = computeDominanceFrontier(blocks, idom)
-    local backEdges = findBackEdges(blocks, idom)
+    local dominators, reachable = computeDominators(blocks)
+    if proto then
+        proto.cfgWarnings = proto.cfgWarnings or {}
+        for _, analyzedBlock in ipairs(blocks) do
+            if analyzedBlock.dominatorWarning then
+                table_insert(proto.cfgWarnings, analyzedBlock.dominatorWarning)
+            end
+        end
+    end
+    local idom = computeImmediateDominators(blocks, dominators, reachable)
+    local frontier = computeDominanceFrontier(blocks, idom, reachable)
+    local backEdges = findBackEdges(blocks, dominators, reachable)
     local visited = {}
     local regValues = {}
     local regNames = {}
@@ -5263,7 +5471,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 	elseif n == "NATIVECALL" then
 		return nil
 	end
-	return "-- " .. n .. " (not implemented)"
+	return "-- VELOX_UNSUPPORTED_OPCODE: " .. tostring(n) .. " (not implemented)"
 end
 local function parseConstants(bytecode, pos, strings)
 	addDebugCommentf("parseConstants: Starting at position %d", pos)
@@ -5487,6 +5695,9 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	local insnCount, newPos = readVarInt(bytecode, pos)
 	if not insnCount then print("Failed to read insnCount at", pos); return nil, pos end
 	pos = newPos
+	if insnCount > math.floor((#bytecode - pos) / 4) then
+		return nil, pos
+	end
 	proto.instructionCount = insnCount
 	addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
 	local wordsConsumed = 0
@@ -5730,6 +5941,9 @@ disassemble = function(bytecode, config)
 		return nil, "failed to read string count"
 	end
 	pos = newPos
+	if stringCount > #bytecode then
+		return nil, "invalid string count exceeds bytecode size"
+	end
 	addDebugCommentf("disassemble: String count = %d", stringCount)
 	local strings = {}
 	for i = 1, stringCount do
@@ -5773,6 +5987,9 @@ disassemble = function(bytecode, config)
 		return nil, "failed to read proto count"
 	end
 	pos = newPos
+	if protoCount > math.floor((#bytecode - pos) / 4) then
+		return nil, "invalid proto count exceeds remaining bytecode capacity"
+	end
 	addDebugCommentf("disassemble: Proto count = %d", protoCount)
 	local deserializer = {
 		strings = strings,
@@ -5813,15 +6030,16 @@ disassemble = function(bytecode, config)
 		config = cfgParam,
 	}
 end
-getgenv().decompile = decompiled
-getgenv().disassemble = disassemble
+local VeloxEnvironment = (type(getgenv) == "function" and getgenv()) or _G
+VeloxEnvironment.decompile = decompiled
+VeloxEnvironment.disassemble = disassemble
 
 local DecompilerEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts.txt",
+    outputFile = "Decompiled_Scripts_V16.txt",
     yieldEvery = 3,
     inventoryYieldEvery = 400,
     autoStart = true,
@@ -6003,7 +6221,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX  /  DECOMPILER V15",
+        "VELOX  /  DECOMPILER V16",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6297,6 +6515,10 @@ local function assessDecompiledSource(source)
 		"-- blocks[1] is nil",
 		"-- auto-added end",
 		"velox_diagnostic:",
+		"velox_unsupported_opcode:",
+		"velox_unverified_capture_map:",
+		"velox_missing_child_proto:",
+		"(not implemented)",
 		"table reference removed",
 		"ssa variable",
 	}
@@ -6606,7 +6828,7 @@ local function startAutoDecompile()
 
         local cancelled = DecompilerState.stopRequested
         local report = {
-            "VELOX DECOMPILER OUTPUT",
+            "VELOX DECOMPILER V16 OUTPUT",
             "Generated: " .. os.date("%Y-%m-%d %H:%M:%S"),
             string.rep("=", 68),
             "Scope: client-visible LocalScripts and ModuleScripts only.",
@@ -6701,7 +6923,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Decompiler V15] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Decompiler V16] %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             DecompilerState.exported,
             DecompilerState.partials,
@@ -6724,7 +6946,7 @@ else
         "Ready",
         0,
         0,
-        "V15: word-PC control flow, sized-proto indexing, and source validation are enabled.",
+        "V16: CFG, closure capture, AUX operands, SSA register uses, and stricter diagnostics are improved.",
         "READY"
     )
 end
