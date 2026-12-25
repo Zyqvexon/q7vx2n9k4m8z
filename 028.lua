@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V20 | Plain-comment report formatting update
+-- Velox Hub Decompiler V21 | Game-specific script filtering update
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,7 +6039,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_Scripts_V20.txt",
+    outputFile = "Decompiled_GameScripts_V21.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
@@ -6056,11 +6056,12 @@ local DecompilerState = {
     instances = 0,
     localScripts = 0,
     moduleScripts = 0,
+    filteredScripts = 0,
     exported = 0,
     partials = 0,
     duplicates = 0,
     failures = 0,
-    activity = "Ready to scan client-visible scripts.",
+    activity = "Ready to scan game-specific scripts.",
 }
 
 local DecompilerUI = {}
@@ -6257,7 +6258,7 @@ local function buildDecompilerGui()
     uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V20",
+        "VELOX HUB  /  DECOMPILER V21",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -80, 1, 0),
@@ -6350,7 +6351,7 @@ local function buildDecompilerGui()
         Color3.fromRGB(157, 169, 195), Enum.Font.GothamBold
     )
     local activity = uiLabel(
-        content, "Ready to scan client-visible LocalScripts and ModuleScripts.",
+        content, "Ready to scan game-specific LocalScripts and ModuleScripts.",
         10, UDim2.fromOffset(12, 212), UDim2.new(1, -24, 0, 43),
         Color3.fromRGB(210, 216, 231), Enum.Font.Code
     )
@@ -6456,25 +6457,54 @@ local function getSafePath(instance)
     return name
 end
 
-local function isAllowedGameInstance(instance)
+-- Roblox-owned containers are not part of the game's own script set.
+local EXCLUDED_ROBLOX_ROOTS = {
+    CoreGui = true,
+    CorePackages = true,
+    RobloxReplicatedStorage = true,
+    PluginGuiService = true,
+    RobloxGui = true,
+}
+
+-- These are standard client systems injected under the local player's
+-- PlayerScripts. A developer-owned module with the same name elsewhere is
+-- still eligible for the game-specific scan.
+local EXCLUDED_PLAYER_SYSTEM_ROOTS = {
+    PlayerModule = true,
+    RbxCharacterSounds = true,
+}
+
+local function isInjectedPlayerSystemScript(instance)
+    if not DecompilerLocalPlayer then
+        return false
+    end
+
+    local ok, playerScripts = pcall(function()
+        return DecompilerLocalPlayer:FindFirstChild("PlayerScripts")
+    end)
+    if not ok or not playerScripts then
+        return false
+    end
+
+    -- Walk up to the direct child of PlayerScripts so only the known
+    -- injected system subtree is filtered, not similarly named game modules.
+    local top = instance
+    while top and top.Parent and top.Parent ~= playerScripts do
+        top = top.Parent
+    end
+
+    return top ~= nil
+        and top.Parent == playerScripts
+        and EXCLUDED_PLAYER_SYSTEM_ROOTS[top.Name] == true
+end
+
+local function isGameSpecificInstance(instance)
     local root = instance
     while root and root.Parent and root.Parent ~= game do
         root = root.Parent
     end
 
-    if not root then
-        return false
-    end
-
-    local excludedRoots = {
-        CoreGui = true,
-        CorePackages = true,
-        RobloxReplicatedStorage = true,
-        PluginGuiService = true,
-        [ "RobloxGui" ] = true,
-    }
-
-    if excludedRoots[root.Name] then
+    if not root or EXCLUDED_ROBLOX_ROOTS[root.Name] then
         return false
     end
 
@@ -6483,9 +6513,16 @@ local function isAllowedGameInstance(instance)
         while playerRoot and playerRoot.Parent and playerRoot.Parent ~= DecompilerPlayers do
             playerRoot = playerRoot.Parent
         end
-        return playerRoot == DecompilerLocalPlayer
+
+        if playerRoot ~= DecompilerLocalPlayer then
+            return false
+        end
+
+        return not isInjectedPlayerSystemScript(instance)
     end
 
+    -- Other client-visible game containers are eligible. The scan itself
+    -- only accepts LocalScripts and ModuleScripts, so ordinary assets are ignored.
     return true
 end
 
@@ -6605,6 +6642,7 @@ local function resetDecompilerStats()
     DecompilerState.instances = 0
     DecompilerState.localScripts = 0
     DecompilerState.moduleScripts = 0
+    DecompilerState.filteredScripts = 0
     DecompilerState.exported = 0
     DecompilerState.partials = 0
     DecompilerState.duplicates = 0
@@ -6674,7 +6712,7 @@ local function startAutoDecompile()
         DecompilerState.instances = #descendants
         updateDecompilerGui(
             "Discovering", 0, #descendants,
-            "Finding LocalScripts and ModuleScripts in client-visible game containers.",
+            "Finding game-specific LocalScripts and ModuleScripts; Roblox Core systems are excluded.",
             "SCANNING"
         )
 
@@ -6693,16 +6731,20 @@ local function startAutoDecompile()
                 return nil
             end)
 
-            if okTarget and kind and isAllowedGameInstance(instance) then
-                targets[#targets + 1] = {
-                    instance = instance,
-                    path = getSafePath(instance),
-                    kind = kind,
-                }
-                if kind == "LocalScript" then
-                    DecompilerState.localScripts += 1
+            if okTarget and kind then
+                if isGameSpecificInstance(instance) then
+                    targets[#targets + 1] = {
+                        instance = instance,
+                        path = getSafePath(instance),
+                        kind = kind,
+                    }
+                    if kind == "LocalScript" then
+                        DecompilerState.localScripts += 1
+                    else
+                        DecompilerState.moduleScripts += 1
+                    end
                 else
-                    DecompilerState.moduleScripts += 1
+                    DecompilerState.filteredScripts += 1
                 end
             end
 
@@ -6715,7 +6757,7 @@ local function startAutoDecompile()
                     "Discovering",
                     index,
                     #descendants,
-                    string.format("Searching instances... %d scripts found.", #targets),
+                    string.format("Searching game scripts... %d included, %d filtered.", #targets, DecompilerState.filteredScripts),
                     "SCANNING"
                 )
                 task.wait()
@@ -6733,9 +6775,10 @@ local function startAutoDecompile()
             0,
             #targets,
             string.format(
-                "Found %d LocalScripts and %d ModuleScripts.",
+                "Found %d game LocalScripts and %d game ModuleScripts; filtered out %d system/non-local scripts.",
                 DecompilerState.localScripts,
-                DecompilerState.moduleScripts
+                DecompilerState.moduleScripts,
+                DecompilerState.filteredScripts
             ),
             "SCANNING"
         )
@@ -6856,12 +6899,13 @@ local function startAutoDecompile()
                     index,
                     #targets,
                     string.format(
-                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d",
+                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d | Filtered: %d",
                         activity,
                         DecompilerState.exported,
                         DecompilerState.partials,
                         DecompilerState.duplicates,
-                        DecompilerState.failures
+                        DecompilerState.failures,
+                        DecompilerState.filteredScripts
                     ),
                     "SCANNING"
                 )
@@ -6901,6 +6945,9 @@ local function startAutoDecompile()
             ),
             "-- Anticheat status: Not assessed.",
             "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
+            "-- Scan filter: Game-specific LocalScripts and ModuleScripts only.",
+            "-- Roblox Core containers and injected PlayerModule / RbxCharacterSounds systems are excluded.",
+            string.format("-- System/non-local scripts filtered out: %d", DecompilerState.filteredScripts),
             "",
             "-- Remotes",
             "-- Remote inventory was not collected by this report formatter.",
@@ -6981,19 +7028,20 @@ local function startAutoDecompile()
             DecompilerState.current,
             DecompilerState.total,
             string.format(
-                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d.",
+                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d | Filtered: %d.",
                 DecompilerSettings.outputFile,
                 #finalText,
                 elapsedSeconds,
                 DecompilerState.exported,
                 DecompilerState.partials,
-                DecompilerState.failures
+                DecompilerState.failures,
+                DecompilerState.filteredScripts
             ),
             cancelled and "CANCELLED" or "COMPLETE"
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V20] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | file: %s",
+            "[Velox Hub Decompiler V21] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | filtered: %d | file: %s",
             cancelled and "Cancelled" or "Complete",
             elapsedSeconds,
             executorLabel,
@@ -7001,6 +7049,7 @@ local function startAutoDecompile()
             DecompilerState.partials,
             DecompilerState.duplicates,
             DecompilerState.failures,
+            DecompilerState.filteredScripts,
             DecompilerSettings.outputFile
         ))
         end, function(err)
@@ -7039,7 +7088,7 @@ else
         "Ready",
         0,
         0,
-        "V20: plain-comment report headings, timestamped header, elapsed-time reporting, and frame-budgeted scan scheduling.",
+        "V21: game-specific LocalScripts and ModuleScripts only; Roblox Core and injected player-system modules are filtered.",
         "READY"
     )
 end
