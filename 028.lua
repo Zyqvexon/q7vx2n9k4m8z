@@ -1,10 +1,11 @@
--- Velox Hub Decompiler V25 | Prototype parsing, guarded reconstruction, diagnostics, and resilient export
+-- Velox Hub Decompiler V26 | Conservative VM-register reconstruction and diagnostic-first export
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
     opcodeMeta = nil,
     fastcallNames = nil,
     debugMode = false,
+    conservativeRegisters = true,
 }
 
 local Variable = {}
@@ -1622,18 +1623,55 @@ local function getDebugNameForReg(proto, reg, pc)
     end
     return nil
 end
+local function getStableParameterNames(childProto)
+    local params = {}
+    local used = {}
+    local paramCount = tonumber(childProto and childProto.parameterCount) or 0
+    for i = 0, paramCount - 1 do
+        -- Parameter names are deliberately synthetic. Debug-local metadata may
+        -- describe a later register lifetime and must not rename a function arg.
+        local baseName = "p" .. tostring(i + 1)
+        local name = baseName
+        local suffix = 1
+        while used[name] do
+            suffix = suffix + 1
+            name = baseName .. "_" .. tostring(suffix)
+        end
+        used[name] = true
+        params[#params + 1] = name
+    end
+    return params
+end
+
+local function getRegisterCount(proto, blocks)
+    local count = tonumber(proto and proto.maxStackSize) or 0
+    local parameterCount = tonumber(proto and proto.parameterCount) or 0
+    count = math.max(count, parameterCount)
+    if count <= 0 then
+        local maxRegister = -1
+        for _, block in ipairs(blocks or {}) do
+            for _, insnData in ipairs(block.instructions or {}) do
+                local insn = insnData and insnData.insn
+                if insn then
+                    for _, operand in pairs({insn.A, insn.B, insn.C}) do
+                        if type(operand) == "number" and operand >= 0 and operand <= 254 and operand % 1 == 0 then
+                            maxRegister = math.max(maxRegister, operand)
+                        end
+                    end
+                end
+            end
+        end
+        count = math.max(parameterCount, maxRegister + 1)
+    end
+    return math.max(0, math.min(255, count))
+end
+
 local function buildParamList(childProto, decoded)
-	local params = {}
-	local paramCount = childProto.parameterCount or 0
-	for i = 0, paramCount - 1 do
-		local name = getDebugNameForReg(childProto, i, 0)
-		local paramName = name or ("p" .. tostring(i + 1))
-		params[#params + 1] = paramName
-	end
-	if childProto.isVararg then
-		params[#params + 1] = "..."
-	end
-	return table_concat(params, ", ")
+    local params = getStableParameterNames(childProto)
+    if childProto and childProto.isVararg then
+        params[#params + 1] = "..."
+    end
+    return table_concat(params, ", ")
 end
 local decompileProtoBody
 local function structureBlock(block, blocks, idom, frontier, backEdges, visited, indent, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
@@ -1643,6 +1681,15 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		pendingSelfCalls = pendingSelfCalls or {}
 		local regValues = {}
 		local regContents = {}
+        if Config.conservativeRegisters then
+            local registerCount = tonumber(proto and proto._veloxRegisterCount) or 0
+            for registerIndex = 0, registerCount - 1 do
+                regValues[registerIndex] = true
+                local stableName = regNames[registerIndex] or ("r" .. tostring(registerIndex))
+                regNames[registerIndex] = stableName
+                regValues[stableName] = true
+            end
+        end
 		if visited[block] then
 			return ""
 		end
@@ -1660,6 +1707,13 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			end
 			return "__VELOX_INVALID_REGISTER"
 		end
+        if Config.conservativeRegisters then
+            local stableName = regNames[r] or ("r" .. tostring(r))
+            regNames[r] = stableName
+            regValues[r] = true
+            regValues[stableName] = true
+            return stableName
+        end
 		if regValues[r] and type(regValues[r]) == "string" then
 			return regValues[r]
 		end
@@ -3960,55 +4014,62 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     if #blocks == 0 then
         return "-- buildCFGFromProto returned 0 blocks"
     end
-    blocks = filterTrivialInstructions(blocks)
-    local phiNodes
-    local ssaVariables
-    local ok2
-    ok2, blocks, phiNodes, ssaVariables = pcall(buildSSA, blocks, proto)
-    if not ok2 then
-        return "-- Failed to build SSA: " .. tostring(blocks)
+    if not Config.conservativeRegisters then
+        blocks = filterTrivialInstructions(blocks)
     end
-    if not blocks then
-        return "-- buildSSA returned nil"
-    end
-    local ssaTrackedValues = {}
-    for _, block in ipairs(blocks) do
-        for _, insnData in ipairs(block.instructions) do
-            if insnData.trackedValue then
-                ssaTrackedValues[insnData.ssaReg or insnData.insn.A] = insnData.trackedValue
-            end
+    local phiNodes = {}
+    local ssaVariables = nil
+    if not Config.conservativeRegisters then
+        local ok2
+        local buildOk
+        buildOk, blocks, phiNodes, ssaVariables = pcall(buildSSA, blocks, proto)
+        if not buildOk then
+            return "-- Failed to build SSA: " .. tostring(blocks)
+        end
+        if not blocks then
+            return "-- buildSSA returned nil"
         end
     end
-    blocks = applyPatternMatching(blocks, decoded.strings, proto.constants)
-    blocks = utilizeDebugInfo(blocks, proto)
-    blocks = enhanceTypeInference(blocks, proto, proto.constants)
-
-    for _, block in ipairs(blocks) do
-        for _, insnData in ipairs(block.instructions) do
-            if insnData.insn.name == "METHODCALL" then
-                if insnData.serviceName and isValidIdentifier(insnData.serviceName) then
-                    local ssaReg = insnData.ssaReg or insnData.insn.A
-                    ssaTrackedValues[ssaReg] = insnData.serviceName
-                elseif insnData.childName and isValidIdentifier(insnData.childName) then
-                    local ssaReg = insnData.ssaReg or insnData.insn.A
-                    ssaTrackedValues[ssaReg] = insnData.childName
+    local ssaTrackedValues = {}
+    if not Config.conservativeRegisters then
+        for _, block in ipairs(blocks) do
+            for _, insnData in ipairs(block.instructions) do
+                if insnData.trackedValue then
+                    ssaTrackedValues[insnData.ssaReg or insnData.insn.A] = insnData.trackedValue
                 end
             end
         end
+        blocks = applyPatternMatching(blocks, decoded.strings, proto.constants)
+        blocks = utilizeDebugInfo(blocks, proto)
+        blocks = enhanceTypeInference(blocks, proto, proto.constants)
+
+        for _, block in ipairs(blocks) do
+            for _, insnData in ipairs(block.instructions) do
+                if insnData.insn.name == "METHODCALL" then
+                    if insnData.serviceName and isValidIdentifier(insnData.serviceName) then
+                        local ssaReg = insnData.ssaReg or insnData.insn.A
+                        ssaTrackedValues[ssaReg] = insnData.serviceName
+                    elseif insnData.childName and isValidIdentifier(insnData.childName) then
+                        local ssaReg = insnData.ssaReg or insnData.insn.A
+                        ssaTrackedValues[ssaReg] = insnData.childName
+                    end
+                end
+            end
+        end
+        blocks = ssaCopyPropagation(blocks)
+        blocks = ssaDeadCodeElimination(blocks, phiNodes)
+        blocks = simplifyBooleanTernaries(blocks)
+        blocks = simplifyAndChains(blocks)
+        blocks = improveLoopPatterns(blocks)
+        blocks = detectCompilerOptimizations(blocks)
+        blocks = detectSwitchStatements(blocks)
+        blocks = detectConcatChains(blocks)
+        blocks = simplifyNestedIfConditions(blocks)
+        blocks = simplifyFunctionAssignments(blocks)
+        blocks = removeEmptyIfBodies(blocks)
+        blocks = removeRedundantLocals(blocks)
+        blocks = collapseMultiReturns(blocks)
     end
-    blocks = ssaCopyPropagation(blocks)
-    blocks = ssaDeadCodeElimination(blocks, phiNodes)
-    blocks = simplifyBooleanTernaries(blocks)
-    blocks = simplifyAndChains(blocks)
-    blocks = improveLoopPatterns(blocks)
-    blocks = detectCompilerOptimizations(blocks)
-    blocks = detectSwitchStatements(blocks)
-    blocks = detectConcatChains(blocks)
-    blocks = simplifyNestedIfConditions(blocks)
-    blocks = simplifyFunctionAssignments(blocks)
-    blocks = removeEmptyIfBodies(blocks)
-    blocks = removeRedundantLocals(blocks)
-    blocks = collapseMultiReturns(blocks)
     local dominators, reachable = computeDominators(blocks)
     if proto then
         proto.cfgWarnings = proto.cfgWarnings or {}
@@ -4025,6 +4086,14 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     local regValues = {}
     local regNames = {}
     regNames._usedNames = {}
+    local registerCount = getRegisterCount(proto, blocks)
+    proto._veloxRegisterCount = registerCount
+    local parameterNames = getStableParameterNames(proto)
+    for registerIndex = 0, registerCount - 1 do
+        local stableName = parameterNames[registerIndex + 1] or ("r" .. tostring(registerIndex))
+        regNames[registerIndex] = stableName
+        regNames._usedNames[stableName] = true
+    end
 
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
@@ -4040,16 +4109,18 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
             end
         end
     end
-    for i = 0, (proto.parameterCount or 1) - 1 do
-        regValues[i] = true
-        if not regNames[i] then
-            regNames[i] = getDebugNameForReg(proto, i, 0) or ("p" .. tostring(i + 1))
+    if not Config.conservativeRegisters then
+        for i = 0, (proto.parameterCount or 1) - 1 do
+            regValues[i] = true
+            if not regNames[i] then
+                regNames[i] = getDebugNameForReg(proto, i, 0) or ("p" .. tostring(i + 1))
+            end
+            regNames._usedNames[regNames[i]] = true
         end
-        regNames._usedNames[regNames[i]] = true
     end
 
     local ssaDeclarations = {}
-    if ssaVariables then
+    if not Config.conservativeRegisters and ssaVariables then
         for varKey, var in pairs(ssaVariables) do
             if var.name and var.name:match("^r%d+_%d+$") then
                 if not regValues[var.name] then
@@ -4061,7 +4132,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         end
     end
 
-    if proto.parameterCount == 0 then
+    if not Config.conservativeRegisters and proto.parameterCount == 0 then
         for i = 0, 255 do
             if not regNames[i] then
                 regNames[i] = "r" .. tostring(i)
@@ -4100,11 +4171,23 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         return "-- structureBlock returned empty string"
     end
 
+    if Config.conservativeRegisters then
+        local declarations = {}
+        local parameterCount = tonumber(proto.parameterCount) or 0
+        for registerIndex = parameterCount, registerCount - 1 do
+            declarations[#declarations + 1] = regNames[registerIndex]
+        end
+        if #declarations > 0 then
+            local indentStr = string_rep("  ", indent)
+            result = indentStr .. "local " .. table_concat(declarations, ", ") .. "\n" .. result
+        end
+    end
+
     -- Do not auto-insert missing "end" tokens. That can hide CFG errors and
     -- make an incomplete reconstruction look like valid source. The scanner
     -- classifies syntax-invalid or placeholder-filled output as PARTIAL.
 
-    if #ssaDeclarations > 0 then
+    if not Config.conservativeRegisters and #ssaDeclarations > 0 then
         local indentStr = string_rep("  ", indent)
         local declLines = {}
         for _, varName in ipairs(ssaDeclarations) do
@@ -4371,6 +4454,13 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if not isValidRegisterOperand(r) then
 			return noteInvalidRegister(r)
 		end
+        if Config.conservativeRegisters then
+            local stableName = regNames[r] or ("r" .. tostring(r))
+            regNames[r] = stableName
+            regValues[r] = true
+            regValues[stableName] = true
+            return stableName
+        end
 
 		if insnData and insnData.variable and insnData.variable.register == r and insnData.variable.ssaVersion == ssaVersion then
 			return insnData.variable.name
@@ -4474,6 +4564,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if not isValidRegisterOperand(r) then
 			return noteInvalidRegister(r)
 		end
+        if Config.conservativeRegisters then
+            return getReg(r, ssaVersion)
+        end
 		if ssaVariables and ssaVersion then
 			local varKey = r .. "_" .. ssaVersion
 			if ssaVariables[varKey] then
@@ -4591,9 +4684,6 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if insnData.consumedByInlining then
 			return nil
 		end
-		if insnData.useCount == 1 then
-			return nil
-		end
 		local val = (B ~= 0) and "true" or "false"
 		updateRegContent(A, val)
 		if regValues[A] then
@@ -4604,9 +4694,6 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if insnData.consumedByInlining then
 			return nil
 		end
-		if insnData.useCount == 1 then
-			return nil
-		end
 		updateRegContent(A, tostring(D))
 		if regValues[A] then
 			return declRegNew(A) .. tostring(D)
@@ -4614,9 +4701,6 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return declReg(A) .. tostring(D)
 	elseif n == "LOADK" then
 		if insnData.consumedByInlining then
-			return nil
-		end
-		if insnData.useCount == 1 then
 			return nil
 		end
 		local constEntry = proto.constants and proto.constants[D + 1]
@@ -4816,7 +4900,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		end
 		updateRegContent(A, expr)
 		local lastField = fields[#fields]
-		if lastField and isValidIdentifier(lastField) then
+		if not Config.conservativeRegisters and lastField and isValidIdentifier(lastField) then
 			local existingName = regNames[A]
 			if existingName and existingName ~= "r" .. tostring(A) and not existingName:match("^r%d+_%d+$") and regValues[existingName] then
 				regNames._shadowCount = regNames._shadowCount or {}
@@ -4865,7 +4949,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local childProto = decoded and decoded.protos and decoded.protos[D + 1]
 		local protoName = childProto and childProto.name or ("function_" .. tostring(D))
 		local existingName = regNames[A]
-		if existingName and existingName ~= "r" .. tostring(A) and not existingName:match("^r%d+_%d+$") then
+		if not Config.conservativeRegisters and existingName and existingName ~= "r" .. tostring(A) and not existingName:match("^r%d+_%d+$") then
 			local baseName = "r" .. tostring(A)
 			local counter = 0
 			local newName = baseName
@@ -4905,12 +4989,12 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			return nil
 		end
 
-		if insnData.serviceName and isValidIdentifier(insnData.serviceName) then
+		if not Config.conservativeRegisters and insnData.serviceName and isValidIdentifier(insnData.serviceName) then
 			local serviceName = insnData.serviceName
 			local existingName = regNames[A]
 			if not existingName or existingName == "r" .. tostring(A) or existingName:match("^r%d+_%d+$") then
 				local obj
-				if insnData.trackedB and type(insnData.trackedB) == "string" then
+				if not Config.conservativeRegisters and insnData.trackedB and type(insnData.trackedB) == "string" then
 					local tracked = insnData.trackedB
 					if not tracked:match("^r%d+$") and not tracked:match("^p%d+$") and not tracked:match("^upval%d+$") then
 						obj = tracked
@@ -4930,12 +5014,12 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			end
 		end
 
-		if insnData.childName and isValidIdentifier(insnData.childName) then
+		if not Config.conservativeRegisters and insnData.childName and isValidIdentifier(insnData.childName) then
 			local childName = insnData.childName
 			local existingName = regNames[A]
 			if not existingName or existingName == "r" .. tostring(A) or existingName:match("^r%d+_%d+$") then
 				local obj
-				if insnData.trackedB and type(insnData.trackedB) == "string" then
+				if not Config.conservativeRegisters and insnData.trackedB and type(insnData.trackedB) == "string" then
 					local tracked = insnData.trackedB
 					if not tracked:match("^r%d+$") and not tracked:match("^p%d+$") and not tracked:match("^upval%d+$") then
 						obj = tracked
@@ -4957,7 +5041,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local argStrs = {}
 		for idx, argReg in ipairs(args) do
 			local argValue = nil
-			if insnData.inlineArgs and insnData.inlineArgs[idx] then
+			if not Config.conservativeRegisters and insnData.inlineArgs and insnData.inlineArgs[idx] then
 				local inlineArg = insnData.inlineArgs[idx]
 				if type(inlineArg) == "table" and inlineArg.value ~= nil and inlineArg.type then
 					if inlineArg.type == "string" then
@@ -5145,7 +5229,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 					argValue = func
 				else
 					local inlinedConst = nil
-					if block and block.instructions then
+					if not Config.conservativeRegisters and block and block.instructions then
 						for _, insnData2 in ipairs(block.instructions) do
 							if insnData2.insn.A == argReg then
 								if insnData2.insn.name == "LOADK" and insnData2.constantValue then
@@ -5413,7 +5497,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local childProto = decoded and decoded.protos and decoded.protos[D + 1]
 		local protoName = childProto and childProto.name or ("function_" .. tostring(D))
 		local existingName = regNames[A]
-		if existingName and existingName ~= "r" .. tostring(A) and not existingName:match("^r%d+_%d+$") then
+		if not Config.conservativeRegisters and existingName and existingName ~= "r" .. tostring(A) and not existingName:match("^r%d+_%d+$") then
 			local baseName = "r" .. tostring(A)
 			local counter = 0
 			local newName = baseName
@@ -6163,7 +6247,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V25.txt",
+    outputFile = "Decompiled_GameScripts_V26.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
@@ -6450,7 +6534,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V25",
+        "VELOX HUB  /  DECOMPILER V26",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7115,6 +7199,8 @@ local function assessDecompiledSource(source)
 		"(not implemented)",
 		"table reference removed",
 		"ssa variable",
+        "__velox_invalid_register",
+        "_upval",
 	}
 	for _, marker in ipairs(knownMarkers) do
 		if lowered:find(marker, 1, true) then
@@ -7591,6 +7677,8 @@ local function startAutoDecompile()
             string.format("-- Non-game / package modules excluded: %d", DecompilerState.nonGameExcluded),
             string.format("-- Uncertain scripts skipped: %d", DecompilerState.uncertainSkipped),
             "--",
+            "-- Source reconstruction mode: " .. (Config.conservativeRegisters and "conservative VM-register slots; source rewrite optimizers disabled" or "optimized source reconstruction"),
+            "-- Syntax validation does not prove semantic equivalence.",
             "-- Excluded Script Summary (path and reason; no source is included)",
             "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
             "-- Filter policy: Game containers allowlisted; runtime player copies require a matching Starter* template.",
@@ -7767,7 +7855,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V25] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V26] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -7795,7 +7883,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V25",
+                        "-- Velox Hub Decompiler V26",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -7847,7 +7935,7 @@ else
         "Ready",
         0,
         0,
-        "V25: paginated large-report viewer; distinct result statuses and diagnostics; game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
+        "V26: conservative VM-register reconstruction; source rewrite optimizers disabled; partial diagnostics retained; paginated report viewer.",
         "READY"
     )
 end
