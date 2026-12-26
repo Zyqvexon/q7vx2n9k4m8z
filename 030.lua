@@ -62,8 +62,11 @@ local LastLaneSwitchAt = 0
 local LastFakeAt = 0
 local LastOpponentPosition
 local LastOpponentSampleAt = 0
+local LastOpponentReference
 local LastOpponentVelocity = Vector3.zero
 local LastOpponentAcceleration = Vector3.zero
+local LastBasketballErrorAt = 0
+local ActionTapTokens = {}
 local StepbackShotPending = false
 local StepbackShotAt = 0
 local DriveBurstUntil = 0
@@ -827,12 +830,8 @@ local function ClampCourtTarget(State, Target, Margin)
 end
 
 local function GetWorldPosition(Object, Origin)
-    if not Object then
+    if Object == nil then
         return nil
-    end
-
-    if typeof(Object) == "Instance" then
-        return GetObjectPosition(Object)
     end
 
     if typeof(Object) == "Vector3" then
@@ -843,14 +842,27 @@ local function GetWorldPosition(Object, Origin)
         return Object
     end
 
+    if typeof(Object) == "Instance" then
+        return GetObjectPosition(Object)
+    end
+
+    if typeof(Object) == "CFrame" then
+        return Object.Position
+    end
+
     if type(Object) ~= "table" then
         return GetObjectPosition(Object)
     end
 
     local Root = Object.root or Object.Root
-
-    if Root and typeof(Root) == "Instance" and Root:IsA("BasePart") then
-        return Root.Position
+    if Root ~= nil then
+        local RootPosition = GetObjectPosition(Root)
+        if RootPosition then
+            if typeof(Root) == "Vector3" and Origin and RootPosition.Magnitude < 100 then
+                return Origin + RootPosition
+            end
+            return RootPosition
+        end
     end
 
     local Position = Object.pos
@@ -858,30 +870,44 @@ local function GetWorldPosition(Object, Origin)
         or Object.position
         or Object.Pos
 
-    if typeof(Position) == "Vector3" then
-        if Origin and Position.Magnitude < 100 then
-            return Origin + Position
+    local ResolvedPosition = GetObjectPosition(Position)
+    if ResolvedPosition then
+        if typeof(Position) == "Vector3" and Origin and ResolvedPosition.Magnitude < 100 then
+            return Origin + ResolvedPosition
         end
-
-        return Position
+        return ResolvedPosition
     end
 
     return nil
 end
 
 local function GetOpponent(State)
+    local Origin = GetCourtOrigin(State)
+    local Fallback
+
     for _, Name in ipairs({"bot", "him", "opponent", "enemy"}) do
         local Candidate = State and State[Name]
 
         if type(Candidate) == "table" then
-            return Candidate
+            Fallback = Fallback or Candidate
+            if GetWorldPosition(Candidate, Origin) then
+                return Candidate
+            end
         end
     end
 
-    return nil
+    return Fallback
 end
 
 local function GetOpponentVelocity(Opponent, OpponentPosition, Now)
+    if Opponent ~= LastOpponentReference then
+        LastOpponentReference = Opponent
+        LastOpponentPosition = nil
+        LastOpponentSampleAt = 0
+        LastOpponentVelocity = Vector3.zero
+        LastOpponentAcceleration = Vector3.zero
+    end
+
     if not OpponentPosition then
         LastOpponentPosition = nil
         LastOpponentSampleAt = 0
@@ -1012,8 +1038,9 @@ local function GetHoopPosition(State)
     local Now = os.clock()
     local CacheValid = CachedHoopPosition
         and (CachedHoopPosition - Root.Position).Magnitude < 300
+    local RescanInterval = CacheValid and 4.0 or 2.5
 
-    if Now - LastHoopScanAt < (CacheValid and 1.0 or 2.5) then
+    if Now - LastHoopScanAt < RescanInterval then
         return CacheValid and CachedHoopPosition or nil
     end
 
@@ -1250,9 +1277,21 @@ local function SetBasketballAction(HUD, Action, Down, Mode)
 end
 
 local function TapBasketballAction(HUD, Action, Mode, Duration)
+    local Token = (ActionTapTokens[Action] or 0) + 1
+    ActionTapTokens[Action] = Token
     SetBasketballAction(HUD, Action, true, Mode)
-    task.wait(Duration or 0.12)
-    SetBasketballAction(HUD, Action, false, Mode)
+
+    task.delay(math.max(0.04, tonumber(Duration) or 0.12), function()
+        if ActionTapTokens[Action] ~= Token then
+            return
+        end
+
+        ActionTapTokens[Action] = Token + 1
+
+        if HUD and type(HUD.Act) == "function" then
+            pcall(HUD.Act, Action, false)
+        end
+    end)
 end
 
 local KeyCodes = {
@@ -1329,6 +1368,7 @@ Player.CharacterRemoving:Connect(function()
     LastMoveProgress = 0
     LastOpponentPosition = nil
     LastOpponentSampleAt = 0
+    LastOpponentReference = nil
     LastOpponentVelocity = Vector3.zero
     LastOpponentAcceleration = Vector3.zero
     CachedMeterOuter = nil
@@ -1344,6 +1384,7 @@ Player.CharacterAdded:Connect(function()
     LastMoveProgress = 0
     LastOpponentPosition = nil
     LastOpponentSampleAt = 0
+    LastOpponentReference = nil
     LastOpponentVelocity = Vector3.zero
     LastOpponentAcceleration = Vector3.zero
     CachedHoopPosition = nil
@@ -1460,7 +1501,7 @@ local function FindShotMeter(HUD)
         return CachedMeterOuter, CachedMeterInner, CachedMeterGreen, CachedMeterFill
     end
 
-    if os.clock() - LastMeterScanAt < 0.25 then
+    if os.clock() - LastMeterScanAt < 0.5 then
         return nil, nil, nil, nil
     end
     LastMeterScanAt = os.clock()
@@ -1472,14 +1513,23 @@ local function FindShotMeter(HUD)
 
     local Roots = {}
     local function AddRoot(Root)
-        if Root then
-            for _, Existing in ipairs(Roots) do
-                if Existing == Root then
-                    return
-                end
-            end
-            table.insert(Roots, Root)
+        if not Root then
+            return
         end
+
+        for _, Existing in ipairs(Roots) do
+            if Existing == Root or Root:IsDescendantOf(Existing) then
+                return
+            end
+        end
+
+        for Index = #Roots, 1, -1 do
+            if Roots[Index]:IsDescendantOf(Root) then
+                table.remove(Roots, Index)
+            end
+        end
+
+        table.insert(Roots, Root)
     end
 
     AddRoot(PlayerGui)
@@ -1950,10 +2000,31 @@ local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root,
         end
 
         local RootPart = Opponent.root or Opponent.Root
-        if typeof(RootPart) == "Instance" and RootPart:IsA("BasePart") then
-            Facing = Horizontal(RootPart.CFrame)
+        if typeof(RootPart) == "CFrame" then
+            Facing = Horizontal(RootPart)
             if Facing then
                 return Facing
+            end
+        elseif typeof(RootPart) == "Instance" then
+            if RootPart:IsA("BasePart") then
+                Facing = Horizontal(RootPart.CFrame)
+                if Facing then
+                    return Facing
+                end
+            elseif RootPart:IsA("Model") then
+                local ModelRoot = RootPart:FindFirstChild("HumanoidRootPart", true)
+                    or RootPart.PrimaryPart
+                if ModelRoot and ModelRoot:IsA("BasePart") then
+                    Facing = Horizontal(ModelRoot.CFrame)
+                    if Facing then
+                        return Facing
+                    end
+                end
+
+                Facing = Horizontal(RootPart:GetPivot())
+                if Facing then
+                    return Facing
+                end
             end
         end
 
@@ -2067,6 +2138,7 @@ local function RunBasketballStep(HUD, State, Match)
     local OpponentHasBall = Opponent and Opponent.baller and Opponent.baller.HasBall == true
     local Possession = GetBallPossession(State, Me, Opponent)
     local OpponentAirborne = IsBallerAirborne(Opponent and Opponent.baller)
+    local MeAirborne = IsBallerAirborne(Me.baller)
     local OpponentShooting = CurrentShot ~= nil and CurrentShot.who == 2
     local OpponentAttackInAir = OpponentAirborne
         and not MeHasBall
@@ -2095,6 +2167,13 @@ local function RunBasketballStep(HUD, State, Match)
         and tonumber(Opponent.stunUntil) > tonumber(State.t) + 0.03
 
     if State.phase ~= "live" then
+        PreviousPossession = 0
+        StepbackShotPending = false
+        LastOpponentPosition = nil
+        LastOpponentSampleAt = 0
+        LastOpponentReference = nil
+        LastOpponentVelocity = Vector3.zero
+        LastOpponentAcceleration = Vector3.zero
         StopBasketballMovement(HUD, State)
         return
     end
@@ -2116,14 +2195,25 @@ local function RunBasketballStep(HUD, State, Match)
         and Possession == 0
         and type(BallState) == "table"
         and BallState.Live == true
-    local FollowOpponentPriority = not ExplicitLoose
-        and not MeHasBall
-        and OpponentPosition ~= nil
-        and (Possession == 2 or Possession == 0 or OpponentAirborne or OpponentShooting)
+    if Possession == 1 and PreviousPossession ~= 1 then
+        if PreviousPossession == 0 then
+            AttackLaneIndex = 2
+        else
+            AttackLaneIndex = (AttackLaneIndex % #AttackLaneOffsets) + 1
+        end
+        LastLaneSwitchAt = Now
+        DriveBurstUntil = Now + 0.42
+        StepbackShotPending = false
+    end
+    PreviousPossession = Possession
+
+    if Possession ~= 1 then
+        StepbackShotPending = false
+    end
+
     local BallFree = not MeHasBall
         and not OpponentHasBall
         and not CurrentShot
-        and not FollowOpponentPriority
         and (ExplicitLoose or ConfirmedUnheldBall)
 
     if BallFree then
@@ -2139,18 +2229,6 @@ local function RunBasketballStep(HUD, State, Match)
             return
         end
     end
-
-    if Possession == 1 and PreviousPossession ~= 1 then
-        if PreviousPossession == 0 then
-            AttackLaneIndex = 2
-        else
-            AttackLaneIndex = (AttackLaneIndex % #AttackLaneOffsets) + 1
-        end
-        LastLaneSwitchAt = Now
-        DriveBurstUntil = Now + 0.42
-        StepbackShotPending = false
-    end
-    PreviousPossession = Possession
 
     if CurrentShot and CurrentShot.who == 1 then
         StopBasketballMovement(HUD, State)
@@ -2248,7 +2326,7 @@ local function RunBasketballStep(HUD, State, Match)
             if not OpponentStunned and OpponentDistance <= 4.6
                 and Now - LastFakeAt > 2.1
                 and ShotClock > 3.0
-                and not IsBallerAirborne(Me.baller)
+                and not MeAirborne
             then
                 LastFakeAt = Now
                 TapBasketballAction(HUD, "Fake", "Offense", 0.15)
@@ -2406,7 +2484,7 @@ local function RunBasketballStep(HUD, State, Match)
             if OpponentDistance <= BlockReach + 2.3
                 and OpponentHoopDistance <= 14.0
                 and Now - LastBlockAt > 0.38
-                and not IsBallerAirborne(Me.baller)
+                and not MeAirborne
             then
                 LastBlockAt = Now
                 TapBasketballAction(HUD, "Block", "Defense", 0.18)
@@ -2426,7 +2504,7 @@ local function RunBasketballStep(HUD, State, Match)
                 and Progress ~= nil
                 and Progress > 0.12
                 and OpponentDistance <= BlockReach + 1.8 + math.max(0, TimeToGreen) * 5
-                and not IsBallerAirborne(Me.baller)
+                and not MeAirborne
 
             if BlockWindow and Now - LastBlockAt > 0.44 then
                 LastBlockAt = Now
@@ -2447,7 +2525,7 @@ local function RunBasketballStep(HUD, State, Match)
             and OpponentDistance <= StealRange
             and not CurrentShot
             and not OpponentAirborne
-            and not IsBallerAirborne(Me.baller)
+            and not MeAirborne
 
         if CanSteal and Now >= NextStealAt and Now - LastStealAt > StealCooldown then
             LastStealAt = Now
@@ -2459,7 +2537,7 @@ local function RunBasketballStep(HUD, State, Match)
         if OpponentHoopDistance <= 12.0
             and OpponentDistance <= BlockReach + 1.0
             and OpponentAirborne
-            and not IsBallerAirborne(Me.baller)
+            and not MeAirborne
             and Now - LastEarlyBlockAt > 0.52
         then
             LastEarlyBlockAt = Now
@@ -2511,6 +2589,7 @@ local function ReleaseBasketballActions(HUD)
         "Dunk",
         "Sprint"
     }) do
+        ActionTapTokens[Action] = (ActionTapTokens[Action] or 0) + 1
         SetBasketballAction(HUD, Action, false, "Offense")
     end
 
@@ -2521,6 +2600,7 @@ local function ReleaseBasketballActions(HUD)
         "Block",
         "Sprint"
     }) do
+        ActionTapTokens[Action] = (ActionTapTokens[Action] or 0) + 1
         SetBasketballAction(HUD, Action, false, "Defense")
     end
 
@@ -2565,10 +2645,22 @@ local function StartBasketballWorker()
 
                     if not StepSuccess then
                         ReleaseBasketballActions(HUD)
-                        Notify("Basketball Error", tostring(StepError))
-                        task.wait(0.5)
+
+                        if os.clock() - LastBasketballErrorAt >= 8 then
+                            LastBasketballErrorAt = os.clock()
+                            Notify("Basketball Error", tostring(StepError))
+                        end
+
+                        task.wait(0.25)
                     end
                 else
+                    PreviousPossession = 0
+                    StepbackShotPending = false
+                    LastOpponentPosition = nil
+                    LastOpponentSampleAt = 0
+                    LastOpponentReference = nil
+                    LastOpponentVelocity = Vector3.zero
+                    LastOpponentAcceleration = Vector3.zero
                     StopBasketballMovement(HUD, State)
                     task.wait(0.1)
                 end
@@ -2595,6 +2687,7 @@ local function StartBasketballWorker()
         LastFakeAt = 0
         LastOpponentPosition = nil
         LastOpponentSampleAt = 0
+        LastOpponentReference = nil
         LastOpponentVelocity = Vector3.zero
         LastOpponentAcceleration = Vector3.zero
         StepbackShotPending = false
