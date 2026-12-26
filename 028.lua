@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V21 | Game-specific script filtering update
+-- Velox Hub Decompiler V23 | Game-specific script filtering update
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,11 +6039,12 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V21.txt",
+    outputFile = "Decompiled_GameScripts_V22.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
     progressUpdateEvery = 5,
+    maxExcludedDetails = 300,
     autoStart = true,
 }
 
@@ -6057,11 +6058,15 @@ local DecompilerState = {
     localScripts = 0,
     moduleScripts = 0,
     filteredScripts = 0,
+    systemExcluded = 0,
+    nonGameExcluded = 0,
+    uncertainSkipped = 0,
     exported = 0,
     partials = 0,
     duplicates = 0,
     failures = 0,
     activity = "Ready to scan game-specific scripts.",
+    lastOutput = nil,
 }
 
 local DecompilerUI = {}
@@ -6117,12 +6122,38 @@ local function uiCorner(parent, radius)
     })
 end
 
+local UIColors = {
+    black = Color3.fromRGB(0, 0, 0),
+    nearBlack = Color3.fromRGB(10, 10, 10),
+    charcoal = Color3.fromRGB(21, 21, 21),
+    gray = Color3.fromRGB(128, 128, 128),
+    lightGray = Color3.fromRGB(192, 192, 192),
+    white = Color3.fromRGB(255, 255, 255),
+}
+
+local TweenService = game:GetService("TweenService")
+
+local function uiTween(instance, duration, properties, reverses)
+    local ok, tween = pcall(function()
+        return TweenService:Create(
+            instance,
+            TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 0, reverses == true),
+            properties
+        )
+    end)
+    if ok and tween then
+        tween:Play()
+        return tween
+    end
+    return nil
+end
+
 local function uiLabel(parent, text, size, position, dimensions, color, font)
     return uiCreate("TextLabel", parent, {
         BackgroundTransparency = 1,
         Text = text,
         TextSize = size,
-        TextColor3 = color or Color3.fromRGB(225, 230, 245),
+        TextColor3 = color or UIColors.lightGray,
         Font = font or Enum.Font.Gotham,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Center,
@@ -6132,19 +6163,33 @@ local function uiLabel(parent, text, size, position, dimensions, color, font)
     })
 end
 
-local function uiButton(parent, text, position, dimensions, color)
+local function uiButton(parent, text, position, dimensions)
     local button = uiCreate("TextButton", parent, {
         Text = text,
         TextSize = 11,
-        TextColor3 = Color3.fromRGB(245, 247, 255),
+        TextColor3 = UIColors.white,
         Font = Enum.Font.GothamBold,
-        BackgroundColor3 = color,
+        BackgroundColor3 = UIColors.charcoal,
         BorderSizePixel = 0,
         Position = position,
         Size = dimensions,
-        AutoButtonColor = true,
+        AutoButtonColor = false,
     })
     uiCorner(button, 7)
+    uiCreate("UIStroke", button, {
+        Color = UIColors.gray,
+        Transparency = 0.35,
+        Thickness = 1,
+    })
+    button.MouseEnter:Connect(function()
+        uiTween(button, 0.10, {BackgroundColor3 = UIColors.gray})
+    end)
+    button.MouseLeave:Connect(function()
+        uiTween(button, 0.12, {BackgroundColor3 = UIColors.charcoal})
+    end)
+    button.Activated:Connect(function()
+        uiTween(button, 0.08, {BackgroundColor3 = UIColors.gray}, true)
+    end)
     return button
 end
 
@@ -6181,14 +6226,20 @@ local function updateDecompilerGui(phase, current, total, message, state)
             return
         end
 
-        DecompilerUI.status.Text = "● " .. tostring(state or (DecompilerState.running and "SCANNING" or "READY"))
+        local label = state or (DecompilerState.running and "SCANNING" or "READY")
+        DecompilerUI.status.Text = "● " .. tostring(label)
         DecompilerUI.progressText.Text = string.format(
             "%s  %d / %d",
             tostring(phase or "Working"),
             DecompilerState.current,
             DecompilerState.total
         )
-        DecompilerUI.barFill.Size = UDim2.new(ratio, 0, 1, 0)
+        if DecompilerUI.barTween then
+            pcall(function() DecompilerUI.barTween:Cancel() end)
+        end
+        DecompilerUI.barTween = uiTween(DecompilerUI.barFill, 0.14, {
+            Size = UDim2.new(ratio, 0, 1, 0),
+        })
         DecompilerUI.phase.Text = "Phase: " .. tostring(phase or "Idle")
         DecompilerUI.scriptsValue.Text = string.format(
             "%d  (%d Local / %d Module)",
@@ -6198,25 +6249,31 @@ local function updateDecompilerGui(phase, current, total, message, state)
         )
         DecompilerUI.exportedValue.Text = tostring(DecompilerState.exported)
         DecompilerUI.duplicatesValue.Text = tostring(DecompilerState.duplicates)
-        DecompilerUI.errorsValue.Text = tostring(DecompilerState.failures)
+        DecompilerUI.errorsValue.Text = tostring(DecompilerState.failures + DecompilerState.partials)
+        DecompilerUI.filterSummary.Text = string.format(
+            "Excluded: system %d  |  non-game %d  |  uncertain %d",
+            DecompilerState.systemExcluded,
+            DecompilerState.nonGameExcluded,
+            DecompilerState.uncertainSkipped
+        )
         DecompilerUI.activity.Text = DecompilerState.activity
-
-        local label = state or (DecompilerState.running and "SCANNING" or "READY")
-        if label == "ERROR" then
-            DecompilerUI.status.TextColor3 = Color3.fromRGB(255, 135, 135)
-        elseif label == "COMPLETE" then
-            DecompilerUI.status.TextColor3 = Color3.fromRGB(120, 215, 160)
-        elseif label == "CANCELLED" or label == "STOPPING" then
-            DecompilerUI.status.TextColor3 = Color3.fromRGB(255, 190, 120)
-        else
-            DecompilerUI.status.TextColor3 = Color3.fromRGB(120, 205, 156)
-        end
+        DecompilerUI.status.TextColor3 = UIColors.white
     end)
 end
 
 local function buildDecompilerGui()
     if DecompilerUI.gui and DecompilerUI.gui.Parent then
         return true
+    end
+
+    for _, connection in ipairs(DecompilerUI.connections or {}) do
+        pcall(function() connection:Disconnect() end)
+    end
+    DecompilerUI.connections = {}
+    local function connect(signal, callback)
+        local connection = signal:Connect(callback)
+        DecompilerUI.connections[#DecompilerUI.connections + 1] = connection
+        return connection
     end
 
     local parent = getGuiParent()
@@ -6235,153 +6292,203 @@ local function buildDecompilerGui()
 
     local panel = uiCreate("Frame", gui, {
         Name = "Panel",
-        Position = UDim2.new(0, 10, 0, 85),
-        Size = UDim2.fromOffset(340, 340),
-        BackgroundColor3 = Color3.fromRGB(18, 22, 33),
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.new(0.5, 0, 0.08, 0),
+        Size = UDim2.new(0.94, 0, 0.72, 0),
+        BackgroundColor3 = UIColors.black,
         BorderSizePixel = 0,
         Active = true,
+        ClipsDescendants = true,
     })
     uiCorner(panel, 12)
+    uiCreate("UISizeConstraint", panel, {
+        MinSize = Vector2.new(260, 0),
+        MaxSize = Vector2.new(440, 420),
+    })
     uiCreate("UIStroke", panel, {
-        Color = Color3.fromRGB(76, 91, 130),
+        Color = UIColors.gray,
         Transparency = 0.25,
         Thickness = 1,
     })
 
     local header = uiCreate("Frame", panel, {
         Name = "Header",
-        Size = UDim2.new(1, 0, 0, 40),
-        BackgroundColor3 = Color3.fromRGB(29, 36, 54),
+        Size = UDim2.new(1, 0, 0, 42),
+        BackgroundColor3 = UIColors.nearBlack,
         BorderSizePixel = 0,
         Active = true,
     })
-    uiCorner(header, 12)
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V21",
+        "VELOX HUB  /  DECOMPILER V22",
         13,
         UDim2.fromOffset(12, 0),
-        UDim2.new(1, -80, 1, 0),
-        Color3.fromRGB(240, 243, 255),
+        UDim2.new(1, -64, 1, 0),
+        UIColors.white,
         Enum.Font.GothamBold
     )
 
     local minimize = uiButton(
         header,
         "—",
-        UDim2.new(1, -34, 0, 8),
-        UDim2.fromOffset(25, 24),
-        Color3.fromRGB(60, 70, 94)
+        UDim2.new(1, -36, 0, 8),
+        UDim2.fromOffset(26, 25)
     )
 
     local content = uiCreate("Frame", panel, {
         Name = "Content",
-        Position = UDim2.fromOffset(0, 42),
-        Size = UDim2.new(1, 0, 1, -42),
+        Position = UDim2.fromOffset(0, 44),
+        Size = UDim2.new(1, 0, 1, -44),
         BackgroundTransparency = 1,
     })
 
+    local dashboard = uiCreate("Frame", content, {
+        Name = "Dashboard",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+    })
     local status = uiLabel(
-        content, "● READY", 11,
-        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 20),
-        Color3.fromRGB(120, 205, 156), Enum.Font.GothamBold
+        dashboard, "● READY", 11,
+        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 18),
+        UIColors.white, Enum.Font.GothamBold
     )
     local progressText = uiLabel(
-        content, "Waiting to scan", 11,
-        UDim2.fromOffset(12, 23), UDim2.new(1, -24, 0, 20),
-        Color3.fromRGB(205, 212, 228)
+        dashboard, "Waiting to scan", 11,
+        UDim2.fromOffset(12, 20), UDim2.new(1, -24, 0, 18),
+        UIColors.lightGray
     )
 
-    local barBack = uiCreate("Frame", content, {
-        Position = UDim2.fromOffset(12, 47),
-        Size = UDim2.new(1, -24, 0, 9),
-        BackgroundColor3 = Color3.fromRGB(43, 50, 68),
+    local barBack = uiCreate("Frame", dashboard, {
+        Position = UDim2.fromOffset(12, 42),
+        Size = UDim2.new(1, -24, 0, 8),
+        BackgroundColor3 = UIColors.charcoal,
         BorderSizePixel = 0,
     })
-    uiCorner(barBack, 6)
+    uiCorner(barBack, 5)
     local barFill = uiCreate("Frame", barBack, {
         Size = UDim2.new(0, 0, 1, 0),
-        BackgroundColor3 = Color3.fromRGB(117, 93, 214),
+        BackgroundColor3 = UIColors.white,
         BorderSizePixel = 0,
     })
-    uiCorner(barFill, 6)
+    uiCorner(barFill, 5)
 
     local phase = uiLabel(
-        content, "Phase: Idle", 10,
-        UDim2.fromOffset(12, 60), UDim2.new(1, -24, 0, 19),
-        Color3.fromRGB(160, 172, 198)
+        dashboard, "Phase: Idle", 10,
+        UDim2.fromOffset(12, 54), UDim2.new(1, -24, 0, 18),
+        UIColors.gray
     )
 
-    local function statCard(name, x, y, accent, initial)
-        local card = uiCreate("Frame", content, {
-            Position = UDim2.fromOffset(x, y),
-            Size = UDim2.fromOffset(152, 48),
-            BackgroundColor3 = Color3.fromRGB(29, 35, 50),
+    local function statCard(name, xPosition, yPosition, initial)
+        local card = uiCreate("Frame", dashboard, {
+            Position = UDim2.new(xPosition, xPosition == 0 and 12 or 6, 0, yPosition),
+            Size = UDim2.new(0.5, -18, 0, 46),
+            BackgroundColor3 = UIColors.nearBlack,
             BorderSizePixel = 0,
         })
         uiCorner(card, 8)
+        uiCreate("UIStroke", card, {
+            Color = UIColors.gray,
+            Transparency = 0.65,
+            Thickness = 1,
+        })
         uiLabel(
             card, name, 9,
-            UDim2.fromOffset(9, 3), UDim2.new(1, -18, 0, 16),
-            Color3.fromRGB(157, 169, 195), Enum.Font.Gotham
+            UDim2.fromOffset(9, 3), UDim2.new(1, -18, 0, 15),
+            UIColors.gray, Enum.Font.Gotham
         )
         return uiLabel(
             card, initial or "0", 15,
-            UDim2.fromOffset(9, 18), UDim2.new(1, -18, 0, 25),
-            accent, Enum.Font.GothamBold
+            UDim2.fromOffset(9, 18), UDim2.new(1, -18, 0, 23),
+            UIColors.white, Enum.Font.GothamBold
         )
     end
 
-    local scriptsValue = statCard(
-        "SCRIPTS FOUND", 12, 85, Color3.fromRGB(184, 169, 255), "0"
-    )
-    local exportedValue = statCard(
-        "SOURCES EXPORTED", 176, 85, Color3.fromRGB(125, 205, 165), "0"
-    )
-    local duplicatesValue = statCard(
-        "DUPLICATES SKIPPED", 12, 140, Color3.fromRGB(125, 205, 165), "0"
-    )
-    local errorsValue = statCard(
-        "DECOMPILATION ERRORS", 176, 140, Color3.fromRGB(255, 151, 151), "0"
-    )
+    local scriptsValue = statCard("GAME SCRIPTS FOUND", 0, 78, "0")
+    local exportedValue = statCard("VALIDATED SOURCES", 0.5, 78, "0")
+    local duplicatesValue = statCard("DUPLICATES SKIPPED", 0, 129, "0")
+    local errorsValue = statCard("FAILED / PARTIAL", 0.5, 129, "0")
 
+    local filterSummary = uiLabel(
+        dashboard, "Excluded: system 0  |  non-game 0  |  uncertain 0", 9,
+        UDim2.fromOffset(12, 180), UDim2.new(1, -24, 0, 17),
+        UIColors.gray, Enum.Font.Code
+    )
     uiLabel(
-        content, "LIVE ACTIVITY", 9,
-        UDim2.fromOffset(12, 196), UDim2.new(1, -24, 0, 15),
-        Color3.fromRGB(157, 169, 195), Enum.Font.GothamBold
+        dashboard, "LIVE ACTIVITY", 9,
+        UDim2.fromOffset(12, 201), UDim2.new(1, -24, 0, 14),
+        UIColors.gray, Enum.Font.GothamBold
     )
     local activity = uiLabel(
-        content, "Ready to scan game-specific LocalScripts and ModuleScripts.",
-        10, UDim2.fromOffset(12, 212), UDim2.new(1, -24, 0, 43),
-        Color3.fromRGB(210, 216, 231), Enum.Font.Code
+        dashboard, "Ready to scan game-specific LocalScripts and ModuleScripts.",
+        10, UDim2.fromOffset(12, 217), UDim2.new(1, -24, 0, 42),
+        UIColors.lightGray, Enum.Font.Code
     )
     activity.TextYAlignment = Enum.TextYAlignment.Top
 
     local startButton = uiButton(
-        content, "START / RESCAN",
-        UDim2.fromOffset(12, 263), UDim2.fromOffset(152, 30),
-        Color3.fromRGB(91, 75, 173)
+        dashboard, "START / RESCAN",
+        UDim2.new(0, 12, 0, 265), UDim2.new(0.5, -18, 0, 30)
     )
     local stopButton = uiButton(
-        content, "STOP SCAN",
-        UDim2.fromOffset(176, 263), UDim2.fromOffset(152, 30),
-        Color3.fromRGB(126, 57, 68)
+        dashboard, "STOP SCAN",
+        UDim2.new(0.5, 6, 0, 265), UDim2.new(0.5, -18, 0, 30)
+    )
+    local viewButton = uiButton(
+        dashboard, "VIEW DECOMPILED REPORT",
+        UDim2.new(0, 12, 0, 302), UDim2.new(1, -24, 0, 30)
     )
 
-    minimize.Activated:Connect(function()
-        local expanded = not content.Visible
-        content.Visible = expanded
-        panel.Size = expanded and UDim2.fromOffset(340, 340) or UDim2.fromOffset(340, 40)
-        minimize.Text = expanded and "—" or "+"
+    local viewer = uiCreate("Frame", content, {
+        Name = "ReportViewer",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = false,
+    })
+    local backButton = uiButton(
+        viewer, "← BACK TO DASHBOARD",
+        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 30)
+    )
+    local reportScroll = uiCreate("ScrollingFrame", viewer, {
+        Name = "ReportScroll",
+        Position = UDim2.fromOffset(12, 38),
+        Size = UDim2.new(1, -24, 1, -48),
+        BackgroundColor3 = UIColors.nearBlack,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 5,
+        ScrollBarImageColor3 = UIColors.gray,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    })
+    uiCorner(reportScroll, 7)
+    local reportText = uiLabel(
+        reportScroll,
+        "No report is available yet. Start a scan to generate the output.",
+        10,
+        UDim2.fromOffset(8, 8),
+        UDim2.new(1, -16, 0, 0),
+        UIColors.lightGray,
+        Enum.Font.Code
+    )
+    reportText.TextYAlignment = Enum.TextYAlignment.Top
+    reportText.TextWrapped = true
+    reportText.AutomaticSize = Enum.AutomaticSize.Y
+
+    connect(minimize.Activated, function()
+        local expanded = content.Visible
+        content.Visible = not expanded
+        minimize.Text = expanded and "+" or "—"
+        uiTween(panel, 0.16, {
+            Size = expanded and UDim2.new(0.94, 0, 0, 44) or UDim2.new(0.94, 0, 0.72, 0),
+        })
     end)
 
-    startButton.Activated:Connect(function()
+    connect(startButton.Activated, function()
         if type(DecompilerEnvironment.startAutoDecompile) == "function" then
             task.spawn(DecompilerEnvironment.startAutoDecompile)
         end
     end)
 
-    stopButton.Activated:Connect(function()
+    connect(stopButton.Activated, function()
         if DecompilerState.running then
             DecompilerState.stopRequested = true
             updateDecompilerGui(
@@ -6394,18 +6501,28 @@ local function buildDecompilerGui()
         end
     end)
 
+    connect(viewButton.Activated, function()
+        reportText.Text = DecompilerState.lastOutput or "No report is available yet. Start a scan to generate the output."
+        dashboard.Visible = false
+        viewer.Visible = true
+    end)
+    connect(backButton.Activated, function()
+        viewer.Visible = false
+        dashboard.Visible = true
+    end)
+
     local userInputService = game:GetService("UserInputService")
     local dragging = false
     local dragStart
     local startPosition
 
-    header.InputBegan:Connect(function(input)
+    connect(header.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPosition = panel.Position
-            input.Changed:Connect(function()
+            connect(input.Changed, function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
                 end
@@ -6413,7 +6530,7 @@ local function buildDecompilerGui()
         end
     end)
 
-    userInputService.InputChanged:Connect(function(input)
+    connect(userInputService.InputChanged, function(input)
         if dragging and (
             input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch
@@ -6429,6 +6546,9 @@ local function buildDecompilerGui()
     DecompilerUI.gui = gui
     DecompilerUI.panel = panel
     DecompilerUI.content = content
+    DecompilerUI.dashboard = dashboard
+    DecompilerUI.viewer = viewer
+    DecompilerUI.reportText = reportText
     DecompilerUI.status = status
     DecompilerUI.progressText = progressText
     DecompilerUI.barFill = barFill
@@ -6437,6 +6557,7 @@ local function buildDecompilerGui()
     DecompilerUI.exportedValue = exportedValue
     DecompilerUI.duplicatesValue = duplicatesValue
     DecompilerUI.errorsValue = errorsValue
+    DecompilerUI.filterSummary = filterSummary
     DecompilerUI.activity = activity
 
     return true
@@ -6457,7 +6578,16 @@ local function getSafePath(instance)
     return name
 end
 
--- Roblox-owned containers are not part of the game's own script set.
+-- Default scanning is intentionally conservative: only recognized game-owned
+-- client containers and runtime clones traceable to their Starter* templates are eligible.
+local GAME_SCRIPT_ROOT_SERVICES = {
+    ReplicatedStorage = true,
+    StarterPlayer = true,
+    StarterGui = true,
+    StarterPack = true,
+    Workspace = true,
+}
+
 local EXCLUDED_ROBLOX_ROOTS = {
     CoreGui = true,
     CorePackages = true,
@@ -6466,64 +6596,245 @@ local EXCLUDED_ROBLOX_ROOTS = {
     RobloxGui = true,
 }
 
--- These are standard client systems injected under the local player's
--- PlayerScripts. A developer-owned module with the same name elsewhere is
--- still eligible for the game-specific scan.
 local EXCLUDED_PLAYER_SYSTEM_ROOTS = {
     PlayerModule = true,
+    CameraModule = true,
+    ControlModule = true,
     RbxCharacterSounds = true,
+    Chat = true,
+    BubbleChat = true,
 }
 
-local function isInjectedPlayerSystemScript(instance)
-    if not DecompilerLocalPlayer then
-        return false
-    end
+-- These are conventional package/vendor roots. Their descendants are treated
+-- as dependencies, not game-specific scripts, in the default strict scan.
+local EXCLUDED_PACKAGE_ROOTS = {
+    Packages = true,
+    _Index = true,
+    Vendor = true,
+    Vendors = true,
+    ThirdParty = true,
+    ThirdPartyModules = true,
+    ThirdPartyLibraries = true,
+    ExternalPackages = true,
+}
 
-    local ok, playerScripts = pcall(function()
-        return DecompilerLocalPlayer:FindFirstChild("PlayerScripts")
-    end)
-    if not ok or not playerScripts then
-        return false
+local function isDescendantOf(instance, ancestor)
+    local current = instance
+    while current do
+        if current == ancestor then
+            return true
+        end
+        current = current.Parent
     end
-
-    -- Walk up to the direct child of PlayerScripts so only the known
-    -- injected system subtree is filtered, not similarly named game modules.
-    local top = instance
-    while top and top.Parent and top.Parent ~= playerScripts do
-        top = top.Parent
-    end
-
-    return top ~= nil
-        and top.Parent == playerScripts
-        and EXCLUDED_PLAYER_SYSTEM_ROOTS[top.Name] == true
+    return false
 end
 
-local function isGameSpecificInstance(instance)
+local function getServiceRoot(instance)
     local root = instance
     while root and root.Parent and root.Parent ~= game do
         root = root.Parent
     end
+    return root
+end
 
-    if not root or EXCLUDED_ROBLOX_ROOTS[root.Name] then
+local function getRelativeSegments(instance, ancestor)
+    local segments = {}
+    local current = instance
+    while current and current ~= ancestor do
+        table.insert(segments, 1, current.Name)
+        current = current.Parent
+    end
+    if current ~= ancestor then
+        return nil
+    end
+    return segments
+end
+
+local function findBySegments(root, segments)
+    local current = root
+    for _, name in ipairs(segments or {}) do
+        if not current then
+            return nil
+        end
+        current = current:FindFirstChild(name)
+    end
+    return current
+end
+
+local function hasExcludedPackageAncestor(instance, root)
+    if not root or not isDescendantOf(instance, root) then
+        return false
+    end
+    local current = instance.Parent
+    while current and current ~= root do
+        if EXCLUDED_PACKAGE_ROOTS[current.Name] then
+            return true
+        end
+        current = current.Parent
+    end
+    return false
+end
+
+local function hasExcludedPlayerSystemAncestor(instance, root)
+    local top = instance
+    while top and top.Parent and top.Parent ~= root do
+        top = top.Parent
+    end
+    return top ~= nil and top.Parent == root
+        and EXCLUDED_PLAYER_SYSTEM_ROOTS[top.Name] == true
+end
+
+-- Hard exclusions apply wherever these roots appear, not only under the
+-- expected Roblox service. This prevents renamed/moved CorePackage trees and
+-- PlayerModule copies from entering the game-specific export.
+local HARD_EXCLUDED_ANCESTOR_NAMES = {
+    CorePackage = true,
+    CorePackages = true,
+    PlayerModule = true,
+}
+
+local function hasHardExcludedAncestor(instance)
+    local current = instance
+    while current and current ~= game do
+        if HARD_EXCLUDED_ANCESTOR_NAMES[current.Name] == true then
+            return true, current.Name
+        end
+        current = current.Parent
+    end
+    return false, nil
+end
+
+local function matchesStarterTemplate(instance, runtimeRoot, templateRoot)
+    if not runtimeRoot or not templateRoot or not isDescendantOf(instance, runtimeRoot) then
         return false
     end
 
-    if root == DecompilerPlayers then
+    local segments = getRelativeSegments(instance, runtimeRoot)
+    if not segments or #segments == 0 then
+        return false
+    end
+
+    local template = findBySegments(templateRoot, segments)
+    if not template then
+        return false
+    end
+
+    local ok, sameClass = pcall(function()
+        return template.ClassName == instance.ClassName
+            and (template:IsA("LocalScript") or template:IsA("ModuleScript"))
+    end)
+    return ok and sameClass
+end
+
+local function isSystemPlayerClone(instance, runtimeRoot)
+    return runtimeRoot ~= nil and isDescendantOf(instance, runtimeRoot)
+        and hasExcludedPlayerSystemAncestor(instance, runtimeRoot)
+end
+
+local function classifyGameSpecificInstance(instance)
+    local kind
+    local okKind, resultKind = pcall(function()
+        if instance:IsA("LocalScript") then
+            return "LocalScript"
+        elseif instance:IsA("ModuleScript") then
+            return "ModuleScript"
+        end
+        return nil
+    end)
+    if not okKind or not resultKind then
+        return false, nil
+    end
+    kind = resultKind
+
+    local hardExcluded, hardExcludedName = hasHardExcludedAncestor(instance)
+    if hardExcluded then
+        return false, "system", kind
+    end
+
+    local serviceRoot = getServiceRoot(instance)
+    if not serviceRoot or EXCLUDED_ROBLOX_ROOTS[serviceRoot.Name] then
+        return false, "system", kind
+    end
+
+    if serviceRoot == DecompilerPlayers then
         local playerRoot = instance
         while playerRoot and playerRoot.Parent and playerRoot.Parent ~= DecompilerPlayers do
             playerRoot = playerRoot.Parent
         end
-
         if playerRoot ~= DecompilerLocalPlayer then
-            return false
+            return false, "system", kind
         end
 
-        return not isInjectedPlayerSystemScript(instance)
+        local starterPlayerScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts")
+        local starterCharacterScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterCharacterScripts")
+        local starterGui = game:GetService("StarterGui")
+        local starterPack = game:GetService("StarterPack")
+        local playerScripts = DecompilerLocalPlayer:FindFirstChild("PlayerScripts")
+        local playerGui = DecompilerLocalPlayer:FindFirstChild("PlayerGui")
+        local backpack = DecompilerLocalPlayer:FindFirstChildOfClass("Backpack")
+
+        if isSystemPlayerClone(instance, playerScripts)
+            or isSystemPlayerClone(instance, starterPlayerScripts) then
+            return false, "system", kind
+        end
+
+        if hasExcludedPackageAncestor(instance, playerScripts)
+            or hasExcludedPackageAncestor(instance, playerGui)
+            or hasExcludedPackageAncestor(instance, backpack) then
+            return false, "thirdParty", kind
+        end
+
+        if matchesStarterTemplate(instance, playerScripts, starterPlayerScripts)
+            or matchesStarterTemplate(instance, playerGui, starterGui)
+            or matchesStarterTemplate(instance, backpack, starterPack) then
+            return true, kind
+        end
+        return false, "uncertain", kind
     end
 
-    -- Other client-visible game containers are eligible. The scan itself
-    -- only accepts LocalScripts and ModuleScripts, so ordinary assets are ignored.
-    return true
+    -- Character scripts may be parented under Workspace at runtime. Include
+    -- only copies that match the corresponding StarterCharacterScripts path.
+    for _, player in ipairs(DecompilerPlayers:GetPlayers()) do
+        local character = player.Character
+        if character and isDescendantOf(instance, character) then
+            if player ~= DecompilerLocalPlayer then
+                return false, "system", kind
+            end
+            local starterCharacterScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterCharacterScripts")
+            if hasExcludedPlayerSystemAncestor(instance, starterCharacterScripts) then
+                return false, "system", kind
+            end
+            if hasExcludedPackageAncestor(instance, character) then
+                return false, "thirdParty", kind
+            end
+            if matchesStarterTemplate(instance, character, starterCharacterScripts) then
+                return true, kind
+            end
+            return false, "uncertain", kind
+        end
+    end
+
+    if not GAME_SCRIPT_ROOT_SERVICES[serviceRoot.Name] then
+        return false, "nonGame", kind
+    end
+
+    if hasExcludedPackageAncestor(instance, serviceRoot) then
+        return false, "thirdParty", kind
+    end
+
+    -- Ignore standard player-system trees even when they are present in a
+    -- Starter* template rather than injected later by Roblox.
+    local starterPlayer = game:GetService("StarterPlayer")
+    local starterPlayerScripts = starterPlayer:FindFirstChild("StarterPlayerScripts")
+    local starterCharacterScripts = starterPlayer:FindFirstChild("StarterCharacterScripts")
+    if (starterPlayerScripts and isDescendantOf(instance, starterPlayerScripts)
+        and hasExcludedPlayerSystemAncestor(instance, starterPlayerScripts))
+        or (starterCharacterScripts and isDescendantOf(instance, starterCharacterScripts)
+        and hasExcludedPlayerSystemAncestor(instance, starterCharacterScripts)) then
+        return false, "system", kind
+    end
+
+    return true, kind
 end
 
 local function getRawBytecode(instance)
@@ -6643,6 +6954,9 @@ local function resetDecompilerStats()
     DecompilerState.localScripts = 0
     DecompilerState.moduleScripts = 0
     DecompilerState.filteredScripts = 0
+    DecompilerState.systemExcluded = 0
+    DecompilerState.nonGameExcluded = 0
+    DecompilerState.uncertainSkipped = 0
     DecompilerState.exported = 0
     DecompilerState.partials = 0
     DecompilerState.duplicates = 0
@@ -6689,6 +7003,7 @@ local function startAutoDecompile()
         local targets = {}
         local output = {}
         local partialOutput = {}
+        local excludedDetails = {}
         local failures = {}
         local disassemblyDiagnostics = {}
         local successfulBytecode = {}
@@ -6712,7 +7027,7 @@ local function startAutoDecompile()
         DecompilerState.instances = #descendants
         updateDecompilerGui(
             "Discovering", 0, #descendants,
-            "Finding game-specific LocalScripts and ModuleScripts; Roblox Core systems are excluded.",
+            "Finding game-specific LocalScripts and ModuleScripts; non-game, system, package, and uncertain paths are excluded.",
             "SCANNING"
         )
 
@@ -6722,29 +7037,39 @@ local function startAutoDecompile()
                 break
             end
 
-            local okTarget, kind = pcall(function()
-                if instance:IsA("LocalScript") then
-                    return "LocalScript"
-                elseif instance:IsA("ModuleScript") then
-                    return "ModuleScript"
+            local eligible, classification, excludedKind = classifyGameSpecificInstance(instance)
+            if eligible then
+                targets[#targets + 1] = {
+                    instance = instance,
+                    path = getSafePath(instance),
+                    kind = classification,
+                }
+                if classification == "LocalScript" then
+                    DecompilerState.localScripts += 1
+                elseif classification == "ModuleScript" then
+                    DecompilerState.moduleScripts += 1
                 end
-                return nil
-            end)
+            elseif classification then
+                DecompilerState.filteredScripts += 1
+                if classification == "system" then
+                    DecompilerState.systemExcluded += 1
+                elseif classification == "thirdParty" or classification == "nonGame" then
+                    DecompilerState.nonGameExcluded += 1
+                elseif classification == "uncertain" then
+                    DecompilerState.uncertainSkipped += 1
+                end
 
-            if okTarget and kind then
-                if isGameSpecificInstance(instance) then
-                    targets[#targets + 1] = {
-                        instance = instance,
-                        path = getSafePath(instance),
-                        kind = kind,
-                    }
-                    if kind == "LocalScript" then
-                        DecompilerState.localScripts += 1
-                    else
-                        DecompilerState.moduleScripts += 1
-                    end
-                else
-                    DecompilerState.filteredScripts += 1
+                if #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                    local reasonText = classification == "system" and "Roblox/system or other-player script"
+                        or (classification == "thirdParty" and "Known package/vendor dependency root"
+                        or (classification == "nonGame" and "Outside approved game client containers"
+                        or "No matching Starter* source template; ownership uncertain"))
+                    excludedDetails[#excludedDetails + 1] = string.format(
+                        "-- [%s] %s | Excluded: %s",
+                        excludedKind or "Script",
+                        getSafePath(instance),
+                        reasonText
+                    )
                 end
             end
 
@@ -6775,10 +7100,12 @@ local function startAutoDecompile()
             0,
             #targets,
             string.format(
-                "Found %d game LocalScripts and %d game ModuleScripts; filtered out %d system/non-local scripts.",
+                "Found %d game LocalScripts and %d game ModuleScripts; excluded system %d, non-game %d, uncertain %d.",
                 DecompilerState.localScripts,
                 DecompilerState.moduleScripts,
-                DecompilerState.filteredScripts
+                DecompilerState.systemExcluded,
+                DecompilerState.nonGameExcluded,
+                DecompilerState.uncertainSkipped
             ),
             "SCANNING"
         )
@@ -6806,14 +7133,10 @@ local function startAutoDecompile()
                 duplicateKind = "partial"
                 DecompilerState.duplicates += 1
             elseif rawBytecode and failedBytecode[rawBytecode] then
-                failureReason = failedBytecode[rawBytecode]
-                DecompilerState.failures += 1
-                failures[#failures + 1] = string.format(
-                    "[%s] %s\n%s",
-                    item.kind,
-                    item.path,
-                    failureReason
-                )
+                duplicatePath = failedBytecode[rawBytecode].path
+                duplicateKind = "failed"
+                failureReason = failedBytecode[rawBytecode].reason
+                DecompilerState.duplicates += 1
             else
                 local callOk, result = pcall(decompileFunction, item.instance)
                 local quality = "FAILED"
@@ -6837,7 +7160,10 @@ local function startAutoDecompile()
                         failureReason
                     )
                     if rawBytecode then
-                        failedBytecode[rawBytecode] = failureReason
+                        failedBytecode[rawBytecode] = {
+                            path = item.path,
+                            reason = failureReason,
+                        }
                     end
                     disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
                         "\n\n-- [%s] %s\n-- Reason: %s\n\n%s",
@@ -6857,12 +7183,6 @@ local function startAutoDecompile()
                         item.path,
                         tostring(qualityReason),
                         sourceText
-                    )
-                    disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
-                        "\n\n-- [%s] %s\n-- Partial-output diagnostics\n\n%s",
-                        item.kind,
-                        item.path,
-                        buildDisassemblyDiagnostic(rawBytecode)
                     )
                 else
                     DecompilerState.exported += 1
@@ -6899,7 +7219,7 @@ local function startAutoDecompile()
                     index,
                     #targets,
                     string.format(
-                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d | Filtered: %d",
+                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d | Excluded: %d",
                         activity,
                         DecompilerState.exported,
                         DecompilerState.partials,
@@ -6923,8 +7243,12 @@ local function startAutoDecompile()
 
         local cancelled = DecompilerState.stopRequested
         local elapsedSeconds = math.max(0, os.clock() - startedAt)
-        local generatedAt = os.date("%Y-%m-%d %H:%M:%S")
+        local generatedDate = os.date("%Y-%m-%d")
+        local generatedTime = os.date("%H:%M:%S")
         local executorLabel = getExecutorLabel()
+        local overallStatus = cancelled and "Cancelled (partial results)"
+            or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
+                and "Completed with warnings" or "Completed")
         -- Report layout follows the requested plain-text report style.
         -- This formatter does not enumerate remote endpoints, remote payloads,
         -- hidden connections, or game-wide attributes. Those sections are
@@ -6932,41 +7256,64 @@ local function startAutoDecompile()
         local decompiledCount = #output + #partialOutput
         local report = {
             "-- Velox Hub Decompiler",
-            "-- Generated: " .. generatedAt,
+            "-- Current Date: " .. generatedDate,
+            "-- Current Time: " .. generatedTime,
             "-- Executor: " .. executorLabel,
-            string.format("-- Decompile time: %.2f seconds", elapsedSeconds),
-            "-- Status: " .. (cancelled and "Cancelled (partial results)" or "Completed"),
+            string.format("-- Total Decompilation Time: %.2f seconds", elapsedSeconds),
+            "-- Decompilation Status: " .. overallStatus,
             "--",
             string.format(
-                "-- Decompiled (%d) scripts, failed (%d), duplicates skipped (%d)",
-                decompiledCount,
-                DecompilerState.failures,
-                DecompilerState.duplicates
+                "-- Game-specific scripts found: %d (LocalScripts: %d, ModuleScripts: %d)",
+                DecompilerState.localScripts + DecompilerState.moduleScripts,
+                DecompilerState.localScripts,
+                DecompilerState.moduleScripts
             ),
-            "-- Anticheat status: Not assessed.",
+            string.format("-- Successfully decompiled: %d", DecompilerState.exported),
+            string.format("-- Partial / unverified: %d", DecompilerState.partials),
+            string.format("-- Failed: %d", DecompilerState.failures),
+            string.format("-- Duplicate bytecode entries skipped: %d", DecompilerState.duplicates),
+            string.format("-- Roblox system scripts excluded: %d", DecompilerState.systemExcluded),
+            string.format("-- Non-game / package modules excluded: %d", DecompilerState.nonGameExcluded),
+            string.format("-- Uncertain scripts skipped: %d", DecompilerState.uncertainSkipped),
+            "--",
+            "-- Excluded Script Summary (path and reason; no source is included)",
             "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
-            "-- Scan filter: Game-specific LocalScripts and ModuleScripts only.",
-            "-- Roblox Core containers and injected PlayerModule / RbxCharacterSounds systems are excluded.",
-            string.format("-- System/non-local scripts filtered out: %d", DecompilerState.filteredScripts),
-            "",
-            "-- Remotes",
-            "-- Remote inventory was not collected by this report formatter.",
-            "",
-            "-- Remote References",
-            "-- Remote-call details and argument payloads are not exported as a separate index.",
-            "",
-            "-- Nil Instances (Hidden Connections)",
-            "-- Hidden-connection and nil-instance metadata was not collected.",
-            "",
-            "-- Attributes",
-            "-- Game-wide instance attributes were not collected.",
-            "",
-            "-- Source Code",
-            "-- Reconstructed output; syntax validation does not prove semantic equivalence.",
+            "-- Filter policy: Game containers allowlisted; runtime player copies require a matching Starter* template.",
+            "-- Package roots such as Packages, _Index, Vendor, and ThirdParty are excluded by default.",
         }
 
+        if #excludedDetails == 0 then
+            report[#report + 1] = "-- No excluded script paths were recorded."
+        else
+            for _, detail in ipairs(excludedDetails) do
+                report[#report + 1] = detail
+            end
+        end
+        if DecompilerState.filteredScripts > #excludedDetails then
+            report[#report + 1] = string.format(
+                "-- Exclusion detail list capped at %d entries; %d additional excluded scripts were counted but not listed.",
+                DecompilerSettings.maxExcludedDetails,
+                DecompilerState.filteredScripts - #excludedDetails
+            )
+        end
+
+        table_insert(report, "")
+        table_insert(report, "-- Remotes")
+        table_insert(report, "-- Remote inventory was not collected by this report formatter.")
+        table_insert(report, "")
+        table_insert(report, "-- Remote References")
+        table_insert(report, "-- Remote-call details and argument payloads are not exported as a separate index.")
+        table_insert(report, "")
+        table_insert(report, "-- Nil Instances (Hidden Connections)")
+        table_insert(report, "-- Hidden-connection and nil-instance metadata was not collected.")
+        table_insert(report, "")
+        table_insert(report, "-- Attributes")
+        table_insert(report, "-- Game-wide instance attributes were not collected.")
+        table_insert(report, "")
+        table_insert(report, "-- Reconstructed output; syntax validation does not prove semantic equivalence.")
+        report[#report + 1] = "\n-- Source Code"
         if #output == 0 then
-            report[#report + 1] = "\n-- No source sections passed syntax validation."
+            report[#report + 1] = "-- No source sections passed syntax validation."
         else
             for _, section in ipairs(output) do
                 report[#report + 1] = section
@@ -7001,6 +7348,10 @@ local function startAutoDecompile()
         end
 
         local finalText = table.concat(report, "\n")
+        DecompilerState.lastOutput = finalText
+        if DecompilerUI.reportText then
+            DecompilerUI.reportText.Text = finalText
+        end
         updateDecompilerGui(
             "Saving",
             DecompilerState.current,
@@ -7028,28 +7379,32 @@ local function startAutoDecompile()
             DecompilerState.current,
             DecompilerState.total,
             string.format(
-                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d | Filtered: %d.",
+                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d | Excluded: system %d / non-game %d / uncertain %d.",
                 DecompilerSettings.outputFile,
                 #finalText,
                 elapsedSeconds,
                 DecompilerState.exported,
                 DecompilerState.partials,
                 DecompilerState.failures,
-                DecompilerState.filteredScripts
+                DecompilerState.systemExcluded,
+                DecompilerState.nonGameExcluded,
+                DecompilerState.uncertainSkipped
             ),
             cancelled and "CANCELLED" or "COMPLETE"
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V21] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | filtered: %d | file: %s",
-            cancelled and "Cancelled" or "Complete",
+            "[Velox Hub Decompiler V23] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            overallStatus,
             elapsedSeconds,
             executorLabel,
             DecompilerState.exported,
             DecompilerState.partials,
             DecompilerState.duplicates,
             DecompilerState.failures,
-            DecompilerState.filteredScripts,
+            DecompilerState.systemExcluded,
+            DecompilerState.nonGameExcluded,
+            DecompilerState.uncertainSkipped,
             DecompilerSettings.outputFile
         ))
         end, function(err)
@@ -7088,7 +7443,7 @@ else
         "Ready",
         0,
         0,
-        "V21: game-specific LocalScripts and ModuleScripts only; Roblox Core and injected player-system modules are filtered.",
+        "V23: strict game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
         "READY"
     )
 end
