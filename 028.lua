@@ -1,4 +1,3 @@
--- Velox Hub Decompiler V30 | Native fallback, prototype inspection, and artifact exports
 local StartupEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local OriginalExecutorDecompiler = nil
 if type(StartupEnvironment) == "table" then
@@ -426,7 +425,6 @@ local function readF64(data, pos)
 	end
 	local exponent = b8 * 16 + math.floor(b7 / 16)
 	local mantissaHigh = b7 % 16
-	local mantissaLow = ((b6 * 256 + b5) * 256 + b4) * 65536 + b3 * 256 + b2
 	local mantissaFrac = (mantissaHigh * 2 ^ 48 + b6 * 2 ^ 40 + b5 * 2 ^ 32 + b4 * 2 ^ 24 + b3 * 2 ^ 16 + b2 * 2 ^ 8 + b1) / 2 ^ 52
 	if exponent == 0 and mantissaFrac == 0 then
 		return sign * 0.0
@@ -448,7 +446,6 @@ local function readVarInt(data, pos)
         end
         pos = pos + 1
 
-        -- A 32-bit unsigned varint may use only the low four bits of byte 5.
         if byteIndex == 5 and bit_band(byte, 0xF0) ~= 0 then
             return nil, pos
         end
@@ -471,8 +468,6 @@ local function readVarInt64(data, pos)
         end
         pos = pos + 1
 
-        -- Lua numbers cannot exactly represent every 64-bit integer; the
-        -- bytecode fields parsed through this helper are retained as numbers.
         if byteIndex == 10 and bit_band(byte, 0xFE) ~= 0 then
             return nil, pos
         end
@@ -598,10 +593,7 @@ local defaultOpcodeMeta = {
 Config.opcodeMeta = defaultOpcodeMeta
 local opcodeMeta = Config.opcodeMeta
 local function skipProto(bytecode, pos, version)
-	-- Versions 12-14 prefix every proto with its serialized body size.
-	-- Use that boundary directly instead of reinterpreting every field here.
-	-- This keeps the proto indexer forward-compatible with fields appended inside
-	-- the sized proto body (for example newer feedback / optimization metadata).
+
 	if version >= 12 then
 		local protoSize, bodyStart = readVarInt(bytecode, pos)
 		if protoSize == nil or protoSize < 4 then
@@ -1348,8 +1340,7 @@ local function buildCFGFromProto(proto)
 
 	local function hasControlTarget(data)
 		local name = data.insn and data.insn.name or ""
-		-- FASTCALL has a VM shortcut target, but Luau's bytecode CFG intentionally
-		-- models the fallback sequence linearly rather than as a source CFG edge.
+
 		return not fastCallOps[name] and getJumpTarget(data) ~= nil
 	end
 
@@ -1443,10 +1434,10 @@ local function buildCFGFromProto(proto)
 				addEdge(block, target and pcToBlock[target] or nil)
 				addEdge(block, nextBlock)
 			elseif name == "LOADB" and (lastData.insn.C or 0) ~= 0 then
-				-- LOADB's C operand skips forward and has no ordinary fallthrough.
+
 				addEdge(block, target and pcToBlock[target] or nil)
 			elseif name == "RETURN" then
-				-- Return has no successor.
+
 			elseif hasTarget then
 				addEdge(block, target and pcToBlock[target] or nil)
 				addEdge(block, nextBlock)
@@ -1468,8 +1459,6 @@ local function computeDominators(blocks)
         return dominators, reachable
     end
 
-    -- Compute entry reachability first so dead blocks do not contaminate
-    -- predecessor intersections or natural-loop detection.
     local queue = {entry}
     local queueIndex = 1
     reachable[entry] = true
@@ -1613,8 +1602,7 @@ local function findBackEdges(blocks, dominators, reachable)
     for _, block in ipairs(blocks) do
         if not reachable or reachable[block] then
             for _, successor in ipairs(block.successors or {}) do
-                -- An edge source -> target is a natural-loop back edge when
-                -- target dominates source (not merely when it is its idom).
+
                 if (not reachable or reachable[successor])
                     and dominators[block]
                     and dominators[block][successor] then
@@ -1666,8 +1654,7 @@ local function getUniqueDebugNameForRegister(proto, registerIndex, requireEntryL
             and (not requireEntryLocal or startsAtEntry)
             and isValidIdentifier(localInfo.name) then
             if recoveredName ~= nil and recoveredName ~= localInfo.name then
-                -- A VM register was reused for multiple source locals. Keep its
-                -- stable synthetic name rather than merging distinct variables.
+
                 return nil
             end
             recoveredName = localInfo.name
@@ -1681,8 +1668,7 @@ local function getStableParameterNames(childProto)
     local used = {}
     local paramCount = tonumber(childProto and childProto.parameterCount) or 0
     for i = 0, paramCount - 1 do
-        -- Prefer original parameter names only when the retained debug metadata
-        -- gives this register one unambiguous identifier for the whole proto.
+
         local baseName = getUniqueDebugNameForRegister(childProto, i, true) or ("p" .. tostring(i + 1))
         local name = baseName
         local suffix = 1
@@ -1863,8 +1849,6 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			local hasUnknownCaptureType = false
 			local nextIdx = idx + 1
 
-			-- CAPTURE instructions immediately follow NEWCLOSURE. Their order
-			-- defines the corresponding child-prototype upvalue indices.
 			while nextIdx <= #block.instructions and captureCount < 255 do
 				local captureData = block.instructions[nextIdx]
 				local captureInsn = captureData and captureData.insn
@@ -2515,9 +2499,6 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		table_insert(lines, indentStr .. "if " .. condition .. " then")
 		if thenCode ~= "" then
 			table_insert(lines, thenCode)
-		elseif thenCode == "" then
-
-			table_insert(lines, indentStr .. "  -- empty then body")
 		end
 		local hasElse = false
 		local commonSuccessor = nil
@@ -2532,8 +2513,6 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			table_insert(lines, indentStr .. "else")
 			if elseCode ~= "" then
 				table_insert(lines, elseCode)
-			elseif elseCode == "" then
-				table_insert(lines, indentStr .. "  -- empty else body")
 			end
 		end
 		table_insert(lines, indentStr .. "end")
@@ -2611,7 +2590,6 @@ local function applyPatternMatching(blocks, strings, constants)
             local n = insn.name
             if n == "DUPTABLE" then
                 local A = insn.A or 0
-                local tableStartIdx = i
                 local setListCount = 0
                 local setTableKSCount = 0
                 local j = i + 1
@@ -2683,7 +2661,6 @@ local function applyPatternMatching(blocks, strings, constants)
                 local field = resolveConstString(constants, insnData.aux)
                 local chainFields = {field}
                 local chainBase = insnData.insn.B
-                local chainStart = i
                 local j = i + 1
                 while j <= #block.instructions do
                     local nextInsnData = block.instructions[j]
@@ -2815,79 +2792,67 @@ local function applyPatternMatching(blocks, strings, constants)
                                 for argIdx = 2, callB - 1 do
                                     local argReg = A + argIdx
                                     args[#args + 1] = argReg
-                                    local searchIdx = #newInstructions
-                                    while searchIdx >= 1 do
-                                        local prevInsnData = newInstructions[searchIdx]
-                                        if prevInsnData and prevInsnData.insn then
-                                            local prevInsn = prevInsnData.insn
-                                            if prevInsn.A == argReg then
-                                                if prevInsn.name == "LOADK" and prevInsnData.constantValue ~= nil then
-                                                    inlineArgs[#inlineArgs + 1] = {value = prevInsnData.constantValue, type = prevInsnData.constantType or "string"}
-                                                    prevInsnData.consumedByInlining = true
-                                                    break
-                                                elseif prevInsn.name == "LOADN" then
-                                                    inlineArgs[#inlineArgs + 1] = {value = prevInsn.D, type = "number"}
-                                                    prevInsnData.consumedByInlining = true
-                                                    break
-                                                elseif prevInsn.name == "LOADB" then
-                                                    inlineArgs[#inlineArgs + 1] = {value = (prevInsn.B ~= 0), type = "boolean"}
-                                                    prevInsnData.consumedByInlining = true
-                                                    break
-                                                elseif prevInsn.name == "MOVE" then
-                                                    argReg = prevInsn.B or argReg
-                                                else
-                                                    break
+                                    if not Config.conservativeRegisters then
+                                        local searchIdx = #newInstructions
+                                        while searchIdx >= 1 do
+                                            local prevInsnData = newInstructions[searchIdx]
+                                            if prevInsnData and prevInsnData.insn then
+                                                local prevInsn = prevInsnData.insn
+                                                if prevInsn.A == argReg then
+                                                    if prevInsn.name == "LOADK" and prevInsnData.constantValue ~= nil then
+                                                        inlineArgs[argIdx - 1] = {value = prevInsnData.constantValue, type = prevInsnData.constantType or "string"}
+                                                        prevInsnData.consumedByInlining = true
+                                                        break
+                                                    elseif prevInsn.name == "LOADN" then
+                                                        inlineArgs[argIdx - 1] = {value = prevInsn.D, type = "number"}
+                                                        prevInsnData.consumedByInlining = true
+                                                        break
+                                                    elseif prevInsn.name == "LOADB" then
+                                                        inlineArgs[argIdx - 1] = {value = (prevInsn.B ~= 0), type = "boolean"}
+                                                        prevInsnData.consumedByInlining = true
+                                                        break
+                                                    elseif prevInsn.name == "MOVE" then
+                                                        argReg = prevInsn.B or argReg
+                                                    else
+                                                        break
+                                                    end
                                                 end
                                             end
+                                            searchIdx = searchIdx - 1
                                         end
-                                        searchIdx = searchIdx - 1
-                                    end
-                                    if #inlineArgs < #args then
-                                        inlineArgs[#inlineArgs + 1] = nil
+
                                     end
                                 end
                             end
                             local originalObjSource = objSource
-                            if A == originalObjSource then
-                                local forceFound = false
-                                for originalSearchIdx = i - 1, 1, -1 do
-                                    local originalInsnData = block.instructions[originalSearchIdx]
-                                    if originalInsnData and originalInsnData.insn then
-                                        local originalInsn = originalInsnData.insn
-                                        if (originalInsn.name == "GETIMPORT" or originalInsn.name == "LOADK") and originalInsn.A == originalObjSource then
-                                            originalInsnData.consumedByInlining = true
-                                            forceFound = true
+                            if not Config.conservativeRegisters then
+                                local searchIdx = #newInstructions
+                                local found = false
+                                while searchIdx >= 1 and not found do
+                                    local prevInsnData = newInstructions[searchIdx]
+                                    if prevInsnData and prevInsnData.insn then
+                                        local prevInsn = prevInsnData.insn
+                                        if (prevInsn.name == "GETIMPORT" or prevInsn.name == "LOADK") and prevInsn.A == originalObjSource then
+                                            prevInsnData.consumedByInlining = true
+                                            found = true
+                                        elseif prevInsn.name == "MOVE" and prevInsn.A == originalObjSource then
+                                            originalObjSource = prevInsn.B or originalObjSource
+                                        else
                                             break
                                         end
                                     end
+                                    searchIdx = searchIdx - 1
                                 end
-                            end
-                            local searchIdx = #newInstructions
-                            local found = false
-                            while searchIdx >= 1 and not found do
-                                local prevInsnData = newInstructions[searchIdx]
-                                if prevInsnData and prevInsnData.insn then
-                                    local prevInsn = prevInsnData.insn
-                                    if (prevInsn.name == "GETIMPORT" or prevInsn.name == "LOADK") and prevInsn.A == originalObjSource then
-                                        prevInsnData.consumedByInlining = true
-                                        found = true
-                                    elseif prevInsn.name == "MOVE" and prevInsn.A == originalObjSource then
-                                        originalObjSource = prevInsn.B or originalObjSource
-                                    else
-                                        break
-                                    end
-                                end
-                                searchIdx = searchIdx - 1
-                            end
-                            if not found then
-                                for originalSearchIdx = i - 1, 1, -1 do
-                                    local originalInsnData = block.instructions[originalSearchIdx]
-                                    if originalInsnData and originalInsnData.insn then
-                                        local originalInsn = originalInsnData.insn
-                                        if (originalInsn.name == "GETIMPORT" or originalInsn.name == "LOADK") and originalInsn.A == originalObjSource then
-                                            originalInsnData.consumedByInlining = true
-                                            found = true
-                                            break
+                                if not found then
+                                    for originalSearchIdx = i - 1, 1, -1 do
+                                        local originalInsnData = block.instructions[originalSearchIdx]
+                                        if originalInsnData and originalInsnData.insn then
+                                            local originalInsn = originalInsnData.insn
+                                            if (originalInsn.name == "GETIMPORT" or originalInsn.name == "LOADK") and originalInsn.A == originalObjSource then
+                                                originalInsnData.consumedByInlining = true
+                                                found = true
+                                                break
+                                            end
                                         end
                                     end
                                 end
@@ -2933,7 +2898,7 @@ local function applyPatternMatching(blocks, strings, constants)
                 local B = insn.B or 0
                 local C = insn.C or 0
                 local inlineArgs = {}
-                if B > 1 then
+                if not Config.conservativeRegisters and B > 1 then
                     for argIdx = 1, B - 1 do
                         local argReg = A + argIdx
                         local searchIdx = #newInstructions
@@ -3142,8 +3107,7 @@ local function buildSSA(blocks, proto)
                     regValues[A] = nil
                 end
             end
-            -- B/C are register operands only for these opcode families. CALL
-            -- and RETURN use B as a count, so they are handled separately.
+
             if B ~= nil and (n == "MOVE" or n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW" or
                 n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK" or
                 n == "AND" or n == "OR" or n == "ANDK" or n == "ORK" or n == "CONCAT" or
@@ -3159,7 +3123,6 @@ local function buildSSA(blocks, proto)
                 recordRegisterUse(C, block)
             end
 
-            -- SET operations read their source/table in A; they do not define A.
             if n == "SETGLOBAL" or n == "SETUPVAL" or n == "SETTABLE" or
                 n == "SETTABLEKS" or n == "SETTABLEN" or n == "SETLIST" then
                 recordRegisterUse(A, block)
@@ -3174,8 +3137,6 @@ local function buildSSA(blocks, proto)
                 end
             end
 
-            -- Conditional jump A is a source register. For comparison jumps,
-            -- AUX stores the second source register in its low byte.
             if n == "JUMPIF" or n == "JUMPIFNOT" or n == "JUMPIFEQ" or
                 n == "JUMPIFNOTEQ" or n == "JUMPIFLE" or n == "JUMPIFLT" or
                 n == "JUMPIFNOTLE" or n == "JUMPIFNOTLT" or n == "JUMPXEQKNIL" or
@@ -3215,7 +3176,6 @@ local function buildSSA(blocks, proto)
     for reg, defBlocks in pairs(regDefs) do
         if #defBlocks > 1 then
             local worklist = {}
-            local processed = {}
             for _, defBlock in ipairs(defBlocks) do
                 table.insert(worklist, defBlock)
             end
@@ -3483,7 +3443,6 @@ local function simplifyAndChains(blocks)
             local insn1 = instructions[i].insn
             local insn2 = instructions[i + 1].insn
             local insn3 = instructions[i + 2].insn
-            local insn4 = instructions[i + 3].insn
             if (insn1.name == "LOADK" or insn1.name == "LOADN") and insn2.name == "JUMPIFNOT" and
                (insn3.name == "LOADK" or insn3.name == "LOADN") and insn1.A == insn2.A then
                 if insn2.D and insn2.D > 0 and insn2.D < 10 then
@@ -4073,7 +4032,6 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     local phiNodes = {}
     local ssaVariables = nil
     if not Config.conservativeRegisters then
-        local ok2
         local buildOk
         buildOk, blocks, phiNodes, ssaVariables = pcall(buildSSA, blocks, proto)
         if not buildOk then
@@ -4148,7 +4106,7 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
             or ("r" .. tostring(registerIndex))
         local stableName = preferredName
         if regNames._usedNames[stableName] then
-            -- Avoid mapping two live VM slots to the same Lua identifier.
+
             stableName = "r" .. tostring(registerIndex)
             local suffix = 1
             while regNames._usedNames[stableName] do
@@ -4248,10 +4206,6 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
         end
     end
 
-    -- Do not auto-insert missing "end" tokens. That can hide CFG errors and
-    -- make an incomplete reconstruction look like valid source. The scanner
-    -- classifies syntax-invalid or placeholder-filled output as PARTIAL.
-
     if not Config.conservativeRegisters and #ssaDeclarations > 0 then
         local indentStr = string_rep("  ", indent)
         local declLines = {}
@@ -4282,7 +4236,6 @@ local function generateDisassemblyText(decoded)
         return "-- No disassembly available"
     end
 
-    -- Populate CFG diagnostics for every proto, including non-entry child protos.
     for _, proto in ipairs(decoded.protos) do
         local cfgOk, cfgResult = pcall(buildCFGFromProto, proto)
         if not cfgOk then
@@ -5457,7 +5410,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			argStrs[#argStrs + 1] = argValue
 		end
 		local obj
-		if insnData.trackedB and type(insnData.trackedB) == "string" then
+		if not Config.conservativeRegisters and insnData.trackedB and type(insnData.trackedB) == "string" then
 			local tracked = insnData.trackedB
 			if not tracked:match("^r%d+$") and not tracked:match("^p%d+$") and not tracked:match("^upval%d+$") then
 				obj = tracked
@@ -5520,7 +5473,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 					args[#args + 1] = prevMultretExpr
 				end
 			else
-				for argIdx = 1, B - 1 do
+				for argIdx = 2, B - 1 do
 					local argReg = A + argIdx
 					args[#args + 1] = getRegContent(argReg, insnData.ssaVersions and insnData.ssaVersions[argReg])
 						or getReg(argReg, insnData.ssaVersions and insnData.ssaVersions[argReg])
@@ -5528,12 +5481,10 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			end
 			local callStr
 
-			local objStr = pendingSelf.obj or "nil"
-
-			if objStr and (tonumber(objStr) or objStr == "true" or objStr == "false" or objStr == "nil") then
-				objStr = "r" .. tostring(pendingSelf.obj or 0)
-			elseif objStr:match("^r%d+$") or objStr:match("^r%d+_%d+$") or objStr:match("^p%d+$") then
-				objStr = getRegContent(tonumber(objStr:match("^%d+")) or 0, nil) or objStr
+			local objStr = pendingSelf.obj or "r" .. tostring(A + 1)
+			local receiverRegister = objStr:match("^r(%d+)$")
+			if receiverRegister then
+				objStr = getRegContent(tonumber(receiverRegister), nil) or objStr
 			end
 			local methodStr = pendingSelf.method or "unknown"
 			if not isValidIdentifier(methodStr) then
@@ -6246,9 +6197,7 @@ local function parseConstants(bytecode, pos, strings, limit)
             constants[i].isNegative = isNegative ~= 0
             addDebugCommentf("parseConstants: Constant %d = integer(%s)", i, tostring(value))
         elseif constType == 10 then
-            -- LBC_CONSTANT_CLASS_SHAPE serialization: class-name constant, two
-            -- private-member counts, public+private property/method counts, then
-            -- their constant indexes. This is not a three-varint record.
+
             local classNameIdx, nextPos = readBoundedVarInt(pos)
             if classNameIdx == nil then return fail("class shape name index is truncated", pos) end
             pos = nextPos
@@ -6269,9 +6218,7 @@ local function parseConstants(bytecode, pos, strings, limit)
             if propertyCount < privateInstanceCount or methodCount < privateStaticCount then
                 return fail("class shape private-member counts exceed total member counts", pos)
             end
-            -- The serialized totals include private members, but the byte stream
-            -- stores names only for public members. Private names are represented
-            -- by their ordinal slots and are not followed by constant indexes.
+
             local publicPropertyCount = propertyCount - privateInstanceCount
             local publicMethodCount = methodCount - privateStaticCount
             if publicPropertyCount + publicMethodCount > (boundary - pos) then
@@ -6320,8 +6267,6 @@ local function parseConstants(bytecode, pos, strings, limit)
         end
     end
 
-    -- Resolve ClassShape references after the entire constant pool is available;
-    -- this permits forward references without silently producing nil members.
     for constantIndex, classConst in ipairs(constants) do
         if classConst and classConst.type == "class" then
             local className = constants[(classConst.classNameIndex or -1) + 1]
@@ -6866,19 +6811,19 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V30.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V30_Source.txt",
+    outputFile = "Decompiled_GameScripts_V31.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V31_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V30_Artifacts",
-    backendMode = "fallback", -- velox, fallback, native_first
+    artifactFolder = "VeloxDecompiler_V31_Artifacts",
+    backendMode = "fallback",
     exportIndividualSources = false,
     exportRawBytecode = false,
     exportDisassembly = false,
     includePrototypeInspector = false,
     includeExcludedPaths = false,
     includeVerboseDiagnostics = false,
-    -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
+
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
     progressUpdateEvery = 5,
@@ -6917,7 +6862,6 @@ local function getExecutorLabel()
         end
     end
 
-    -- Prefer executor-provided identification APIs; never fingerprint the environment.
     addCandidate(DecompilerEnvironment.identifyexecutor)
     addCandidate(DecompilerEnvironment.getexecutorname)
     addCandidate(identifyexecutor)
@@ -7051,7 +6995,7 @@ local function updateDecompilerGui(phase, current, total, message, state)
     DecompilerState.current = current or DecompilerState.current
     DecompilerState.total = total or DecompilerState.total
     local activityText = tostring(message or DecompilerState.activity)
-    -- Activity is a small status preview, never a place to render report/source data.
+
     if #activityText > 1200 then
         activityText = string.sub(activityText, 1, 1197) .. "..."
     end
@@ -7164,7 +7108,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V30",
+        "VELOX HUB  /  DECOMPILER V31",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7384,8 +7328,6 @@ local function buildDecompilerGui()
     reportText.TextWrapped = true
     reportText.AutomaticSize = Enum.AutomaticSize.Y
 
-    -- Roblox Text properties have a hard maximum length. Keep each viewer page
-    -- far below that limit while retaining the complete report in memory/on disk.
     local REPORT_PAGE_CHARS = 40000
     local currentReportPage = 1
     local cachedReport = nil
@@ -7396,9 +7338,6 @@ local function buildDecompilerGui()
             report = "No report is available yet. Start a scan to generate the output."
         end
 
-        -- Precompute contiguous UTF-8-safe byte ranges. Using the previous
-        -- page's actual end avoids dropping bytes when a multibyte character
-        -- lands exactly on a page boundary.
         if cachedReport ~= report then
             local pageRanges = {}
             local firstByte = 1
@@ -7430,7 +7369,7 @@ local function buildDecompilerGui()
             reportText.Text = pageText
         end)
         if not displayOk then
-            -- A viewer/display problem must never be allowed to abort saving.
+
             pcall(function()
                 reportText.Text = "This report page could not be displayed. The complete report remains available in the exported text file."
             end)
@@ -7608,8 +7547,6 @@ local function getSafePath(instance)
     return name
 end
 
--- Default scanning is intentionally conservative: only recognized game-owned
--- client containers and runtime clones traceable to their Starter* templates are eligible.
 local GAME_SCRIPT_ROOT_SERVICES = {
     ReplicatedStorage = true,
     StarterPlayer = true,
@@ -7635,8 +7572,6 @@ local EXCLUDED_PLAYER_SYSTEM_ROOTS = {
     BubbleChat = true,
 }
 
--- These are conventional package/vendor roots. Their descendants are treated
--- as dependencies, not game-specific scripts, in the default strict scan.
 local EXCLUDED_PACKAGE_ROOTS = {
     Packages = true,
     _Index = true,
@@ -7714,9 +7649,6 @@ local function hasExcludedPlayerSystemAncestor(instance, root)
         and EXCLUDED_PLAYER_SYSTEM_ROOTS[top.Name] == true
 end
 
--- Hard exclusions apply wherever these roots appear, not only under the
--- expected Roblox service. This prevents renamed/moved CorePackage trees and
--- PlayerModule copies from entering the game-specific export.
 local HARD_EXCLUDED_ANCESTOR_NAMES = {
     CorePackage = true,
     CorePackages = true,
@@ -7776,7 +7708,7 @@ local function classifyGameSpecificInstance(instance)
     end
     kind = resultKind
 
-    local hardExcluded, hardExcludedName = hasHardExcludedAncestor(instance)
+    local hardExcluded = hasHardExcludedAncestor(instance)
     if hardExcluded then
         return false, "system", kind
     end
@@ -7822,8 +7754,6 @@ local function classifyGameSpecificInstance(instance)
         return false, "uncertain", kind
     end
 
-    -- Character scripts may be parented under Workspace at runtime. Include
-    -- only copies that match the corresponding StarterCharacterScripts path.
     for _, player in ipairs(DecompilerPlayers:GetPlayers()) do
         local character = player.Character
         if character and isDescendantOf(instance, character) then
@@ -7852,8 +7782,6 @@ local function classifyGameSpecificInstance(instance)
         return false, "thirdParty", kind
     end
 
-    -- Ignore standard player-system trees even when they are present in a
-    -- Starter* template rather than injected later by Roblox.
     local starterPlayer = game:GetService("StarterPlayer")
     local starterPlayerScripts = starterPlayer:FindFirstChild("StarterPlayerScripts")
     local starterCharacterScripts = starterPlayer:FindFirstChild("StarterCharacterScripts")
@@ -8009,6 +7937,30 @@ local function stripGeneratedSourceAnnotations(source)
             or trimmed:match("^%-%-%s*VELOX_BACKEND:")
             or trimmed:match("^%-%-%s*upvalues:%s*%(")
             or trimmed:match("^%-%-%s*upvalues:%s*<")
+            or trimmed:match("^%-%-%s*empty then body%s*$")
+            or trimmed:match("^%-%-%s*empty else body%s*$")
+            or trimmed:match("^%-%-%s*Failed to build CFG:")
+            or trimmed:match("^%-%-%s*buildCFGFromProto returned")
+            or trimmed:match("^%-%-%s*Failed to build SSA:")
+            or trimmed:match("^%-%-%s*buildSSA returned")
+            or trimmed:match("^%-%-%s*Failed to structure block:")
+            or trimmed:match("^%-%-%s*structureBlock returned")
+            or trimmed:match("^%-%-%s*blocks%[1%] is nil")
+            or trimmed:match("^%-%-%s*recursive structureBlock returned")
+            or trimmed:match("^%-%-%s*table_concat returned nil")
+            or trimmed:match("^%-%-%s*proto is nil")
+            or trimmed:match("^%-%-%s*No entry proto")
+            or trimmed:match("^%-%-%s*No instructions or decompilation failed")
+            or trimmed:match("^%-%-%s*VELOX_UNSUPPORTED_OPCODE:")
+            or trimmed:match("^%-%-%s*Decompiler crashed internally:")
+            or trimmed:match("^%-%-%s*Decompiler returned nil")
+            or trimmed:match("^%-%-%s*failed to dump bytecode:")
+            or trimmed:match("^%-%-%s*failed to disassemble bytecode:")
+            or trimmed:match("^%-%-%s*.*failed reconstruction.*$")
+            or trimmed:match("^%-%-%s*.*invalid constant.*$")
+            or trimmed:match("^%-%-%s*.*reference removed.*$")
+            or trimmed:match("^%-%-%s*userdata cannot be represented$")
+            or trimmed:match("^%-%-%s*unknown type:")
         if not generatedOnly then
             line = line:gsub("%s+%-%-%[%[%s*captures:.-%]%]%s*$", "")
             cleaned[#cleaned + 1] = line
@@ -8018,8 +7970,7 @@ local function stripGeneratedSourceAnnotations(source)
 end
 
 local function buildIndividualSourceArtifact(source)
-    local cleaned = stripGeneratedSourceAnnotations(source)
-    return "-- Reconstructed from client-visible Luau bytecode by Velox Hub Decompiler V30; not the original source.\n" .. cleaned
+    return stripGeneratedSourceAnnotations(source)
 end
 
 local function resetDecompilerStats()
@@ -8070,15 +8021,13 @@ local function startAutoDecompile()
     resetDecompilerStats()
 
     task.spawn(function()
-        -- Keep completed work outside the xpcall closure. If a later item or report/UI
-        -- operation throws, the outer handler can still persist all finished results.
+
         local workerArtifacts = {
             output = {}, partialOutput = {}, excludedDetails = {}, failures = {},
             disassemblyDiagnostics = {}, records = {}, failureReasonCounts = {},
             saved = false, finalText = nil, combinedSourceText = nil, combinedSourcePath = nil,
         }
-        -- Protect the whole scan worker so one unexpected runtime error cannot
-        -- leave the GUI permanently stuck or discard already reconstructed source.
+
         local workerOk, workerError = xpcall(function()
         local startedAt = os.clock()
         local targets = {}
@@ -8116,11 +8065,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V30_" .. fileName
+                path = "VeloxDecompiler_V31_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V30_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V31_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8132,7 +8081,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V30 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V31 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -8158,8 +8107,7 @@ local function startAutoDecompile()
         local function countReason(reason)
             local text = tostring(reason or "Unspecified diagnostic")
             text = text:match("^([^\r\n]+)") or text
-            -- Collapse prototype-specific copies of the same parser/rebuild issue
-            -- into one useful frequency bucket.
+
             text = text:gsub("^Proto %d+: ?", "")
             text = text:gsub("[Pp]roto %d+", "Proto #")
             text = text:gsub("%s+", " "):sub(1, 220)
@@ -8384,10 +8332,7 @@ local function startAutoDecompile()
                 else
                     quality, qualityReason, syntaxChecked = assessDecompiledSource(result)
                     sourceText = result
-                    -- A parseable chunk is not considered fully validated when
-                    -- Velox itself reported parser/CFG losses. Native fallback
-                    -- output is handled separately because those diagnostics may
-                    -- describe the failed Velox attempt rather than native source.
+
                     if quality == "SUCCESS" and not coreDiagnostics.nativeBackendUsed then
                         local reconstructionWarning = nil
                         if #(coreDiagnostics.parserWarnings or {}) > 0 then
@@ -8573,8 +8518,6 @@ local function startAutoDecompile()
                 lastProgressUpdateAt = os.clock()
             end
 
-            -- Yield when the current work slice reaches its time budget. This
-            -- spreads work across frames without forcing a wait after every item.
             if os.clock() - decompileSliceStartedAt >= DecompilerSettings.frameBudgetSeconds
                 or index == #targets then
                 task.wait()
@@ -8612,7 +8555,7 @@ local function startAutoDecompile()
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V30",
+            "VELOX HUB DECOMPILER V31",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
@@ -8724,7 +8667,7 @@ local function startAutoDecompile()
         end
 
         local finalText = table.concat(report, "\n")
-        -- Preserve the complete report; do not send it to a single Roblox Text property.
+
         DecompilerState.lastOutput = finalText
         workerArtifacts.finalText = finalText
         updateDecompilerGui(
@@ -8735,7 +8678,6 @@ local function startAutoDecompile()
             "SCANNING"
         )
 
-        -- Persist first. A GUI rendering error must never prevent the export.
         local saveOk, saveError = pcall(writefile, DecompilerSettings.outputFile, finalText)
         DecompilerState.running = false
 
@@ -8778,7 +8720,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V30] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V31] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8806,7 +8748,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V30",
+                        "-- Velox Hub Decompiler V31",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -8858,7 +8800,7 @@ else
         "Ready",
         0,
         0,
-        "V30: bounded bytecode parsing, safer fallback validation, separate compact reports and source exports.",
+        "V31: bounded bytecode parsing, safer fallback validation, separate compact reports and source exports.",
         "READY"
     )
 end
