@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V24 | Large-report pagination and save-order fix
+-- Velox Hub Decompiler V25 | Prototype parsing, guarded reconstruction, diagnostics, and resilient export
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -113,6 +113,8 @@ function Proto.new(index)
     self.hasDebugInfo = false
     self.parseWarnings = {}
     self.cfgWarnings = {}
+    self.cfgAnalyzed = false
+    self._invalidRegisterWarning = false
     return self
 end
 local function isBuiltin(name)
@@ -835,8 +837,8 @@ local function determineEncodingKey(bytecode, config)
     local wire = bit_band(firstWord, 0xFF)
     addDebugCommentf("determineEncodingKey: Wire byte = %d", wire)
     if wire == 65 then
-        addDebugComment("determineEncodingKey: Bytecode appears to be unencoded")
-        return nil, "bytecode appears to be unencoded"
+        addDebugComment("determineEncodingKey: Bytecode appears unencoded; using identity opcode transform")
+        return 1
     end
     if bit_band(wire * 203, 0xFF) == 65 then
         addDebugComment("determineEncodingKey: Encoding key = 203 (standard)")
@@ -1217,6 +1219,8 @@ local function buildCFGFromProto(proto)
 	local auxWordOwners = {}
 	local ordered = {}
 	proto.cfgWarnings = {}
+	proto.cfgAnalyzed = true
+	proto._invalidRegisterWarning = false
 
 	for _, sourceData in ipairs(proto.instructions) do
 		local rawWordPc = tonumber(sourceData.wordPc)
@@ -1647,6 +1651,15 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		local indentStr = string_rep("  ", indent)
 	local currentSSAVersions = {}
 	local function getReg(r, insnSSAVersions)
+		if type(r) ~= "number" or r < 0 or r > 254 or r % 1 ~= 0 then
+			local warning = "Invalid register operand passed to source reconstruction: " .. tostring(r)
+			proto.cfgWarnings = proto.cfgWarnings or {}
+			if not proto._invalidRegisterWarning then
+				table_insert(proto.cfgWarnings, warning)
+				proto._invalidRegisterWarning = true
+			end
+			return "__VELOX_INVALID_REGISTER"
+		end
 		if regValues[r] and type(regValues[r]) == "string" then
 			return regValues[r]
 		end
@@ -4168,23 +4181,78 @@ local function generateDisassemblyText(decoded)
     return table_concat(lines, "\n")
 end
 
-local function decompileImpl(script, config)
-    local bytecode, err = getBytecode(script)
+local LastDecompileDiagnostics = nil
+
+local function decompileImpl(script, config, providedBytecode)
+    local diagnostics = {
+        bytecodeAvailable = false,
+        sourceGenerated = false,
+        bytecodeBytes = 0,
+        bytecodeVersion = nil,
+        encodingKey = nil,
+        protoCount = 0,
+        logicalInstructionCount = 0,
+        instructionWordCount = 0,
+        opcodeCounts = {},
+        unknownOpcodes = {},
+        parserWarnings = {},
+        cfgWarnings = {},
+        failureStage = nil,
+        failureReason = nil,
+    }
+    LastDecompileDiagnostics = diagnostics
+    local bytecode, err = providedBytecode, nil
+    if type(bytecode) ~= "string" or #bytecode == 0 then
+        bytecode, err = getBytecode(script)
+    end
     if not bytecode then
+        diagnostics.failureStage = "bytecode"
+        diagnostics.failureReason = tostring(err or "No bytecode was returned by the available client API.")
         return "-- Failed to dump bytecode: " .. tostring(err)
     end
+    diagnostics.bytecodeAvailable = true
+    diagnostics.bytecodeBytes = #bytecode
     clearDebugComments()
     local decoded, decodeErr = disassemble(bytecode, config)
     if not decoded then
+        diagnostics.failureStage = "disassembly"
+        diagnostics.failureReason = tostring(decodeErr or "Unknown bytecode parsing failure.")
         return "-- Failed to disassemble bytecode: " .. tostring(decodeErr)
+    end
+    diagnostics.bytecodeVersion = decoded.version
+    diagnostics.encodingKey = decoded.encodingKey
+    diagnostics.protoCount = decoded.protoCount or #(decoded.protos or {})
+    for _, proto in ipairs(decoded.protos or {}) do
+        diagnostics.instructionWordCount += tonumber(proto.instructionCount) or 0
+        diagnostics.logicalInstructionCount += tonumber(proto.logicalInstructionCount) or #(proto.instructions or {})
+        for _, insnData in ipairs(proto.instructions or {}) do
+            local opcodeName = insnData.insn and insnData.insn.name or "UNKNOWN"
+            diagnostics.opcodeCounts[opcodeName] = (diagnostics.opcodeCounts[opcodeName] or 0) + 1
+            if string.sub(opcodeName, 1, 3) == "OP_" then
+                diagnostics.unknownOpcodes[opcodeName] = (diagnostics.unknownOpcodes[opcodeName] or 0) + 1
+            end
+        end
+        for _, warning in ipairs(proto.parseWarnings or {}) do
+            table_insert(diagnostics.parserWarnings, string.format("Proto %d: %s", proto.index or -1, tostring(warning)))
+        end
     end
     local entryProto = decoded.entryProto
     if not entryProto then
+        diagnostics.failureStage = "entry-proto"
+        diagnostics.failureReason = "No entry proto was present in the parsed bytecode."
         return "-- No entry proto"
     end
     local body = decompileProtoBody(entryProto, decoded, 0)
     if not body or body == "" then
+        diagnostics.failureStage = "source-generation"
+        diagnostics.failureReason = "No instructions or decompilation failed."
         return "-- No instructions or decompilation failed"
+    end
+    diagnostics.sourceGenerated = true
+    for _, proto in ipairs(decoded.protos or {}) do
+        for _, warning in ipairs(proto.cfgWarnings or {}) do
+            table_insert(diagnostics.cfgWarnings, string.format("Proto %d: %s", proto.index or -1, tostring(warning)))
+        end
     end
     local debugComments = getDebugComments()
     local result = ""
@@ -4201,14 +4269,20 @@ local function decompileImpl(script, config)
 
     return result
 end
-local function decompiled(script, config)
-	local ok, result = pcall(decompileImpl, script, config)
+local function decompiled(script, config, providedBytecode)
+	local ok, result = pcall(decompileImpl, script, config, providedBytecode)
 	if ok and type(result) == "string" then
 		return result
 	end
 	if not ok then
+		LastDecompileDiagnostics = LastDecompileDiagnostics or {}
+		LastDecompileDiagnostics.failureStage = "decompiler-internal"
+		LastDecompileDiagnostics.failureReason = tostring(result)
 		return "-- Decompiler crashed internally: " .. tostring(result)
 	end
+	LastDecompileDiagnostics = LastDecompileDiagnostics or {}
+	LastDecompileDiagnostics.failureStage = "decompiler-return"
+	LastDecompileDiagnostics.failureReason = "Decompiler returned nil instead of string."
 	return "-- Decompiler returned nil instead of string"
 end
 local arithOpSymbols = {
@@ -4279,9 +4353,24 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		end
 		return ("_upval" .. tostring(upvalIndex))
 	end
+	local function noteInvalidRegister(r)
+			local warning = "Invalid register operand passed to instruction source generation: " .. tostring(r)
+			proto.cfgWarnings = proto.cfgWarnings or {}
+			if not proto._invalidRegisterWarning then
+				table_insert(proto.cfgWarnings, warning)
+				proto._invalidRegisterWarning = true
+			end
+			return "__VELOX_INVALID_REGISTER"
+		end
+	local function isValidRegisterOperand(r)
+		return type(r) == "number" and r >= 0 and r <= 254 and r % 1 == 0
+	end
 	local function getReg(r, ssaVersion)
 
 		r = tonumber(r) or r
+		if not isValidRegisterOperand(r) then
+			return noteInvalidRegister(r)
+		end
 
 		if insnData and insnData.variable and insnData.variable.register == r and insnData.variable.ssaVersion == ssaVersion then
 			return insnData.variable.name
@@ -4381,6 +4470,10 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return nil
 	end
 	local function getRegContent(r, ssaVersion)
+		r = tonumber(r) or r
+		if not isValidRegisterOperand(r) then
+			return noteInvalidRegister(r)
+		end
 		if ssaVariables and ssaVersion then
 			local varKey = r .. "_" .. ssaVersion
 			if ssaVariables[varKey] then
@@ -4418,6 +4511,10 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return regName
 	end
 	local function declReg(r)
+		r = tonumber(r) or r
+		if not isValidRegisterOperand(r) then
+			return noteInvalidRegister(r) .. " = "
+		end
 		local existingName = regNames[r]
 		local originalName = regNames._original and regNames._original[r]
 		if existingName and existingName ~= "r" .. tostring(r) and not existingName:match("^r%d+_%d+$") then
@@ -4456,6 +4553,11 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return getReg(r) .. " = "
 	end
 	local function updateRegContent(r, expr)
+		r = tonumber(r) or r
+		if not isValidRegisterOperand(r) then
+			noteInvalidRegister(r)
+			return
+		end
 		if expr and type(expr) == "string" then
 
 			if expr:match("^table:") or expr:match("^function:") or expr:match("^userdata:") then
@@ -5875,6 +5977,20 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 			addDebugCommentf("parseProto: Proto %d - Feedback: type=%d, pc=%d", protoIndex, slotType, slotPc)
 		end
 	end
+	if version >= 12 and bit_band(proto.typeFlags or 0, 0x08) ~= 0 then
+		if pos >= protoEnd then
+			addDebugCommentf("parseProto: Proto %d - inlinable cost field is missing at the declared proto boundary", protoIndex)
+			return nil, pos
+		end
+		local cost, nextPos = readVarInt(bytecode, pos)
+		if cost == nil or not nextPos or nextPos > protoEnd then
+			addDebugCommentf("parseProto: Proto %d - invalid or truncated inlinable cost field at byte offset %d", protoIndex, pos)
+			return nil, pos
+		end
+		proto.cost = cost
+		proto.isInlinable = true
+		pos = nextPos
+	end
 	if version >= 12 then
 		if pos > protoEnd then
 			addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
@@ -5882,6 +5998,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 		if pos < protoEnd then
 			local skippedBytes = protoEnd - pos
+			proto.opaqueTrailingBytes = skippedBytes
 			local warning = string.format(
 				"Skipped %d unparsed trailing bytes inside the declared prototype body.",
 				skippedBytes
@@ -5899,6 +6016,13 @@ disassemble = function(bytecode, config)
 	addDebugCommentf("disassemble: Bytecode length = %d bytes", #bytecode)
 	local cfgParam = config or Config
 	addDebugCommentf("disassemble: Debug mode = %s", tostring(cfgParam.debugMode))
+	local initialVersion = readU8(bytecode, 0)
+	if initialVersion == 0 then
+		local errorLength, errorStart = readVarInt(bytecode, 1)
+		local compilerMessage = errorLength and bytecode:sub(errorStart + 1, errorStart + errorLength)
+			or "compiler returned an error chunk without a readable message"
+		return nil, "compiler error chunk: " .. tostring(compilerMessage)
+	end
 	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
 	if not encodingKey then
 		addDebugComment("disassemble: Failed to determine encoding key")
@@ -6039,7 +6163,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V24.txt",
+    outputFile = "Decompiled_GameScripts_V25.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
@@ -6253,10 +6377,11 @@ local function updateDecompilerGui(phase, current, total, message, state)
             DecompilerState.moduleScripts
         )
         DecompilerUI.exportedValue.Text = tostring(DecompilerState.exported)
-        DecompilerUI.duplicatesValue.Text = tostring(DecompilerState.duplicates)
-        DecompilerUI.errorsValue.Text = tostring(DecompilerState.failures + DecompilerState.partials)
+        DecompilerUI.partialsValue.Text = tostring(DecompilerState.partials)
+        DecompilerUI.failuresValue.Text = tostring(DecompilerState.failures)
         DecompilerUI.filterSummary.Text = string.format(
-            "Excluded: system %d  |  non-game %d  |  uncertain %d",
+            "Duplicates skipped: %d  |  Excluded: system %d  |  non-game %d  |  uncertain %d",
+            DecompilerState.duplicates,
             DecompilerState.systemExcluded,
             DecompilerState.nonGameExcluded,
             DecompilerState.uncertainSkipped
@@ -6325,7 +6450,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V24",
+        "VELOX HUB  /  DECOMPILER V25",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -6409,9 +6534,9 @@ local function buildDecompilerGui()
     end
 
     local scriptsValue = statCard("GAME SCRIPTS FOUND", 0, 78, "0")
-    local exportedValue = statCard("VALIDATED SOURCES", 0.5, 78, "0")
-    local duplicatesValue = statCard("DUPLICATES SKIPPED", 0, 129, "0")
-    local errorsValue = statCard("FAILED / PARTIAL", 0.5, 129, "0")
+    local exportedValue = statCard("VALIDATED (SYNTAX)", 0.5, 78, "0")
+    local partialsValue = statCard("PARTIAL / UNVERIFIED", 0, 129, "0")
+    local failuresValue = statCard("FAILED", 0.5, 129, "0")
 
     local filterSummary = uiLabel(
         dashboard, "Excluded: system 0  |  non-game 0  |  uncertain 0", 9,
@@ -6496,6 +6621,8 @@ local function buildDecompilerGui()
     -- far below that limit while retaining the complete report in memory/on disk.
     local REPORT_PAGE_CHARS = 40000
     local currentReportPage = 1
+    local cachedReport = nil
+    local cachedPageRanges = {}
     local function renderReportPage(requestedPage)
         local report = DecompilerState.lastOutput
         if type(report) ~= "string" or report == "" then
@@ -6505,25 +6632,29 @@ local function buildDecompilerGui()
         -- Precompute contiguous UTF-8-safe byte ranges. Using the previous
         -- page's actual end avoids dropping bytes when a multibyte character
         -- lands exactly on a page boundary.
-        local pageRanges = {}
-        local firstByte = 1
-        while firstByte <= #report do
-            local lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
-            while lastByte < #report do
-                local nextByte = string.byte(report, lastByte + 1)
-                if nextByte and nextByte >= 128 and nextByte <= 191 then
-                    lastByte -= 1
-                else
-                    break
+        if cachedReport ~= report then
+            local pageRanges = {}
+            local firstByte = 1
+            while firstByte <= #report do
+                local lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
+                while lastByte < #report do
+                    local nextByte = string.byte(report, lastByte + 1)
+                    if nextByte and nextByte >= 128 and nextByte <= 191 then
+                        lastByte -= 1
+                    else
+                        break
+                    end
                 end
+                if lastByte < firstByte then
+                    lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
+                end
+                pageRanges[#pageRanges + 1] = {firstByte, lastByte}
+                firstByte = lastByte + 1
             end
-            if lastByte < firstByte then
-                lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
-            end
-            pageRanges[#pageRanges + 1] = {firstByte, lastByte}
-            firstByte = lastByte + 1
+            cachedReport = report
+            cachedPageRanges = pageRanges
         end
-
+        local pageRanges = cachedPageRanges
         local pageCount = math.max(1, #pageRanges)
         currentReportPage = math.clamp(math.floor(tonumber(requestedPage) or 1), 1, pageCount)
         local pageRange = pageRanges[currentReportPage]
@@ -6634,8 +6765,8 @@ local function buildDecompilerGui()
     DecompilerUI.phase = phase
     DecompilerUI.scriptsValue = scriptsValue
     DecompilerUI.exportedValue = exportedValue
-    DecompilerUI.duplicatesValue = duplicatesValue
-    DecompilerUI.errorsValue = errorsValue
+    DecompilerUI.partialsValue = partialsValue
+    DecompilerUI.failuresValue = failuresValue
     DecompilerUI.filterSummary = filterSummary
     DecompilerUI.activity = activity
 
@@ -6944,13 +7075,13 @@ end
 
 local function assessDecompiledSource(source)
 	if type(source) ~= "string" then
-		return "FAILED", "Decompiler returned a non-string result."
+		return "FAILED", "Decompiler returned a non-string result.", false
 	end
 
 	local trimmed = source:match("^%s*(.-)%s*$") or source
 	local lowered = string.lower(trimmed)
 	if trimmed == "" then
-		return "FAILED", "Decompiler returned empty source."
+		return "FAILED", "Decompiler returned empty source.", false
 	end
 
 	local failurePrefixes = {
@@ -6963,7 +7094,7 @@ local function assessDecompiledSource(source)
 	}
 	for _, prefix in ipairs(failurePrefixes) do
 		if string.sub(lowered, 1, #prefix) == prefix then
-			return "FAILED", trimmed
+			return "FAILED", trimmed, false
 		end
 	end
 
@@ -7006,12 +7137,12 @@ local function assessDecompiledSource(source)
 	end
 
 	if #issues > 0 then
-		return "PARTIAL", table_concat(issues, "\n")
+		return "PARTIAL", table_concat(issues, "\n"), syntaxChecked
 	end
 	if not syntaxChecked then
-		return "PARTIAL", "Source was not syntax-validated."
+		return "PARTIAL", "Source was not syntax-validated.", false
 	end
-	return "SUCCESS", "Luau syntax validation passed; semantic equivalence is not guaranteed."
+	return "SUCCESS", "Luau syntax validation passed; semantic equivalence is not guaranteed.", true
 end
 
 local function buildDisassemblyDiagnostic(rawBytecode)
@@ -7075,16 +7206,35 @@ local function startAutoDecompile()
     resetDecompilerStats()
 
     task.spawn(function()
-        -- Protect the whole scan worker so an unexpected runtime error cannot
-        -- leave the GUI permanently stuck in the running state.
+        -- Keep completed work outside the xpcall closure. If a later item or report/UI
+        -- operation throws, the outer handler can still persist all finished results.
+        local workerArtifacts = {
+            output = {}, partialOutput = {}, excludedDetails = {}, failures = {},
+            disassemblyDiagnostics = {}, records = {}, failureReasonCounts = {},
+            saved = false, finalText = nil,
+        }
+        -- Protect the whole scan worker so one unexpected runtime error cannot
+        -- leave the GUI permanently stuck or discard already reconstructed source.
         local workerOk, workerError = xpcall(function()
         local startedAt = os.clock()
         local targets = {}
-        local output = {}
-        local partialOutput = {}
-        local excludedDetails = {}
-        local failures = {}
-        local disassemblyDiagnostics = {}
+        local output = workerArtifacts.output
+        local partialOutput = workerArtifacts.partialOutput
+        local excludedDetails = workerArtifacts.excludedDetails
+        local failures = workerArtifacts.failures
+        local disassemblyDiagnostics = workerArtifacts.disassemblyDiagnostics
+        local records = workerArtifacts.records
+        local failureReasonCounts = workerArtifacts.failureReasonCounts
+        local function countReason(reason)
+            local text = tostring(reason or "Unspecified diagnostic")
+            text = text:match("^([^\r\n]+)") or text
+            -- Collapse prototype-specific copies of the same parser/rebuild issue
+            -- into one useful frequency bucket.
+            text = text:gsub("^Proto %d+: ?", "")
+            text = text:gsub("[Pp]roto %d+", "Proto #")
+            text = text:gsub("%s+", " "):sub(1, 220)
+            failureReasonCounts[text] = (failureReasonCounts[text] or 0) + 1
+        end
         local successfulBytecode = {}
         local partialBytecode = {}
         local failedBytecode = {}
@@ -7100,7 +7250,7 @@ local function startAutoDecompile()
                 "Could not enumerate client-visible descendants.",
                 "ERROR"
             )
-            return
+            error("Could not enumerate client-visible descendants: " .. tostring(descendants))
         end
 
         DecompilerState.instances = #descendants
@@ -7116,7 +7266,21 @@ local function startAutoDecompile()
                 break
             end
 
-            local eligible, classification, excludedKind = classifyGameSpecificInstance(instance)
+            local classifyOk, eligible, classification, excludedKind = pcall(classifyGameSpecificInstance, instance)
+            if not classifyOk then
+                local classifyError = eligible
+                eligible = false
+                classification = nil
+                excludedKind = "Script"
+                DecompilerState.filteredScripts += 1
+                DecompilerState.uncertainSkipped += 1
+                if #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                    excludedDetails[#excludedDetails + 1] = string.format(
+                        "-- [Script] %s | Excluded: classification error: %s",
+                        getSafePath(instance), tostring(classifyError)
+                    )
+                end
+            end
             if eligible then
                 targets[#targets + 1] = {
                     instance = instance,
@@ -7196,35 +7360,45 @@ local function startAutoDecompile()
                 break
             end
 
-            local rawBytecode = getRawBytecode(item.instance)
+            local bytecodeOk, rawBytecode = pcall(getRawBytecode, item.instance)
+            if not bytecodeOk then
+                rawBytecode = nil
+            end
             local duplicatePath = nil
             local duplicateKind = nil
             local failureReason = nil
             local sourceText = nil
             local resultStatus = nil
+            local qualityReason = nil
+            local syntaxChecked = false
+            local coreDiagnostics = {}
 
             if rawBytecode and successfulBytecode[rawBytecode] then
                 duplicatePath = successfulBytecode[rawBytecode]
                 duplicateKind = "validated"
                 DecompilerState.duplicates += 1
+                resultStatus = "DUPLICATE_SKIPPED"
             elseif rawBytecode and partialBytecode[rawBytecode] then
                 duplicatePath = partialBytecode[rawBytecode]
                 duplicateKind = "partial"
                 DecompilerState.duplicates += 1
+                resultStatus = "DUPLICATE_SKIPPED"
             elseif rawBytecode and failedBytecode[rawBytecode] then
                 duplicatePath = failedBytecode[rawBytecode].path
                 duplicateKind = "failed"
                 failureReason = failedBytecode[rawBytecode].reason
                 DecompilerState.duplicates += 1
+                resultStatus = "DUPLICATE_SKIPPED"
             else
-                local callOk, result = pcall(decompileFunction, item.instance)
+                LastDecompileDiagnostics = nil
+                local callOk, result = pcall(decompileFunction, item.instance, nil, rawBytecode)
+                coreDiagnostics = LastDecompileDiagnostics or {}
                 local quality = "FAILED"
-                local qualityReason
                 if not callOk then
                     failureReason = "Decompiler call error: " .. tostring(result)
                     resultStatus = "FAILED"
                 else
-                    quality, qualityReason = assessDecompiledSource(result)
+                    quality, qualityReason, syntaxChecked = assessDecompiledSource(result)
                     resultStatus = quality
                     sourceText = result
                 end
@@ -7244,12 +7418,27 @@ local function startAutoDecompile()
                             reason = failureReason,
                         }
                     end
+                    local diagnosticLines = {}
+                    if coreDiagnostics.failureStage then
+                        diagnosticLines[#diagnosticLines + 1] = "Failure stage: " .. tostring(coreDiagnostics.failureStage)
+                    end
+                    for _, warning in ipairs(coreDiagnostics.parserWarnings or {}) do
+                        diagnosticLines[#diagnosticLines + 1] = "Parser: " .. tostring(warning)
+                    end
+                    for _, warning in ipairs(coreDiagnostics.cfgWarnings or {}) do
+                        diagnosticLines[#diagnosticLines + 1] = "Reconstruction: " .. tostring(warning)
+                    end
+                    if #diagnosticLines == 0 then
+                        diagnosticLines[1] = "No additional parser or reconstruction details were captured."
+                    end
                     disassemblyDiagnostics[#disassemblyDiagnostics + 1] = string.format(
-                        "\n\n-- [%s] %s\n-- Reason: %s\n\n%s",
+                        "\n\n-- [%s] %s\n-- Reason: %s\n-- Bytecode: %d bytes | version %s\n%s",
                         item.kind,
                         item.path,
                         failureReason,
-                        buildDisassemblyDiagnostic(rawBytecode)
+                        tonumber(coreDiagnostics.bytecodeBytes) or (rawBytecode and #rawBytecode or 0),
+                        tostring(coreDiagnostics.bytecodeVersion or "unknown"),
+                        table.concat(diagnosticLines, "\n")
                     )
                 elseif quality == "PARTIAL" then
                     DecompilerState.partials += 1
@@ -7276,6 +7465,53 @@ local function startAutoDecompile()
                     )
                 end
             end
+            local recordStatus = resultStatus or "FAILED"
+            if recordStatus == "SUCCESS" then
+                recordStatus = "VALIDATED"
+            end
+            local syntaxStatus = "Not run"
+            if resultStatus ~= "DUPLICATE_SKIPPED" then
+                if syntaxChecked then
+                    syntaxStatus = "Passed"
+                elseif sourceText and (tostring(qualityReason):find("syntax validation failed", 1, true)
+                    or tostring(qualityReason):find("syntax checker raised", 1, true)) then
+                    syntaxStatus = "Failed"
+                elseif sourceText and tostring(qualityReason):find("syntax validation unavailable", 1, true) then
+                    syntaxStatus = "Unavailable"
+                elseif sourceText and tostring(qualityReason):find("not syntax%-validated") then
+                    syntaxStatus = "Unavailable"
+                elseif sourceText then
+                    syntaxStatus = "Unavailable / not confirmed"
+                end
+            end
+            local record = {
+                name = tostring(item.instance and item.instance.Name or "<unnamed>"),
+                path = item.path,
+                kind = item.kind,
+                status = recordStatus,
+                reason = (duplicatePath and ("Duplicate bytecode of " .. tostring(duplicatePath)))
+                    or failureReason
+                    or ((recordStatus == "PARTIAL" or recordStatus == "FAILED") and qualityReason or nil),
+                sourceGenerated = coreDiagnostics and coreDiagnostics.sourceGenerated == true,
+                syntaxStatus = syntaxStatus,
+                bytecodeBytes = coreDiagnostics and coreDiagnostics.bytecodeBytes or (rawBytecode and #rawBytecode or 0),
+                bytecodeVersion = coreDiagnostics and coreDiagnostics.bytecodeVersion or nil,
+                encodingKey = coreDiagnostics and coreDiagnostics.encodingKey or nil,
+                protoCount = coreDiagnostics and coreDiagnostics.protoCount or nil,
+                unknownOpcodes = coreDiagnostics and coreDiagnostics.unknownOpcodes or {},
+                logicalInstructionCount = coreDiagnostics and coreDiagnostics.logicalInstructionCount or nil,
+                instructionWordCount = coreDiagnostics and coreDiagnostics.instructionWordCount or nil,
+                parserWarnings = coreDiagnostics and coreDiagnostics.parserWarnings or {},
+                cfgWarnings = coreDiagnostics and coreDiagnostics.cfgWarnings or {},
+                failureStage = coreDiagnostics and coreDiagnostics.failureStage or nil,
+            }
+            records[#records + 1] = record
+            if record.reason and record.status ~= "DUPLICATE_SKIPPED" then
+                countReason(record.reason)
+            end
+            for _, warning in ipairs(record.parserWarnings) do countReason(warning) end
+            for _, warning in ipairs(record.cfgWarnings) do countReason(warning) end
+
             DecompilerState.current = index
 
             local activity
@@ -7298,12 +7534,12 @@ local function startAutoDecompile()
                     index,
                     #targets,
                     string.format(
-                        "%s\nValidated: %d | Partial: %d | Duplicates: %d | Errors: %d | Excluded: %d",
+                        "%s\nValidated: %d | Partial: %d | Failed: %d | Duplicates: %d | Excluded: %d",
                         activity,
                         DecompilerState.exported,
                         DecompilerState.partials,
-                        DecompilerState.duplicates,
                         DecompilerState.failures,
+                        DecompilerState.duplicates,
                         DecompilerState.filteredScripts
                     ),
                     "SCANNING"
@@ -7347,7 +7583,7 @@ local function startAutoDecompile()
                 DecompilerState.localScripts,
                 DecompilerState.moduleScripts
             ),
-            string.format("-- Successfully decompiled: %d", DecompilerState.exported),
+            string.format("-- Validated (Luau syntax passed; semantics not proven): %d", DecompilerState.exported),
             string.format("-- Partial / unverified: %d", DecompilerState.partials),
             string.format("-- Failed: %d", DecompilerState.failures),
             string.format("-- Duplicate bytecode entries skipped: %d", DecompilerState.duplicates),
@@ -7374,6 +7610,54 @@ local function startAutoDecompile()
                 DecompilerSettings.maxExcludedDetails,
                 DecompilerState.filteredScripts - #excludedDetails
             )
+        end
+
+        report[#report + 1] = ""
+        report[#report + 1] = "-- Failure / Warning Reason Summary"
+        local reasonRows = {}
+        for reason, count in pairs(failureReasonCounts) do
+            reasonRows[#reasonRows + 1] = {reason = reason, count = count}
+        end
+        table.sort(reasonRows, function(a, b)
+            if a.count == b.count then return a.reason < b.reason end
+            return a.count > b.count
+        end)
+        if #reasonRows == 0 then
+            report[#report + 1] = "-- No failure or reconstruction warning reasons were recorded."
+        else
+            for i = 1, math.min(#reasonRows, 30) do
+                local row = reasonRows[i]
+                report[#report + 1] = string.format("-- %dx | %s", row.count, row.reason)
+            end
+        end
+        report[#report + 1] = ""
+        report[#report + 1] = "-- Per-Script Diagnostics"
+        for _, record in ipairs(records) do
+            report[#report + 1] = string.format("-- [%s] %s | %s", record.kind, record.path, record.status)
+            report[#report + 1] = string.format("-- Name: %s | Source generated: %s | Syntax validation: %s",
+                record.name, tostring(record.sourceGenerated), record.syntaxStatus)
+            report[#report + 1] = string.format("-- Bytecode: %d bytes | Version: %s | Encoding key: %s | Prototypes: %s | Instructions: %s words / %s logical",
+                tonumber(record.bytecodeBytes) or 0,
+                tostring(record.bytecodeVersion or "unknown"),
+                tostring(record.encodingKey or "unknown"),
+                tostring(record.protoCount or "unknown"),
+                tostring(record.instructionWordCount or "unknown"),
+                tostring(record.logicalInstructionCount or "unknown"))
+            if record.failureStage then
+                report[#report + 1] = "-- Failure stage: " .. tostring(record.failureStage)
+            end
+            if record.reason then
+                report[#report + 1] = "-- Reason: " .. tostring(record.reason):gsub("\n", " | ")
+            end
+            for _, warning in ipairs(record.parserWarnings) do
+                report[#report + 1] = "-- Parser warning: " .. tostring(warning)
+            end
+            for _, warning in ipairs(record.cfgWarnings) do
+                report[#report + 1] = "-- Reconstruction warning: " .. tostring(warning)
+            end
+            for opcodeName, count in pairs(record.unknownOpcodes) do
+                report[#report + 1] = string.format("-- Unsupported/unknown opcode: %s (%d occurrences)", opcodeName, count)
+            end
         end
 
         table_insert(report, "")
@@ -7429,6 +7713,7 @@ local function startAutoDecompile()
         local finalText = table.concat(report, "\n")
         -- Preserve the complete report; do not send it to a single Roblox Text property.
         DecompilerState.lastOutput = finalText
+        workerArtifacts.finalText = finalText
         updateDecompilerGui(
             "Saving",
             DecompilerState.current,
@@ -7441,6 +7726,9 @@ local function startAutoDecompile()
         local saveOk, saveError = pcall(writefile, DecompilerSettings.outputFile, finalText)
         DecompilerState.running = false
 
+        if saveOk then
+            workerArtifacts.saved = true
+        end
         if not saveOk then
             updateDecompilerGui(
                 "Save failed",
@@ -7479,7 +7767,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V24] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V25] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -7503,6 +7791,37 @@ local function startAutoDecompile()
         if not workerOk then
             DecompilerState.running = false
             local message = tostring(workerError)
+            if not workerArtifacts.saved and type(writefile) == "function" then
+                local emergencyText = workerArtifacts.finalText
+                if type(emergencyText) ~= "string" or emergencyText == "" then
+                    local emergency = {
+                        "-- Velox Hub Decompiler V25",
+                        "-- Decompilation Status: Interrupted by worker error",
+                        "-- Worker error: " .. message,
+                        string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
+                            DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
+                        "--",
+                        "-- Completed validated source",
+                    }
+                    for _, section in ipairs(workerArtifacts.output) do emergency[#emergency + 1] = section end
+                    emergency[#emergency + 1] = "-- Completed partial source"
+                    for _, section in ipairs(workerArtifacts.partialOutput) do emergency[#emergency + 1] = section end
+                    emergency[#emergency + 1] = "-- Completed failures"
+                    for _, section in ipairs(workerArtifacts.failures) do emergency[#emergency + 1] = section end
+                    emergency[#emergency + 1] = "-- Worker stopped before the full diagnostic report could be assembled."
+                    emergencyText = table.concat(emergency, "\n")
+                end
+                local emergencySaveOk, emergencySaveError = pcall(writefile, DecompilerSettings.outputFile, emergencyText)
+                if emergencySaveOk then
+                    workerArtifacts.saved = true
+                    DecompilerState.lastOutput = emergencyText
+                    pcall(function()
+                        if DecompilerUI.renderReportPage then DecompilerUI.renderReportPage(1) end
+                    end)
+                else
+                    warn("[Velox Decompiler] Emergency export failed: " .. tostring(emergencySaveError))
+                end
+            end
             pcall(
                 updateDecompilerGui,
                 "Worker error",
@@ -7528,7 +7847,7 @@ else
         "Ready",
         0,
         0,
-        "V24: paginated large-report viewer; game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
+        "V25: paginated large-report viewer; distinct result statuses and diagnostics; game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
         "READY"
     )
 end
