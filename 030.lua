@@ -48,6 +48,11 @@ local LastEarlyBlockAt = 0
 local LastStepbackAt = 0
 local LastDunkAt = 0
 local LastMeterWarning = 0
+local LastMeterScanAt = 0
+local CachedMeterOuter
+local CachedMeterInner
+local CachedMeterGreen
+local CachedMeterFill
 local LastHoopScanAt = 0
 local CachedHoopPosition
 local PreviousPossession = 0
@@ -897,33 +902,41 @@ local function GetOpponent(State)
 end
 
 local function GetOpponentVelocity(Opponent, OpponentPosition, Now)
-    local Velocity = Opponent and (
-        Opponent.vel
-        or Opponent.Vel
-        or Opponent.velocity
-        or Opponent.Velocity
-    )
+    if not OpponentPosition then
+        LastOpponentPosition = nil
+        LastOpponentSampleAt = 0
+        LastOpponentVelocity = Vector3.zero
+        return Vector3.zero
+    end
 
-    if typeof(Velocity) ~= "Vector3" then
-        Velocity = Vector3.zero
+    local Velocity
+    if Opponent then
+        local Candidate = Opponent.vel
+            or Opponent.Vel
+            or Opponent.velocity
+            or Opponent.Velocity
 
-        if LastOpponentPosition and LastOpponentSampleAt > 0 then
-            local Elapsed = math.max(0.025, Now - LastOpponentSampleAt)
-            Velocity = (OpponentPosition - LastOpponentPosition) / Elapsed
+        if typeof(Candidate) == "Vector3" then
+            Velocity = Vector3.new(Candidate.X, 0, Candidate.Z)
         end
     end
 
-    Velocity = Vector3.new(Velocity.X, 0, Velocity.Z)
+    if (not Velocity or Velocity.Magnitude < 0.05)
+        and LastOpponentPosition
+        and LastOpponentSampleAt > 0
+    then
+        local Elapsed = math.max(0.025, Now - LastOpponentSampleAt)
+        Velocity = (OpponentPosition - LastOpponentPosition) / Elapsed
+        Velocity = Vector3.new(Velocity.X, 0, Velocity.Z)
+    end
 
+    Velocity = Velocity or Vector3.zero
     if Velocity.Magnitude > 34 then
         Velocity = Velocity.Unit * 34
     end
 
-    if OpponentPosition then
-        LastOpponentPosition = OpponentPosition
-        LastOpponentSampleAt = Now
-    end
-
+    LastOpponentPosition = OpponentPosition
+    LastOpponentSampleAt = Now
     LastOpponentVelocity = Velocity
     return Velocity
 end
@@ -932,30 +945,14 @@ local function GetHoopPosition(State)
     local Court = State and State.court
 
     if Court then
-        local Rim = Court.Rim or Court.rim
-        if typeof(Rim) == "Instance" and Rim:IsA("BasePart") then
-            return Rim.Position
-        end
-
         local Origin = GetCourtOrigin(State)
-        local RimY = tonumber(Court.RimY or Court.rimY)
-        if Origin and RimY then
-            return Origin + Vector3.new(0, RimY, 0)
-        end
 
-        for _, Name in ipairs({
-            "RimPosition",
-            "HoopPosition",
-            "rim",
-            "hoop",
-            "Hoop",
-            "Basket"
-        }) do
+        for _, Name in ipairs({"Rim", "rim", "RimPosition", "HoopPosition", "Hoop", "hoop", "Basket"}) do
             local Success, Value = pcall(function()
                 return Court[Name]
             end)
 
-            if Success then
+            if Success and Value ~= nil then
                 if typeof(Value) == "Instance" and Value:IsA("Model") then
                     for _, Part in ipairs(Value:GetDescendants()) do
                         if Part:IsA("BasePart") then
@@ -982,6 +979,11 @@ local function GetHoopPosition(State)
                 return Position
             end
         end
+
+        local RimY = tonumber(Court.RimY or Court.rimY)
+        if Origin and RimY then
+            return Origin + Vector3.new(0, RimY, 0)
+        end
     end
 
     local Root = GetRoot()
@@ -989,14 +991,15 @@ local function GetHoopPosition(State)
         return nil
     end
 
-    if CachedHoopPosition
+    local Now = os.clock()
+    local CacheValid = CachedHoopPosition
         and (CachedHoopPosition - Root.Position).Magnitude < 300
-        and os.clock() - LastHoopScanAt < 1
-    then
-        return CachedHoopPosition
+
+    if Now - LastHoopScanAt < (CacheValid and 1.0 or 2.5) then
+        return CacheValid and CachedHoopPosition or nil
     end
 
-    LastHoopScanAt = os.clock()
+    LastHoopScanAt = Now
     local Closest
     local ClosestDistance = math.huge
 
@@ -1424,46 +1427,29 @@ local function ReleaseMovementKeys()
     end
 end
 
-local function DirectMatchMovement(State, Direction, Speed, Origin, Sprint, BoundaryMargin)
-    local Root = GetRoot()
-    local Me = State and State.me
+Player.CharacterRemoving:Connect(function()
+    ReleaseMovementKeys()
+    LastMovePosition = nil
+    LastMoveProgress = 0
+    CachedMeterOuter = nil
+    CachedMeterInner = nil
+    CachedMeterGreen = nil
+    CachedMeterFill = nil
+    LastMeterScanAt = 0
+end)
 
-    if not Root or not Me or typeof(Me.pos) ~= "Vector3" then
-        return
-    end
-
-    local Delta = Direction * Speed * 0.20
-    local NewPosition = Me.pos + Delta
-    local Bounds = Config.BOUNDS
-
-    if type(Bounds) == "table" then
-        local Margin = math.max(0, tonumber(BoundaryMargin) or 2.8)
-        NewPosition = Vector3.new(
-            math.clamp(NewPosition.X, (tonumber(Bounds.MinX) or -6.5) + Margin, (tonumber(Bounds.MaxX) or 49) - Margin),
-            Me.pos.Y,
-            math.clamp(NewPosition.Z, -(tonumber(Bounds.MaxZ) or 25) + Margin, (tonumber(Bounds.MaxZ) or 25) - Margin)
-        )
-    end
-
-    Me.pos = Vector3.new(
-        NewPosition.X,
-        Me.pos.Y,
-        NewPosition.Z
-    )
-
-    Me.want = Direction * Speed
-    Me.vel = Direction * Speed
-    Me.face = Direction
-    Me.sprint = Sprint == true
-    Me.sprinting = Sprint == true
-
-    local WorldPosition = Origin and (Origin + Me.pos) or (Root.Position + Delta)
-    WorldPosition = Vector3.new(WorldPosition.X, Root.Position.Y, WorldPosition.Z)
-
-    local NewCFrame = CFrame.lookAt(WorldPosition, WorldPosition + Direction)
-    Me.rootCF = NewCFrame
-    Root.CFrame = NewCFrame
-end
+Player.CharacterAdded:Connect(function()
+    ReleaseMovementKeys()
+    LastMovePosition = nil
+    LastMoveProgress = 0
+    CachedHoopPosition = nil
+    LastHoopScanAt = 0
+    CachedMeterOuter = nil
+    CachedMeterInner = nil
+    CachedMeterGreen = nil
+    CachedMeterFill = nil
+    LastMeterScanAt = 0
+end)
 
 local function SetBasketballMovement(HUD, State, Target, Sprint, BoundaryMargin)
     local Root = GetRoot()
@@ -1504,7 +1490,7 @@ local function SetBasketballMovement(HUD, State, Target, Sprint, BoundaryMargin)
     local Stats = Me.stats or {}
     local BaseSpeed = Sprint and (tonumber(Stats.Sprint) or 21.4)
         or (tonumber(Stats.Run) or 15.4)
-    local Speed = math.clamp(BaseSpeed * (Sprint and 1.28 or 1.12), 12, 32)
+    local Speed = math.clamp(BaseSpeed * (Sprint and 1.08 or 1.02), 10, 29)
 
     Me.want = Direction * Speed
     Me.face = Direction
@@ -1529,8 +1515,13 @@ local function SetBasketballMovement(HUD, State, Target, Sprint, BoundaryMargin)
         LastMoveProgress = Now
     end
 
-    if Now - LastMoveProgress > 0.28 then
-        DirectMatchMovement(State, Direction, Speed, Origin, Sprint, BoundaryMargin)
+    if Now - LastMoveProgress > 0.65 then
+        ReleaseMovementKeys()
+        SetMovementKeys(Direction)
+        if HUD and HUD.Input then
+            HUD.Input.Move = Vector2.new(Direction.X, -Direction.Z)
+            HUD.Input.Sprint = Sprint == true
+        end
         LastMovePosition = Root.Position
         LastMoveProgress = Now
     end
@@ -1555,6 +1546,26 @@ local function IsGuiBranchVisible(Object, StopAt)
 end
 
 local function FindShotMeter(HUD)
+    if CachedMeterOuter and CachedMeterInner and CachedMeterGreen and CachedMeterFill
+        and CachedMeterOuter.Parent
+        and CachedMeterInner.Parent == CachedMeterOuter
+        and CachedMeterGreen.Parent == CachedMeterInner
+        and CachedMeterFill.Parent == CachedMeterInner
+        and IsGuiBranchVisible(CachedMeterOuter, PlayerGui)
+    then
+        return CachedMeterOuter, CachedMeterInner, CachedMeterGreen, CachedMeterFill
+    end
+
+    if os.clock() - LastMeterScanAt < 0.25 then
+        return nil, nil, nil, nil
+    end
+    LastMeterScanAt = os.clock()
+
+    CachedMeterOuter = nil
+    CachedMeterInner = nil
+    CachedMeterGreen = nil
+    CachedMeterFill = nil
+
     local Roots = {}
     local function AddRoot(Root)
         if Root then
@@ -1585,6 +1596,10 @@ local function FindShotMeter(HUD)
                     and Fill:IsA("GuiObject")
                     and IsGuiBranchVisible(Object, Root)
                 then
+                    CachedMeterOuter = Object
+                    CachedMeterInner = Inner
+                    CachedMeterGreen = Green
+                    CachedMeterFill = Fill
                     return Object, Inner, Green, Fill
                 end
             end
@@ -1596,7 +1611,14 @@ local function FindShotMeter(HUD)
                 local Fill = Inner and Inner:FindFirstChild("Fill")
                 local Outer = Inner and Inner.Parent
 
-                if Fill and Fill:IsA("GuiObject") and Outer and Outer:IsA("GuiObject") then
+                if Fill and Fill:IsA("GuiObject")
+                    and Outer and Outer:IsA("GuiObject")
+                    and IsGuiBranchVisible(Outer, Root)
+                then
+                    CachedMeterOuter = Outer
+                    CachedMeterInner = Inner
+                    CachedMeterGreen = Green
+                    CachedMeterFill = Fill
                     return Outer, Inner, Green, Fill
                 end
             end
@@ -1643,7 +1665,7 @@ end
 
 local ShotBusy = false
 
-local function AutoShoot(HUD, State)
+local function AutoShoot(HUD, State, Match)
     if ShotBusy or os.clock() - LastShotAt < 0.55 then
         return
     end
@@ -1657,13 +1679,32 @@ local function AutoShoot(HUD, State)
     local PreviousFillY
     local PreviousMeterValue
     local MeterDetected = false
+    local LastStateRefresh = 0
+    local LiveState = State
     local MeterValueDetected = false
     local GreenReached = false
     local Timeout = 2.2
 
     local Success, ErrorMessage = pcall(function()
         while Flags.AutoPlayBasketball and os.clock() - Started < Timeout do
-            local FillY, GreenTop, GreenBottom, Geometry, MeterValue = GetMeterSample(HUD, State)
+            local SampleNow = os.clock()
+            if Match and type(Match.Debug) == "function" and SampleNow - LastStateRefresh >= 0.04 then
+                local StateSuccess, FreshState = pcall(Match.Debug)
+                if StateSuccess and type(FreshState) == "table" then
+                    LiveState = FreshState
+                end
+                LastStateRefresh = SampleNow
+            end
+
+            if LiveState and LiveState.phase and LiveState.phase ~= "live" then
+                break
+            end
+
+            if LiveState and LiveState.poss == 2 and not LiveState.shot then
+                break
+            end
+
+            local FillY, GreenTop, GreenBottom, Geometry, MeterValue = GetMeterSample(HUD, LiveState)
 
             if FillY and GreenTop and GreenBottom then
                 MeterDetected = true
@@ -1877,13 +1918,16 @@ local function GetShotContest(Root, HoopPosition, OpponentPosition)
 end
 
 local function GetShotDecision(State, Me, Root, HoopPosition, OpponentPosition, HoopDistance, ShotClock)
-    if not Me or not Root or not HoopPosition then
+    if not Me or not Root or not HoopPosition or typeof(Me.pos) ~= "Vector3" then
         return false, 0, 1
     end
 
     local Stats = Me.stats or {}
+    local LocalPosition = Vector3.new(Me.pos.X, 0, Me.pos.Z)
+    local ShotDistance = LocalPosition.Magnitude
     local Range = tonumber(Stats.Range) or 28
-    if HoopDistance > Range or HoopDistance < 12.8 then
+
+    if ShotDistance > Range or HoopDistance < 12.8 then
         return false, 0, Range
     end
 
@@ -1895,17 +1939,18 @@ local function GetShotDecision(State, Me, Root, HoopPosition, OpponentPosition, 
     local Probability
 
     if HoopsConfig and type(HoopsConfig.botPct) == "function" then
-        local Success, Result = pcall(HoopsConfig.botPct, Stats, HoopDistance, Contest)
+        local Success, Result = pcall(HoopsConfig.botPct, Stats, ShotDistance, Contest)
         if Success and tonumber(Result) then
             Probability = tonumber(Result)
         end
     end
 
     if not Probability then
-        local DistanceFactor = math.clamp(1 - HoopDistance / math.max(1, Range) * 0.46, 0.28, 0.86)
+        local DistanceFactor = math.clamp(1 - ShotDistance / math.max(1, Range) * 0.46, 0.28, 0.86)
         Probability = math.clamp(DistanceFactor - Contest * 0.52, 0.08, 0.92)
     end
 
+    Probability = math.clamp(Probability, 0, 1)
     local ExpectedValue = Probability * Points * (1 - 0.25 * Contest)
     local Level = math.clamp(tonumber(Stats.Level) or 0, 0, 1)
     local Sharp = math.clamp(tonumber(Stats.Sharp) or 0, 0, 1)
@@ -1915,11 +1960,12 @@ local function GetShotDecision(State, Me, Root, HoopPosition, OpponentPosition, 
         Threshold = Threshold - 0.2
     end
 
-    local Open = Contest <= 0.28 and not IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
-    local InThreeRange = IsThree or HoopDistance <= Range - 3.0
+    local Open = Contest <= 0.28
+        and not IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
+    local InThreeRange = IsThree or ShotDistance <= Range - 3.0
     local GoodShot = Open and InThreeRange and ExpectedValue >= Threshold
 
-    return GoodShot, Contest, Range
+    return GoodShot, Contest, Range, ExpectedValue, ShotDistance, IsThree
 end
 
 local function StopBasketballMovement(HUD, State)
@@ -1938,25 +1984,25 @@ local function StopBasketballMovement(HUD, State)
         Me.sprinting = false
     end
 
-    local Humanoid = GetHumanoid()
-
-    if Humanoid then
-        Humanoid:Move(Vector3.zero, false)
-    end
+    LastMovePosition = nil
+    LastMoveProgress = 0
 end
 
-local function RunBasketballStep(HUD, State)
+local function RunBasketballStep(HUD, State, Match)
     if not State or type(State) ~= "table" then
+        StopBasketballMovement(HUD)
         return
     end
 
     local Me = State.me
     if type(Me) ~= "table" then
+        StopBasketballMovement(HUD, State)
         return
     end
 
     local Root = GetRoot()
     if not Root then
+        StopBasketballMovement(HUD, State)
         return
     end
 
@@ -2020,11 +2066,10 @@ local function RunBasketballStep(HUD, State)
     end
 
     local Ball = State.ball
-    local BallFree = Possession ~= 2 and not MeHasBall and not OpponentHasBall and (
-        State.loose == true
-        or BlockedShotLoose
-        or MissedShotLoose
-        or (not CurrentShot and type(Ball) == "table" and Ball.Live == true)
+    local ExplicitLoose = State.loose == true or BlockedShotLoose or MissedShotLoose
+    local BallFree = not MeHasBall and not OpponentHasBall and (
+        ExplicitLoose
+        or (Possession == 0 and not CurrentShot and type(Ball) == "table" and Ball.Live == true)
     )
 
     if BallFree then
@@ -2100,14 +2145,14 @@ local function RunBasketballStep(HUD, State)
         if StepbackShotPending and Now >= StepbackShotAt then
             StepbackShotPending = false
             StopBasketballMovement(HUD, State)
-            AutoShoot(HUD, State)
+            AutoShoot(HUD, State, Match)
             return
         end
 
         if ShotClock <= 1.8 and HoopDistance > DunkRange then
             AttackPlan = "shoot"
             StopBasketballMovement(HUD, State)
-            AutoShoot(HUD, State)
+            AutoShoot(HUD, State, Match)
             return
         end
 
@@ -2161,8 +2206,15 @@ local function RunBasketballStep(HUD, State)
         end
 
         if OpponentStunned then
+            if ShotReady and HoopDistance > DunkRange then
+                AttackPlan = "shoot"
+                StopBasketballMovement(HUD, State)
+                AutoShoot(HUD, State, Match)
+                return
+            end
+
             AttackPlan = "drive"
-            DriveBurstUntil = Now + 0.38
+            DriveBurstUntil = Now + 0.42
             if DunkApproach then
                 SetBasketballMovement(HUD, State, DunkApproach, Stamina > 0.05, 3.0)
             end
@@ -2220,10 +2272,10 @@ local function RunBasketballStep(HUD, State)
             return
         end
 
-        if ShotReady and HoopDistance > DunkRange and (DriveLaneBlocked or LateClock) then
+        if ShotReady and HoopDistance > DunkRange then
             AttackPlan = "shoot"
             StopBasketballMovement(HUD, State)
-            AutoShoot(HUD, State)
+            AutoShoot(HUD, State, Match)
             return
         end
 
@@ -2288,6 +2340,17 @@ local function RunBasketballStep(HUD, State)
                 0,
                 HoopPosition.Z - OpponentPosition.Z
             ).Magnitude
+        end
+
+        if CurrentShot and CurrentShot.who == 2 and CurrentShot.dunk then
+            if OpponentDistance <= BlockReach + 2.1
+                and OpponentHoopDistance <= 13.5
+                and Now - LastBlockAt > 0.42
+            then
+                LastBlockAt = Now
+                TapBasketballAction(HUD, "Block", "Defense", 0.17)
+            end
+            return
         end
 
         if CurrentShot and CurrentShot.who == 2 and not CurrentShot.dunk then
@@ -2431,7 +2494,8 @@ local function StartBasketballWorker()
                     local StepSuccess, StepError = pcall(
                         RunBasketballStep,
                         HUD,
-                        State
+                        State,
+                        Match
                     )
 
                     if not StepSuccess then
@@ -2480,6 +2544,13 @@ local function StartBasketballWorker()
         DriveLane = math.random() < 0.5 and -1 or 1
         NextStealAt = 0
         NextTimedBlockAt = 0
+        LastMovePosition = nil
+        LastMoveProgress = 0
+        CachedMeterOuter = nil
+        CachedMeterInner = nil
+        CachedMeterGreen = nil
+        CachedMeterFill = nil
+        LastMeterScanAt = 0
         Workers.Basketball = false
     end)
 end
