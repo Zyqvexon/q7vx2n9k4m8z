@@ -63,6 +63,7 @@ local LastFakeAt = 0
 local LastOpponentPosition
 local LastOpponentSampleAt = 0
 local LastOpponentVelocity = Vector3.zero
+local LastOpponentAcceleration = Vector3.zero
 local StepbackShotPending = false
 local StepbackShotAt = 0
 local DriveBurstUntil = 0
@@ -200,11 +201,6 @@ end
 local function GetRoot()
     local Character = Player.Character
     return Character and Character:FindFirstChild("HumanoidRootPart")
-end
-
-local function GetHumanoid()
-    local Character = Player.Character
-    return Character and Character:FindFirstChildOfClass("Humanoid")
 end
 
 local function IsMatchBusy()
@@ -890,10 +886,16 @@ local function GetOpponentVelocity(Opponent, OpponentPosition, Now)
         LastOpponentPosition = nil
         LastOpponentSampleAt = 0
         LastOpponentVelocity = Vector3.zero
+        LastOpponentAcceleration = Vector3.zero
         return Vector3.zero
     end
 
+    local PreviousVelocity = LastOpponentVelocity
+    local Elapsed = LastOpponentSampleAt > 0
+        and math.clamp(Now - LastOpponentSampleAt, 0.025, 0.5)
+        or 0.05
     local Velocity
+
     if Opponent then
         local Candidate = Opponent.vel
             or Opponent.Vel
@@ -909,20 +911,47 @@ local function GetOpponentVelocity(Opponent, OpponentPosition, Now)
         and LastOpponentPosition
         and LastOpponentSampleAt > 0
     then
-        local Elapsed = math.max(0.025, Now - LastOpponentSampleAt)
         Velocity = (OpponentPosition - LastOpponentPosition) / Elapsed
         Velocity = Vector3.new(Velocity.X, 0, Velocity.Z)
+        Velocity = Velocity * 0.72 + PreviousVelocity * 0.28
     end
 
     Velocity = Velocity or Vector3.zero
+
     if Velocity.Magnitude > 34 then
         Velocity = Velocity.Unit * 34
+    end
+
+    local Acceleration = (Velocity - PreviousVelocity) / Elapsed
+    if Acceleration.Magnitude > 55 then
+        Acceleration = Acceleration.Unit * 55
     end
 
     LastOpponentPosition = OpponentPosition
     LastOpponentSampleAt = Now
     LastOpponentVelocity = Velocity
+    LastOpponentAcceleration = Acceleration
+
     return Velocity
+end
+
+local function PredictOpponentPosition(Position, Velocity, Horizon, MaxLead)
+    if typeof(Position) ~= "Vector3" then
+        return Position
+    end
+
+    Velocity = typeof(Velocity) == "Vector3" and Velocity or LastOpponentVelocity
+    Horizon = math.clamp(tonumber(Horizon) or 0.16, 0, 0.34)
+    MaxLead = math.max(0.1, tonumber(MaxLead) or 2.4)
+
+    local Lead = Velocity * Horizon + LastOpponentAcceleration * (0.5 * Horizon * Horizon)
+    Lead = Vector3.new(Lead.X, 0, Lead.Z)
+
+    if Lead.Magnitude > MaxLead then
+        Lead = Lead.Unit * MaxLead
+    end
+
+    return Position + Lead
 end
 
 local function GetHoopPosition(State)
@@ -1093,14 +1122,17 @@ local function GetDunkApproachTarget(State, Root, HoopPosition, OpponentPosition
 
     local MyLocal = Vector3.new(Me.pos.X, 0, Me.pos.Z)
     local ApproachX = math.clamp(MyLocal.X, 5.4, 8.8)
+    local HoopOffset = HoopPosition - Origin
+    local HoopLocal = Vector3.new(HoopOffset.X, 0, HoopOffset.Z)
     local OpponentLocal
 
     if OpponentPosition then
-        local Predicted = OpponentPosition + LastOpponentVelocity * 0.12
-        local Offset = Predicted - OpponentPosition
-        if Offset.Magnitude > 1.8 then
-            Predicted = OpponentPosition + Offset.Unit * 1.8
-        end
+        local Predicted = PredictOpponentPosition(
+            OpponentPosition,
+            LastOpponentVelocity,
+            0.18,
+            2.2
+        )
         local Relative = Predicted - Origin
         OpponentLocal = Vector3.new(Relative.X, 0, Relative.Z)
     end
@@ -1119,19 +1151,33 @@ local function GetDunkApproachTarget(State, Root, HoopPosition, OpponentPosition
         local Score = Index == Preferred and 1.1 or 0
 
         if OpponentLocal then
-            local Gap = DistanceToSegment2D(OpponentLocal, MyLocal, Candidate)
+            local ApproachGap = DistanceToSegment2D(OpponentLocal, MyLocal, Candidate)
+            local FinishGap = DistanceToSegment2D(OpponentLocal, Candidate, HoopLocal)
             local ExitGap = (OpponentLocal - Candidate).Magnitude
-            Score = Score + math.min(Gap, 13) * 1.25
-            Score = Score + math.min(ExitGap, 12) * 0.18
+            local RouteGap = math.min(ApproachGap, FinishGap)
 
-            if Gap < 3.2 then
-                Score = Score - 9
-            elseif Gap < 4.8 then
-                Score = Score - 3.2
+            Score = Score + math.min(ApproachGap, 13) * 0.82
+            Score = Score + math.min(FinishGap, 13) * 0.72
+            Score = Score + math.min(ExitGap, 12) * 0.16
+
+            if ApproachGap < 3.0 then
+                Score = Score - 8.5
+            elseif ApproachGap < 4.4 then
+                Score = Score - 3.6
+            end
+
+            if FinishGap < 3.0 then
+                Score = Score - 5.0
+            elseif FinishGap < 4.5 then
+                Score = Score - 2.0
             end
 
             if math.abs(AttackLaneOffsets[Index]) < 0.1 then
-                Score = Score + 0.35
+                Score = Score + 0.3
+            end
+
+            if RouteGap > 7.5 and Index == Preferred then
+                Score = Score + 0.5
             end
         else
             Score = Score + (Index == 2 and 2.4 or 0)
@@ -1164,22 +1210,26 @@ local function GetDefensiveTarget(State, Root, HoopPosition, Opponent, OpponentP
         return nil
     end
 
-    local Now = os.clock()
     local Velocity = LastOpponentVelocity
-    if Opponent and typeof(Opponent.vel) == "Vector3" then
-        Velocity = Vector3.new(Opponent.vel.X, 0, Opponent.vel.Z)
+    if Opponent then
+        local Candidate = Opponent.vel
+            or Opponent.Vel
+            or Opponent.velocity
+            or Opponent.Velocity
+        if typeof(Candidate) == "Vector3" then
+            Velocity = Vector3.new(Candidate.X, 0, Candidate.Z)
+        end
     end
 
+    local Distance = (OpponentPosition - Root.Position).Magnitude
     local LeadTime = Contesting and 0.045
-        or math.clamp(0.14 + Velocity.Magnitude / 150, 0.14, 0.27)
-    local Lead = Velocity * LeadTime
-    local MaxLead = Contesting and 0.75 or 2.35
-
-    if Lead.Magnitude > MaxLead then
-        Lead = Lead.Unit * MaxLead
-    end
-
-    local Predicted = OpponentPosition + Lead
+        or math.clamp(0.16 + Velocity.Magnitude / 190, 0.16, 0.29)
+    local Predicted = PredictOpponentPosition(
+        OpponentPosition,
+        Velocity,
+        LeadTime,
+        Contesting and 0.7 or 2.45
+    )
     local Target = Predicted
 
     if HoopPosition then
@@ -1192,12 +1242,11 @@ local function GetDefensiveTarget(State, Root, HoopPosition, Opponent, OpponentP
         if ToHoop.Magnitude > 0.05 then
             local TowardHoop = ToHoop.Unit
             local Lateral = Vector3.new(-TowardHoop.Z, 0, TowardHoop.X)
-            local Pressing = (OpponentPosition - Root.Position).Magnitude < 5.0
-            local Gap = Contesting and 1.15 or (Pressing and 2.25 or 3.0)
-            local SideRead = Contesting and 0
-                or math.clamp(Velocity:Dot(Lateral) * 0.055, -0.8, 0.8)
-            local Footwork = Contesting and 0 or math.sin(Now * 2.0) * 0.22
-            Target = Predicted + TowardHoop * Gap + Lateral * (SideRead + Footwork)
+            local Pressing = Distance < 5.2
+            local Gap = Contesting and 0.9 or (Pressing and 1.75 or 2.35)
+            local LateralRead = math.clamp(Velocity:Dot(Lateral) * 0.065, -0.95, 0.95)
+            local TargetSide = Lateral * LateralRead
+            Target = Predicted + TowardHoop * Gap + TargetSide
         end
     end
 
@@ -1326,6 +1375,10 @@ Player.CharacterRemoving:Connect(function()
     ReleaseMovementKeys()
     LastMovePosition = nil
     LastMoveProgress = 0
+    LastOpponentPosition = nil
+    LastOpponentSampleAt = 0
+    LastOpponentVelocity = Vector3.zero
+    LastOpponentAcceleration = Vector3.zero
     CachedMeterOuter = nil
     CachedMeterInner = nil
     CachedMeterGreen = nil
@@ -1337,6 +1390,10 @@ Player.CharacterAdded:Connect(function()
     ReleaseMovementKeys()
     LastMovePosition = nil
     LastMoveProgress = 0
+    LastOpponentPosition = nil
+    LastOpponentSampleAt = 0
+    LastOpponentVelocity = Vector3.zero
+    LastOpponentAcceleration = Vector3.zero
     CachedHoopPosition = nil
     LastHoopScanAt = 0
     CachedMeterOuter = nil
@@ -1853,7 +1910,10 @@ local function GetShotDecision(State, Me, Root, HoopPosition, OpponentPosition, 
         return false, 0, Range
     end
 
-    local Contest = GetShotContest(Root, HoopPosition, OpponentPosition)
+    local ContestPosition = OpponentPosition
+        and PredictOpponentPosition(OpponentPosition, LastOpponentVelocity, 0.10, 1.35)
+        or nil
+    local Contest = GetShotContest(Root, HoopPosition, ContestPosition)
     local IsThree = IsThreePointPosition(Me)
     local Points = IsThree
         and (HoopsConfig and tonumber(HoopsConfig.POINTS_THREE) or 3)
@@ -1982,8 +2042,18 @@ local function RunBasketballStep(HUD, State, Match)
         return
     end
 
+    local BallState = State.ball
     local ExplicitLoose = State.loose == true or BlockedShotLoose or MissedShotLoose
-    local BallFree = not MeHasBall and not CurrentShot and ExplicitLoose
+    local ConfirmedUnheldBall = not MeHasBall
+        and not OpponentHasBall
+        and not CurrentShot
+        and Possession == 0
+        and type(BallState) == "table"
+        and BallState.Live == true
+    local BallFree = not MeHasBall
+        and not OpponentHasBall
+        and not CurrentShot
+        and (ExplicitLoose or ConfirmedUnheldBall)
 
     if BallFree then
         local BallPosition = GetBallLandingPosition(State) or GetBallPosition(State)
@@ -2039,10 +2109,13 @@ local function RunBasketballStep(HUD, State, Match)
             HoopDistance,
             ShotClock
         )
-        local DriveLaneBlocked = IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
-        if OpponentPosition and DunkApproach then
-            local DriveGap = DistanceToSegment2D(OpponentPosition, Root.Position, DunkApproach)
-            if DriveGap < 3.4 and OpponentDistance < 12 then
+        local PredictedDefender = OpponentPosition
+            and PredictOpponentPosition(OpponentPosition, OpponentVelocity, 0.14, 1.8)
+            or nil
+        local DriveLaneBlocked = IsOpponentBlockingShot(Root, HoopPosition, PredictedDefender)
+        if PredictedDefender and DunkApproach then
+            local DriveGap = DistanceToSegment2D(PredictedDefender, Root.Position, DunkApproach)
+            if DriveGap < 3.5 and OpponentDistance < 12.5 then
                 DriveLaneBlocked = true
             end
         end
@@ -2159,9 +2232,18 @@ local function RunBasketballStep(HUD, State, Match)
             return
         end
 
-        if LateClock and HoopDistance <= Range and DefenderClose
+        local ContestedMidrange = not ShotReady
+            and Contest >= 0.46
+            and DefenderClose
+            and HoopDistance <= Range - 1.5
+            and HoopDistance > DunkRange + 2.5
+            and ShotClock > 3.2
+
+        if (LateClock or ContestedMidrange)
+            and HoopDistance <= Range
+            and DefenderClose
             and HoopDistance > 10.5
-            and Now - LastStepbackAt > 1.6
+            and Now - LastStepbackAt > 1.85
         then
             LastStepbackAt = Now
             StepbackShotPending = true
@@ -2442,6 +2524,7 @@ local function StartBasketballWorker()
         LastOpponentPosition = nil
         LastOpponentSampleAt = 0
         LastOpponentVelocity = Vector3.zero
+        LastOpponentAcceleration = Vector3.zero
         StepbackShotPending = false
         StepbackShotAt = 0
         DriveBurstUntil = 0
