@@ -1630,40 +1630,49 @@ end
 
 local function GetMeterSample(HUD, State)
     local Outer, Inner, Green, Fill = FindShotMeter(HUD)
-    local Me = State and State.me
-    local Baller = Me and Me.baller
-    local ShotData = Baller and Baller.Shot
-    local MeterValue = ShotData and tonumber(ShotData.P)
 
-    if not Green or not Fill then
-        return nil, nil, nil, nil, MeterValue
+    if not Outer or not Inner or not Green or not Fill then
+        return nil, nil, nil, nil
     end
 
-    local InnerHeight = Inner.AbsoluteSize.Y
     local GreenTop = Green.AbsolutePosition.Y
     local GreenBottom = GreenTop + Green.AbsoluteSize.Y
+    local FillTop = Fill.AbsolutePosition.Y
+    local FillBottom = FillTop + Fill.AbsoluteSize.Y
 
-    if InnerHeight <= 0 or GreenBottom <= GreenTop then
-        return nil, nil, nil, nil, MeterValue
+    if GreenBottom <= GreenTop or Inner.AbsoluteSize.Y <= 0 then
+        return nil, nil, nil, nil
     end
 
-    local FillHeight = Fill.AbsoluteSize.Y
-    local FillCenter = Fill.AbsolutePosition.Y + FillHeight * 0.5
-
-    local GreenTopScale = (GreenTop - Inner.AbsolutePosition.Y) / InnerHeight
-    local GreenBottomScale = (GreenBottom - Inner.AbsolutePosition.Y) / InnerHeight
-
-    return FillCenter, GreenTop, GreenBottom, {
-        GreenTopScale = GreenTopScale,
-        GreenBottomScale = GreenBottomScale,
-        Inner = Inner,
+    local Geometry = {
+        GreenCenter = (GreenTop + GreenBottom) * 0.5,
+        GreenHeight = GreenBottom - GreenTop,
+        FillTop = FillTop,
+        FillBottom = FillBottom,
+        FillHeight = FillBottom - FillTop,
         Outer = Outer,
-        Fill = Fill,
-        Green = Green
-    }, MeterValue
+        Inner = Inner,
+        Green = Green,
+        Fill = Fill
+    }
+
+    return FillTop, GreenTop, GreenBottom, Geometry
 end
 
 local ShotBusy = false
+
+local function CrossedMeterCenter(Previous, Current, Center)
+    if Previous == nil or Current == nil then
+        return false
+    end
+
+    if math.abs(Current - Previous) < 0.18 then
+        return false
+    end
+
+    return (Previous < Center and Current >= Center)
+        or (Previous > Center and Current <= Center)
+end
 
 local function AutoShoot(HUD, State, Match)
     if ShotBusy or os.clock() - LastShotAt < 0.55 then
@@ -1676,19 +1685,23 @@ local function AutoShoot(HUD, State, Match)
     SetBasketballAction(HUD, "Shoot", true, "Offense")
 
     local Started = os.clock()
-    local PreviousFillY
-    local PreviousMeterValue
+    local PreviousFillTop
+    local PreviousFillBottom
     local MeterDetected = false
+    local GreenReached = false
     local LastStateRefresh = 0
     local LiveState = State
-    local MeterValueDetected = false
-    local GreenReached = false
-    local Timeout = 2.2
+    local OpponentPossessionSince
+    local CenterSamples = 0
+    local Timeout = 3.8
 
     local Success, ErrorMessage = pcall(function()
         while Flags.AutoPlayBasketball and os.clock() - Started < Timeout do
             local SampleNow = os.clock()
-            if Match and type(Match.Debug) == "function" and SampleNow - LastStateRefresh >= 0.04 then
+
+            if Match and type(Match.Debug) == "function"
+                and SampleNow - LastStateRefresh >= 0.035
+            then
                 local StateSuccess, FreshState = pcall(Match.Debug)
                 if StateSuccess and type(FreshState) == "table" then
                     LiveState = FreshState
@@ -1700,61 +1713,64 @@ local function AutoShoot(HUD, State, Match)
                 break
             end
 
-            if LiveState and LiveState.poss == 2 and not LiveState.shot then
+            if LiveState and LiveState.shot and LiveState.shot.who ~= 1 then
                 break
             end
 
-            local FillY, GreenTop, GreenBottom, Geometry, MeterValue = GetMeterSample(HUD, LiveState)
+            if LiveState and LiveState.poss == 2 and not LiveState.shot then
+                OpponentPossessionSince = OpponentPossessionSince or SampleNow
+                if SampleNow - OpponentPossessionSince >= 0.22 then
+                    break
+                end
+            else
+                OpponentPossessionSince = nil
+            end
 
-            if FillY and GreenTop and GreenBottom then
+            local FillTop, GreenTop, GreenBottom, Geometry = GetMeterSample(HUD, LiveState)
+
+            if FillTop and GreenTop and GreenBottom and Geometry then
                 MeterDetected = true
-                local InGreen = FillY >= GreenTop - 2 and FillY <= GreenBottom + 2
-                local CrossedGreen = false
 
-                if PreviousFillY then
-                    local SegmentTop = math.min(PreviousFillY, FillY)
-                    local SegmentBottom = math.max(PreviousFillY, FillY)
-                    CrossedGreen = SegmentBottom >= GreenTop and SegmentTop <= GreenBottom
+                local FillBottom = Geometry.FillBottom
+                local GreenCenter = Geometry.GreenCenter
+                local GreenHeight = Geometry.GreenHeight
+                local Tolerance = math.clamp(GreenHeight * 0.10, 1.5, 3.5)
+
+                local TopCrossed = CrossedMeterCenter(
+                    PreviousFillTop,
+                    FillTop,
+                    GreenCenter
+                )
+                local BottomCrossed = CrossedMeterCenter(
+                    PreviousFillBottom,
+                    FillBottom,
+                    GreenCenter
+                )
+
+                local TopMovingNear = PreviousFillTop ~= nil
+                    and math.abs(FillTop - PreviousFillTop) >= 0.18
+                    and math.abs(FillTop - GreenCenter) <= Tolerance
+
+                local BottomMovingNear = PreviousFillBottom ~= nil
+                    and math.abs(FillBottom - PreviousFillBottom) >= 0.18
+                    and math.abs(FillBottom - GreenCenter) <= Tolerance
+
+                if TopMovingNear or BottomMovingNear then
+                    CenterSamples += 1
+                else
+                    CenterSamples = 0
                 end
 
-                if InGreen or CrossedGreen then
+                if TopCrossed or BottomCrossed or CenterSamples >= 2 then
                     GreenReached = true
                     break
                 end
 
-                PreviousFillY = FillY
+                PreviousFillTop = FillTop
+                PreviousFillBottom = FillBottom
             end
 
-            if MeterValue ~= nil then
-                MeterValueDetected = true
-                local GreenTopScale = Geometry and Geometry.GreenTopScale
-                local GreenBottomScale = Geometry and Geometry.GreenBottomScale
-
-                if GreenTopScale and GreenBottomScale and MeterValue >= 0 and MeterValue <= 1 then
-                    local ReverseValue = 1 - MeterValue
-                    local DirectInGreen = MeterValue >= GreenTopScale - 0.01
-                        and MeterValue <= GreenBottomScale + 0.01
-                    local ReverseInGreen = ReverseValue >= GreenTopScale - 0.01
-                        and ReverseValue <= GreenBottomScale + 0.01
-
-                    local DirectCrossed = PreviousMeterValue
-                        and ((PreviousMeterValue <= GreenTopScale and MeterValue >= GreenTopScale)
-                            or (PreviousMeterValue >= GreenBottomScale and MeterValue <= GreenBottomScale))
-                    local PreviousReverse = PreviousMeterValue and (1 - PreviousMeterValue)
-                    local ReverseCrossed = PreviousReverse
-                        and ((PreviousReverse <= GreenTopScale and ReverseValue >= GreenTopScale)
-                            or (PreviousReverse >= GreenBottomScale and ReverseValue <= GreenBottomScale))
-
-                    if DirectInGreen or ReverseInGreen or DirectCrossed or ReverseCrossed then
-                        GreenReached = true
-                        break
-                    end
-                end
-
-                PreviousMeterValue = MeterValue
-            end
-
-            task.wait(0.01)
+            task.wait(0.005)
         end
     end)
 
@@ -1766,18 +1782,20 @@ local function AutoShoot(HUD, State, Match)
         return
     end
 
-    if not MeterDetected and not MeterValueDetected and os.clock() - LastMeterWarning > 12 then
+    if not GreenReached and os.clock() - LastMeterWarning > 12 then
         LastMeterWarning = os.clock()
-        Notify(
-            "Shot Meter Not Found",
-            "The script still released the shot input after its safety timer, but could not read the meter."
-        )
-    elseif not GreenReached and os.clock() - LastMeterWarning > 12 then
-        LastMeterWarning = os.clock()
-        Notify(
-            "Shot Timing",
-            "No green timing point was detected, so the script released the shot after the safety timer."
-        )
+
+        if MeterDetected then
+            Notify(
+                "Shot Timing",
+                "The meter did not reach the center of the green zone before the safety release."
+            )
+        else
+            Notify(
+                "Shot Meter Not Found",
+                "The shot input was released by the safety timer because the meter could not be read."
+            )
+        end
     end
 end
 
