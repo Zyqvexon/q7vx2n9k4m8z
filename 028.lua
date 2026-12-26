@@ -9269,7 +9269,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V33] %s in %.2fs | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V33] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
