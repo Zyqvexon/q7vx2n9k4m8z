@@ -56,33 +56,17 @@ local CachedMeterFill
 local LastHoopScanAt = 0
 local CachedHoopPosition
 local PreviousPossession = 0
-local LastLooseBallAt = -math.huge
-local LastShotEndedAt = -math.huge
-local PreviousShotActive = false
-local ReboundResetPending = false
-local ReboundTarget
-local LaneRepositioning = false
-local LaneSide = 1
-local LaneRepositionTarget
-local LaneRepositionStartedAt = 0
 local AttackLaneIndex = 2
 local LastCrossAt = 0
 local LastLaneSwitchAt = 0
 local LastFakeAt = 0
-local LastTacticalMoveAt = 0
 local LastOpponentPosition
 local LastOpponentSampleAt = 0
 local LastOpponentVelocity = Vector3.zero
 local StepbackShotPending = false
 local StepbackShotAt = 0
-local AttackPlan = "drive"
-local AttackPlanAt = 0
-local NextAttackThink = 0
 local DriveBurstUntil = 0
-local DriveCombo = 0
-local DriveLane = math.random() < 0.5 and -1 or 1
 local NextStealAt = 0
-local NextTimedBlockAt = 0
 
 local HeldMoveKeys = {}
 local LastMovePosition
@@ -103,9 +87,9 @@ pcall(function()
 end)
 
 local Window = WindUI:CreateWindow({
-    Title = "Basketball Automation",
+    Title = "[🌲 WORLD 2] +1 Basketball Evolution",
     Icon = "basketball",
-    Author = "WindUI",
+    Author = "Ovei",
     Folder = "BasketballAutomation",
     Theme = "Dark",
     Size = UDim2.fromOffset(600, 480),
@@ -943,6 +927,7 @@ end
 
 local function GetHoopPosition(State)
     local Court = State and State.court
+    local ModelFallback
 
     if Court then
         local Origin = GetCourtOrigin(State)
@@ -962,19 +947,19 @@ local function GetHoopPosition(State)
                             end
                         end
                     end
-                    return Value:GetPivot().Position
-                end
-
-                local Position = GetObjectPosition(Value)
-                if Position then
-                    return Position
+                    ModelFallback = ModelFallback or Value:GetPivot().Position
+                else
+                    local Position = GetWorldPosition(Value, Origin)
+                    if Position then
+                        return Position
+                    end
                 end
             end
         end
 
         local Spot = Court.Spot or Court.spot
         if Spot then
-            local Position = GetObjectPosition(Spot.Rim or Spot.rim)
+            local Position = GetWorldPosition(Spot.Rim or Spot.rim, Origin)
             if Position then
                 return Position
             end
@@ -983,6 +968,10 @@ local function GetHoopPosition(State)
         local RimY = tonumber(Court.RimY or Court.rimY)
         if Origin and RimY then
             return Origin + Vector3.new(0, RimY, 0)
+        end
+
+        if ModelFallback then
+            return ModelFallback
         end
     end
 
@@ -1022,29 +1011,6 @@ local function GetHoopPosition(State)
 
     CachedHoopPosition = Closest
     return CachedHoopPosition
-end
-
-local function GetOutsidePosition(Root, HoopPosition, Distance)
-    if not Root or not HoopPosition then
-        return nil
-    end
-
-    local Away = Vector3.new(
-        Root.Position.X - HoopPosition.X,
-        0,
-        Root.Position.Z - HoopPosition.Z
-    )
-
-    if Away.Magnitude < 0.05 then
-        local Look = Root.CFrame.LookVector
-        Away = Vector3.new(-Look.X, 0, -Look.Z)
-    end
-
-    if Away.Magnitude < 0.05 then
-        Away = Vector3.new(0, 0, 1)
-    end
-
-    return HoopPosition + Away.Unit * Distance
 end
 
 local function GetThreePointRadius(LocalPosition)
@@ -1089,49 +1055,6 @@ local function IsThreePointPosition(Me)
 
     local Flat = Vector3.new(Position.X, 0, Position.Z)
     return Flat.Magnitude >= GetThreePointRadius(Flat) - 0.4
-end
-
-local function GetThreePointTarget(State, Root, HoopPosition)
-    local Me = State and State.me
-    local Origin = GetCourtOrigin(State)
-    local Direction
-
-    if Me and typeof(Me.pos) == "Vector3" then
-        Direction = Vector3.new(Me.pos.X, 0, Me.pos.Z)
-    end
-
-    if (not Direction or Direction.Magnitude < 0.05) and Root and Origin then
-        Direction = Vector3.new(
-            Root.Position.X - Origin.X,
-            0,
-            Root.Position.Z - Origin.Z
-        )
-    end
-
-    if (not Direction or Direction.Magnitude < 0.05) and Root and HoopPosition then
-        Direction = Vector3.new(
-            Root.Position.X - HoopPosition.X,
-            0,
-            Root.Position.Z - HoopPosition.Z
-        )
-    end
-
-    if not Direction or Direction.Magnitude < 0.05 then
-        Direction = Vector3.new(1, 0, 0)
-    end
-
-    local Radius = GetThreePointRadius(Direction) + 1.6
-    local FlatTarget = Direction.Unit * Radius
-
-    if Origin then
-        return Origin + Vector3.new(FlatTarget.X, 0, FlatTarget.Z)
-    end
-
-    if HoopPosition then
-        return HoopPosition + Vector3.new(FlatTarget.X, 0, FlatTarget.Z)
-    end
-
-    return nil
 end
 
 local AttackLaneOffsets = {-9.0, 0, 9.0}
@@ -1267,9 +1190,9 @@ local function GetDefensiveTarget(State, Root, HoopPosition, Opponent, OpponentP
             local TowardHoop = ToHoop.Unit
             local Lateral = Vector3.new(-TowardHoop.Z, 0, TowardHoop.X)
             local Pressing = (OpponentPosition - Root.Position).Magnitude < 5.0
-            local Gap = Pressing and 2.45 or 3.15
-            local SideRead = math.clamp(Velocity:Dot(Lateral) * 0.045, -0.65, 0.65)
-            local Footwork = math.sin(Now * 2.15) * 0.28
+            local Gap = Pressing and 2.25 or 3.0
+            local SideRead = math.clamp(Velocity:Dot(Lateral) * 0.055, -0.8, 0.8)
+            local Footwork = math.sin(Now * 2.0) * 0.22
             Target = Predicted + TowardHoop * Gap + Lateral * (SideRead + Footwork)
         end
     end
@@ -1305,38 +1228,6 @@ local function IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
     return Along > 1.2
         and Along < Distance - 1.5
         and Lateral < 4.8
-end
-
-local function GetLaneRepositionTarget(Root, HoopPosition, OpponentPosition, Side)
-    if not Root or not HoopPosition then
-        return nil
-    end
-
-    local ToHoop = Vector3.new(
-        HoopPosition.X - Root.Position.X,
-        0,
-        HoopPosition.Z - Root.Position.Z
-    )
-
-    if ToHoop.Magnitude < 0.05 then
-        return nil
-    end
-
-    local Direction = ToHoop.Unit
-    local Perpendicular = Vector3.new(-Direction.Z, 0, Direction.X)
-    local SidewaysDistance = 7.0
-
-    if OpponentPosition then
-        local ToOpponent = Vector3.new(
-            OpponentPosition.X - Root.Position.X,
-            0,
-            OpponentPosition.Z - Root.Position.Z
-        )
-        local Fraction = math.clamp(ToOpponent:Dot(Direction) / ToHoop.Magnitude, 0.1, 0.9)
-        SidewaysDistance = math.clamp(6.2 + (1 - Fraction) * 1.8, 6.2, 8.0)
-    end
-
-    return Root.Position + Perpendicular * (SidewaysDistance * Side) + Direction * 1.0
 end
 
 local function SetBasketballMode(HUD, Mode)
@@ -1901,6 +1792,15 @@ local function IsInPaint(Me)
     return false
 end
 
+local function IsBallerAirborne(Baller)
+    if not Baller or type(Baller.Airborne) ~= "function" then
+        return false
+    end
+
+    local Success, Result = pcall(Baller.Airborne, Baller)
+    return Success and Result == true
+end
+
 local function GetShotContest(Root, HoopPosition, OpponentPosition)
     if not Root or not HoopPosition or not OpponentPosition then
         return 0
@@ -2037,22 +1937,11 @@ local function RunBasketballStep(HUD, State, Match)
     local OpponentHasBall = Opponent and Opponent.baller and Opponent.baller.HasBall == true
     local Possession = GetBallPossession(State, Me, Opponent)
 
-    if CurrentShot then
-        PreviousShotActive = true
-    elseif PreviousShotActive then
-        LastShotEndedAt = Now
-        PreviousShotActive = false
-    end
-
     local ShotInfo = State.info
     local MissedShotLoose = type(ShotInfo) == "table" and ShotInfo.lost == true
     local BlockedShotLoose = type(ShotInfo) == "table"
         and ShotInfo.blocked == true
         and State.loose == true
-
-    if State.loose == true or MissedShotLoose or BlockedShotLoose then
-        LastLooseBallAt = Now
-    end
 
     local OpponentDistance = OpponentPosition
         and (OpponentPosition - Root.Position).Magnitude
@@ -2085,18 +1974,15 @@ local function RunBasketballStep(HUD, State, Match)
 
     local Ball = State.ball
     local ExplicitLoose = State.loose == true or BlockedShotLoose or MissedShotLoose
-    local BallFree = not MeHasBall and not OpponentHasBall and (
+    local BallFree = not MeHasBall and (
         ExplicitLoose
-        or (Possession == 0 and not CurrentShot and type(Ball) == "table" and Ball.Live == true)
+        or (not OpponentHasBall and Possession == 0 and not CurrentShot
+            and type(Ball) == "table" and Ball.Live == true)
     )
 
     if BallFree then
         local BallPosition = GetBallLandingPosition(State) or GetBallPosition(State)
         if BallPosition then
-            ReboundResetPending = false
-            ReboundTarget = nil
-            LaneRepositioning = false
-            LaneRepositionTarget = nil
             SetBasketballMovement(
                 HUD,
                 State,
@@ -2115,9 +2001,6 @@ local function RunBasketballStep(HUD, State, Match)
             AttackLaneIndex = (AttackLaneIndex % #AttackLaneOffsets) + 1
         end
         LastLaneSwitchAt = Now
-        AttackPlan = "drive"
-        AttackPlanAt = Now
-        DriveCombo = 0
         DriveBurstUntil = Now + 0.42
         StepbackShotPending = false
     end
@@ -2130,12 +2013,6 @@ local function RunBasketballStep(HUD, State, Match)
             StopBasketballMovement(HUD, State)
             return
         end
-
-        LaneRepositioning = false
-        LaneRepositionTarget = nil
-        LaneRepositionStartedAt = 0
-        ReboundResetPending = false
-        ReboundTarget = nil
 
         local Stats = Me.stats or {}
         local DunkRange = 17.2
@@ -2168,14 +2045,12 @@ local function RunBasketballStep(HUD, State, Match)
         end
 
         if ShotClock <= 1.8 and HoopDistance > DunkRange then
-            AttackPlan = "shoot"
             StopBasketballMovement(HUD, State)
             AutoShoot(HUD, State, Match)
             return
         end
 
         if HoopPosition and HoopDistance <= DunkRange then
-            AttackPlan = "drive"
             if DunkApproach then
                 SetBasketballMovement(
                     HUD,
@@ -2196,7 +2071,14 @@ local function RunBasketballStep(HUD, State, Match)
             then
                 LastDunkAt = Now
                 TapBasketballAction(HUD, "Dunk", "Offense", 0.34)
-                AttackPlanAt = Now
+                return
+            end
+
+            if ShotClock <= 0.85 and HoopDistance > 7.2
+                and Now - LastShotAt > 0.55
+            then
+                StopBasketballMovement(HUD, State)
+                AutoShoot(HUD, State, Match)
                 return
             end
 
@@ -2205,7 +2087,6 @@ local function RunBasketballStep(HUD, State, Match)
                 and HoopDistance > 8.0
             then
                 LastCrossAt = Now
-                DriveLane = -DriveLane
                 TapBasketballAction(HUD, "Cross", "Offense", 0.13)
                 return
             end
@@ -2213,7 +2094,7 @@ local function RunBasketballStep(HUD, State, Match)
             if not OpponentStunned and OpponentDistance <= 4.6
                 and Now - LastFakeAt > 2.1
                 and ShotClock > 3.0
-                and not (Me.baller and Me.baller:Airborne())
+                and not IsBallerAirborne(Me.baller)
             then
                 LastFakeAt = Now
                 TapBasketballAction(HUD, "Fake", "Offense", 0.15)
@@ -2225,13 +2106,11 @@ local function RunBasketballStep(HUD, State, Match)
 
         if OpponentStunned then
             if ShotReady and HoopDistance > DunkRange then
-                AttackPlan = "shoot"
                 StopBasketballMovement(HUD, State)
                 AutoShoot(HUD, State, Match)
                 return
             end
 
-            AttackPlan = "drive"
             DriveBurstUntil = Now + 0.42
             if DunkApproach then
                 SetBasketballMovement(HUD, State, DunkApproach, Stamina > 0.05, 3.0)
@@ -2245,12 +2124,9 @@ local function RunBasketballStep(HUD, State, Match)
         local DefenderInFront = DriveLaneBlocked
 
         if DefenderInFront and OpponentDistance <= 8.5 and Now - LastCrossAt > 0.9 then
-            AttackPlan = "size"
             LastCrossAt = Now
-            LastTacticalMoveAt = Now
             AttackLaneIndex = (AttackLaneIndex % #AttackLaneOffsets) + 1
             LastLaneSwitchAt = Now
-            DriveLane = -DriveLane
             DriveBurstUntil = Now + 0.48
             if DunkApproach then
                 SetBasketballMovement(HUD, State, DunkApproach, Stamina > 0.12, 3.2)
@@ -2265,8 +2141,6 @@ local function RunBasketballStep(HUD, State, Match)
             and ShotClock > 2.8
         then
             LastFakeAt = Now
-            AttackPlan = "afterfake"
-            AttackPlanAt = Now
             if DunkApproach then
                 SetBasketballMovement(HUD, State, DunkApproach, Stamina > 0.12, 3.0)
             end
@@ -2280,7 +2154,6 @@ local function RunBasketballStep(HUD, State, Match)
             and Now - LastStepbackAt > 1.6
         then
             LastStepbackAt = Now
-            AttackPlan = "stepback_shoot"
             StepbackShotPending = true
             StepbackShotAt = Now + 0.26
             SetBasketballAction(HUD, "Stepback", true, "Offense")
@@ -2291,14 +2164,12 @@ local function RunBasketballStep(HUD, State, Match)
         end
 
         if ShotReady and HoopDistance > DunkRange then
-            AttackPlan = "shoot"
             StopBasketballMovement(HUD, State)
             AutoShoot(HUD, State, Match)
             return
         end
 
         if DunkApproach then
-            AttackPlan = "drive"
             local SprintNow = Stamina > 0.10 or Now < DriveBurstUntil
             SetBasketballMovement(
                 HUD,
@@ -2317,7 +2188,6 @@ local function RunBasketballStep(HUD, State, Match)
             and ShotClock > 3.0
         then
             LastCrossAt = Now
-            DriveLane = -DriveLane
             TapBasketballAction(HUD, "Cross", "Offense", 0.12)
         end
 
@@ -2326,8 +2196,6 @@ local function RunBasketballStep(HUD, State, Match)
 
     if Possession == 2 then
         SetBasketballMode(HUD, "Defense")
-        ReboundResetPending = false
-        ReboundTarget = nil
 
         local GuardTarget = GetDefensiveTarget(
             State,
@@ -2378,7 +2246,7 @@ local function RunBasketballStep(HUD, State, Match)
             local TimeToGreen = Progress and Duration
                 and math.max(0, (MeterGreen - Progress) * Duration)
                 or math.huge
-            local BlockWindow = TimeToGreen <= 0.34
+            local BlockWindow = TimeToGreen <= 0.30
                 and Progress ~= nil
                 and Progress > 0.12
                 and OpponentDistance <= BlockReach + 1.6 + math.max(0, TimeToGreen) * 5
@@ -2391,19 +2259,24 @@ local function RunBasketballStep(HUD, State, Match)
             return
         end
 
-        local OpponentAirborne = false
-        if Opponent and Opponent.baller and type(Opponent.baller.Airborne) == "function" then
-            local Success, Result = pcall(Opponent.baller.Airborne, Opponent.baller)
-            OpponentAirborne = Success and Result == true
-        end
+        local OpponentAirborne = IsBallerAirborne(Opponent and Opponent.baller)
 
         local ReachEvery = tonumber(Me.stats and Me.stats.ReachEvery) or 0.62
-        local StealCooldown = math.clamp(ReachEvery * 0.78, 0.28, 0.9)
+        local StealCooldown = math.clamp(ReachEvery * 0.88, 0.32, 0.95)
+        local ToPlayer = OpponentPosition and Vector3.new(
+            Root.Position.X - OpponentPosition.X,
+            0,
+            Root.Position.Z - OpponentPosition.Z
+        ) or Vector3.zero
+        local ClosingSpeed = ToPlayer.Magnitude > 0.05
+            and OpponentVelocity:Dot(ToPlayer.Unit)
+            or 0
+        local StealRange = ClosingSpeed > 1.8 and 5.6 or 4.85
         local CanSteal = OpponentPosition
-            and OpponentDistance <= 5.6
+            and OpponentDistance <= StealRange
             and not CurrentShot
             and not OpponentAirborne
-            and not (Me.baller and type(Me.baller.Airborne) == "function" and Me.baller:Airborne())
+            and not IsBallerAirborne(Me.baller)
 
         if CanSteal and Now >= NextStealAt and Now - LastStealAt > StealCooldown then
             LastStealAt = Now
@@ -2412,10 +2285,10 @@ local function RunBasketballStep(HUD, State, Match)
             return
         end
 
-        if OpponentHoopDistance <= 13.5
-            and OpponentDistance <= BlockReach + 0.6
-            and (OpponentAirborne or OpponentVelocity.Magnitude > 5.5)
-            and Now - LastEarlyBlockAt > 0.58
+        if OpponentHoopDistance <= 11.0
+            and OpponentDistance <= BlockReach + 0.65
+            and (OpponentAirborne or OpponentVelocity.Magnitude > 7.5)
+            and Now - LastEarlyBlockAt > 0.62
         then
             LastEarlyBlockAt = Now
             TapBasketballAction(HUD, "Block", "Defense", 0.15)
@@ -2535,33 +2408,23 @@ local function StartBasketballWorker()
 
         ReleaseBasketballActions(HUD)
         PreviousPossession = 0
+        LastShotAt = 0
+        LastStealAt = 0
+        LastBlockAt = 0
         LastEarlyBlockAt = 0
-        LastLooseBallAt = -math.huge
-        LastShotEndedAt = -math.huge
-        PreviousShotActive = false
-        ReboundResetPending = false
-        ReboundTarget = nil
-        LaneRepositioning = false
-        LaneRepositionTarget = nil
-        LaneRepositionStartedAt = 0
+        LastStepbackAt = 0
+        LastDunkAt = 0
+        NextStealAt = 0
         AttackLaneIndex = 2
         LastCrossAt = 0
         LastLaneSwitchAt = 0
         LastFakeAt = 0
-        LastTacticalMoveAt = 0
         LastOpponentPosition = nil
         LastOpponentSampleAt = 0
         LastOpponentVelocity = Vector3.zero
         StepbackShotPending = false
         StepbackShotAt = 0
-        AttackPlan = "drive"
-        AttackPlanAt = 0
-        NextAttackThink = 0
         DriveBurstUntil = 0
-        DriveCombo = 0
-        DriveLane = math.random() < 0.5 and -1 or 1
-        NextStealAt = 0
-        NextTimedBlockAt = 0
         LastMovePosition = nil
         LastMoveProgress = 0
         CachedMeterOuter = nil
