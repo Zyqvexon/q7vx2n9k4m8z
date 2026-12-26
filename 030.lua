@@ -1942,7 +1942,9 @@ local function RunBasketballStep(HUD, State, Match)
     local Possession = GetBallPossession(State, Me, Opponent)
     local OpponentAirborne = IsBallerAirborne(Opponent and Opponent.baller)
     local OpponentShooting = CurrentShot ~= nil and CurrentShot.who == 2
-    local OpponentAttackInAir = OpponentAirborne and (OpponentHasBall or Possession == 2)
+    local OpponentAttackInAir = OpponentAirborne
+        and not MeHasBall
+        and (OpponentHasBall or Possession == 2 or Possession == 0)
     local OpponentInAirPhase = OpponentShooting or OpponentAttackInAir
 
     local ShotInfo = State.info
@@ -1980,13 +1982,8 @@ local function RunBasketballStep(HUD, State, Match)
         return
     end
 
-    local Ball = State.ball
     local ExplicitLoose = State.loose == true or BlockedShotLoose or MissedShotLoose
-    local BallFree = not MeHasBall and not CurrentShot and (
-        ExplicitLoose
-        or (not OpponentHasBall and Possession == 0
-            and type(Ball) == "table" and Ball.Live == true)
-    )
+    local BallFree = not MeHasBall and not CurrentShot and ExplicitLoose
 
     if BallFree then
         local BallPosition = GetBallLandingPosition(State) or GetBallPosition(State)
@@ -2207,27 +2204,35 @@ local function RunBasketballStep(HUD, State, Match)
         return
     end
 
-    if Possession == 2 or OpponentShooting or OpponentAttackInAir then
+    if Possession == 2
+        or OpponentShooting
+        or OpponentAttackInAir
+        or (Possession == 0 and not MeHasBall and OpponentPosition ~= nil)
+    then
         SetBasketballMode(HUD, "Defense")
 
-        local BlockReach = tonumber(Me.stats and Me.stats.BlockReach) or 5.2
-        local GuardTarget = GetDefensiveTarget(
-            State,
-            Root,
-            HoopPosition,
-            Opponent,
-            OpponentPosition,
-            OpponentInAirPhase
-        )
+        local FollowOpponentDirectly = Possession == 0 or OpponentAirborne
+        local GuardTarget
 
-        if OpponentInAirPhase and OpponentDistance <= math.max(3.1, BlockReach * 0.72) then
-            StopBasketballMovement(HUD, State)
-        elseif GuardTarget then
+        if FollowOpponentDirectly then
+            GuardTarget = OpponentPosition
+        else
+            GuardTarget = GetDefensiveTarget(
+                State,
+                Root,
+                HoopPosition,
+                Opponent,
+                OpponentPosition,
+                OpponentShooting
+            )
+        end
+
+        if GuardTarget then
             SetBasketballMovement(
                 HUD,
                 State,
                 GuardTarget,
-                Stamina > 0.05 and OpponentDistance > (OpponentInAirPhase and 3.8 or 1.0),
+                Stamina > 0.05 and OpponentDistance > 0.65,
                 3.8
             )
         else
