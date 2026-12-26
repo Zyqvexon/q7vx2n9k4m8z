@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V29 | Native fallback, prototype inspection, and artifact exports
+-- Velox Hub Decompiler V30 | Native fallback, prototype inspection, and artifact exports
 local StartupEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local OriginalExecutorDecompiler = nil
 if type(StartupEnvironment) == "table" then
@@ -4548,13 +4548,15 @@ local function findUnresolvedReconstructionMarker(source)
         {token = "failed to structure block", reason = "Control-flow block structuring failed"},
         {token = "velox_unsupported_opcode", reason = "Unsupported bytecode opcode"},
         {token = "__velox_invalid_register", reason = "Invalid register operand"},
-        {token = "_upval", reason = "Unresolved upvalue reference"},
         {token = "(not implemented)", reason = "Unimplemented reconstruction operation"},
     }
     for _, marker in ipairs(markers) do
         if lowered:find(marker.token, 1, true) then
             return marker.reason
         end
+    end
+    if lowered:find("_upval%d+") then
+        return "Unresolved upvalue reference"
     end
     return nil
 end
@@ -4608,23 +4610,60 @@ local function decompiled(script, config, providedBytecode)
     local backendMode = Config.nativeBackendMode or "fallback"
     local nativeFirstError = nil
 
+    local function validateNativeCandidate(nativeSource)
+        if not isUsableNativeSource(nativeSource) then
+            return false, "The native backend returned empty or error text."
+        end
+        local syntaxOk, syntaxError = canCompileLuauSource(nativeSource)
+        if syntaxOk ~= true then
+            return false, "Native output was not syntax-validated: " .. tostring(syntaxError or "syntax checker unavailable")
+        end
+        local unresolved = findUnresolvedReconstructionMarker(nativeSource)
+        if unresolved then
+            return false, "Native output contains a reconstruction placeholder: " .. tostring(unresolved)
+        end
+        return true, nil
+    end
+
+    local function acceptNative(nativeSource, diagnostics, reason, backendName)
+        diagnostics = diagnostics or {}
+        diagnostics.nativeBackendUsed = true
+        diagnostics.nativeBackend = backendName or "executor-native"
+        diagnostics.backend = backendName == "executor-native" and "executor-native" or "executor-native-fallback"
+        diagnostics.nativeFallbackReason = reason and tostring(reason) or nil
+        diagnostics.sourceGenerated = true
+        if diagnostics.failureStage then diagnostics.veloxFailureStage = diagnostics.failureStage end
+        if diagnostics.failureReason then diagnostics.veloxFailureReason = diagnostics.failureReason end
+        diagnostics.failureStage = nil
+        diagnostics.failureReason = nil
+        LastDecompileDiagnostics = diagnostics
+        return "-- VELOX_BACKEND: " .. (backendName == "executor-native" and "executor-provided decompiler" or "executor-native fallback") .. "\n" .. nativeSource
+    end
+
     if backendMode == "native_first" then
         local nativeSource, nativeError = callOriginalExecutorDecompiler(script)
         if nativeSource then
-            LastDecompileDiagnostics = {
-                bytecodeAvailable = false,
-                sourceGenerated = true,
-                backend = "executor-native",
-                nativeBackendUsed = true,
-                nativeBackendMode = backendMode,
-            }
-            return "-- VELOX_BACKEND: executor-provided decompiler\n-- Output is provider-generated and has not been compared with original source.\n" .. nativeSource
+            local candidateOk, candidateError = validateNativeCandidate(nativeSource)
+            if candidateOk then
+                LastDecompileDiagnostics = {
+                    bytecodeAvailable = false,
+                    sourceGenerated = true,
+                    backend = "executor-native",
+                    nativeBackend = "executor-native",
+                    nativeBackendUsed = true,
+                    nativeBackendMode = backendMode,
+                    nativeFallbackReason = nil,
+                }
+                return acceptNative(nativeSource, LastDecompileDiagnostics, nil, "executor-native")
+            end
+            nativeFirstError = candidateError
+        else
+            nativeFirstError = nativeError
         end
-        nativeFirstError = nativeError
         LastDecompileDiagnostics = {
             backend = "velox-bytecode",
             nativeBackendUsed = false,
-            nativeBackendError = nativeError,
+            nativeBackendError = nativeFirstError,
         }
     end
 
@@ -4638,11 +4677,25 @@ local function decompiled(script, config, providedBytecode)
         end
         local veloxSyntaxOk, veloxSyntaxError = canCompileLuauSource(result)
         local unresolvedMarker = findUnresolvedReconstructionMarker(result)
+        local hasParserWarnings = type(diagnostics.parserWarnings) == "table" and #diagnostics.parserWarnings > 0
+        local hasCfgWarnings = type(diagnostics.cfgWarnings) == "table" and #diagnostics.cfgWarnings > 0
+        local hasUnknownOpcodes = false
+        if type(diagnostics.unknownOpcodes) == "table" then
+            for _, occurrenceCount in pairs(diagnostics.unknownOpcodes) do
+                if (tonumber(occurrenceCount) or 0) > 0 then
+                    hasUnknownOpcodes = true
+                    break
+                end
+            end
+        end
         local shouldFallback = backendMode == "fallback" and (
             diagnostics.sourceGenerated ~= true
             or diagnostics.failureStage ~= nil
             or veloxSyntaxOk == false
             or unresolvedMarker ~= nil
+            or hasParserWarnings
+            or hasCfgWarnings
+            or hasUnknownOpcodes
         )
         if shouldFallback then
             local fallbackReason = diagnostics.failureReason
@@ -4650,25 +4703,21 @@ local function decompiled(script, config, providedBytecode)
                 fallbackReason = "Velox output failed Luau syntax validation: " .. tostring(veloxSyntaxError)
             elseif unresolvedMarker then
                 fallbackReason = unresolvedMarker
+            elseif hasParserWarnings then
+                fallbackReason = "Velox parser warning: " .. tostring(diagnostics.parserWarnings[1])
+            elseif hasCfgWarnings then
+                fallbackReason = "Velox control-flow warning: " .. tostring(diagnostics.cfgWarnings[1])
+            elseif hasUnknownOpcodes then
+                fallbackReason = "Velox encountered an unsupported or unknown opcode."
             end
             local nativeSource, nativeError = callOriginalExecutorDecompiler(script)
             if nativeSource then
-                local nativeSyntaxOk, nativeSyntaxError = canCompileLuauSource(nativeSource)
-                if nativeSyntaxOk == true then
-                    diagnostics.nativeBackendUsed = true
-                    diagnostics.nativeBackend = "executor-native"
-                    diagnostics.nativeFallbackReason = tostring(fallbackReason or "Velox did not generate source.")
-                    diagnostics.sourceGenerated = true
-                    diagnostics.veloxFailureStage = diagnostics.failureStage
-                    diagnostics.veloxFailureReason = diagnostics.failureReason
-                    diagnostics.failureStage = nil
-                    diagnostics.failureReason = nil
-                    LastDecompileDiagnostics = diagnostics
-                    return "-- VELOX_BACKEND: executor-native fallback\n" .. nativeSource
-                else
-                    diagnostics.nativeBackendUsed = false
-                    diagnostics.nativeBackendError = "Native fallback source was not syntax-validated: " .. tostring(nativeSyntaxError or nativeError or "unknown error")
+                local candidateOk, candidateError = validateNativeCandidate(nativeSource)
+                if candidateOk then
+                    return acceptNative(nativeSource, diagnostics, fallbackReason or "Velox did not generate source.", "executor-native-fallback")
                 end
+                diagnostics.nativeBackendUsed = false
+                diagnostics.nativeBackendError = candidateError
             else
                 diagnostics.nativeBackendUsed = false
                 diagnostics.nativeBackendError = nativeError
@@ -4677,6 +4726,7 @@ local function decompiled(script, config, providedBytecode)
         end
         return result
     end
+
     if not ok then
         LastDecompileDiagnostics = LastDecompileDiagnostics or {}
         if nativeFirstError then
@@ -4688,20 +4738,23 @@ local function decompiled(script, config, providedBytecode)
         if backendMode == "fallback" then
             local nativeSource, nativeError = callOriginalExecutorDecompiler(script)
             if nativeSource then
-                LastDecompileDiagnostics.nativeBackendUsed = true
-                LastDecompileDiagnostics.nativeBackend = "executor-native"
-                return "-- VELOX_BACKEND: executor-native fallback\n" .. nativeSource
+                local candidateOk, candidateError = validateNativeCandidate(nativeSource)
+                if candidateOk then
+                    return acceptNative(nativeSource, LastDecompileDiagnostics, "Velox decompiler internal error: " .. tostring(result), "executor-native-fallback")
+                end
+                LastDecompileDiagnostics.nativeBackendError = candidateError
+            else
+                LastDecompileDiagnostics.nativeBackendError = nativeError
             end
-            LastDecompileDiagnostics.nativeBackendError = nativeError
         end
         return "-- Decompiler crashed internally: " .. tostring(result)
     end
+
     LastDecompileDiagnostics = LastDecompileDiagnostics or {}
     LastDecompileDiagnostics.failureStage = "decompiler-return"
     LastDecompileDiagnostics.failureReason = "Decompiler returned nil instead of string."
     return "-- Decompiler returned nil instead of string"
 end
-
 local arithOpSymbols = {
 	ADD = "+", SUB = "-", MUL = "*", DIV = "/", MOD = "%", POW = "^",
 }
@@ -5993,441 +6046,669 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 	end
 	return "-- VELOX_UNSUPPORTED_OPCODE: " .. tostring(n) .. " (not implemented)"
 end
-local function parseConstants(bytecode, pos, strings)
-	addDebugCommentf("parseConstants: Starting at position %d", pos)
-	local constants = {}
-	local count, newPos = readVarInt(bytecode, pos)
-	if not count then
-		parserPrint("Failed to read constant count at", pos)
-		addDebugComment("parseConstants: Failed to read constant count")
-		return nil, pos
-	end
-	addDebugCommentf("parseConstants: Constant count = %d", count)
-	pos = newPos
-	for i = 1, count do
-		local constType = readU8(bytecode, pos)
-		if not constType then
-			parserPrint("Failed to read constType for constant", i, "at", pos)
-			addDebugCommentf("parseConstants: Failed to read constType for constant %d", i)
-			return nil, pos
-		end
-		pos = pos + 1
-		addDebugCommentf("parseConstants: Constant %d: type=%d", i, constType)
-		if constType == 0 then
-			constants[i] = Constant.new("nil", nil)
-			addDebugCommentf("parseConstants: Constant %d = nil", i)
-		elseif constType == 1 then
-			local val = readU8(bytecode, pos)
-			if not val then parserPrint("Failed to read boolean value at", pos); return nil, pos end
-			pos = pos + 1
-			constants[i] = Constant.new("boolean", val ~= 0)
-			addDebugCommentf("parseConstants: Constant %d = boolean(%s)", i, tostring(val ~= 0))
-		elseif constType == 2 then
-			local value = readF64(bytecode, pos)
-			if not value then parserPrint("Failed to read number bytes at", pos); return nil, pos end
-			pos = pos + 8
-			constants[i] = Constant.new("number", value)
-			addDebugCommentf("parseConstants: Constant %d = number(%s)", i, tostring(value))
-		elseif constType == 3 then
-			local strIdx, newPos = readVarInt(bytecode, pos)
-			if not strIdx then parserPrint("Failed to read string index at", pos); return nil, pos end
-			pos = newPos
-			constants[i] = Constant.new("string", strings[strIdx] or "")
-			addDebugCommentf("parseConstants: Constant %d = string(%q) [idx=%d]", i, strings[strIdx] or "", strIdx)
-		elseif constType == 4 then
-			local importId = readU32(bytecode, pos)
-			if not importId then parserPrint("Failed to read import ID at", pos); return nil, pos end
-			pos = pos + 4
-			local count = bit32.rshift(importId, 30)
-			local parts = {}
-			for j = 1, count do
-				local shifted = bit32.band(bit32.rshift(importId, 30 - j * 10), 1023)
-				local ref = constants[shifted + 1]
-				parts[j] = ref and ref.value or ""
-			end
-			local importPath = table.concat(parts, ".")
-			constants[i] = Constant.new("import", importPath)
-			addDebugCommentf("parseConstants: Constant %d = import(%s)", i, importPath)
-			if count >= 1 and parts[1] and type(parts[1]) == "string" then
-				addBuiltin(parts[1])
-			end
-		elseif constType == 5 then
-			local keyCount, newPos = readVarInt(bytecode, pos)
-			if not keyCount then parserPrint("Failed to read table keyCount at", pos); return nil, pos end
-			pos = newPos
-			local keys = {}
-			for k = 1, keyCount do
-				local keyIdx, newPos = readVarInt(bytecode, pos)
-				if not keyIdx then parserPrint("Failed to read table keyIdx at", pos); return nil, pos end
-				pos = newPos
-				keys[k] = constants[keyIdx + 1]
-			end
-			constants[i] = Constant.new("table", keys)
-			addDebugCommentf("parseConstants: Constant %d = table with %d keys", i, keyCount)
-		elseif constType == 6 then
-			local closureIdx, newPos = readVarInt(bytecode, pos)
-			if not closureIdx then parserPrint("Failed to read closure index at", pos); return nil, pos end
-			pos = newPos
-			constants[i] = Constant.new("closure", closureIdx)
-			addDebugCommentf("parseConstants: Constant %d = closure(proto=%d)", i, closureIdx)
-		elseif constType == 7 then
-			local x = readF32(bytecode, pos)
-			if not x then parserPrint("Failed to read vector x at", pos); return nil, pos end
-			pos = pos + 4
-			local y = readF32(bytecode, pos)
-			if not y then parserPrint("Failed to read vector y at", pos); return nil, pos end
-			pos = pos + 4
-			local z = readF32(bytecode, pos)
-			if not z then parserPrint("Failed to read vector z at", pos); return nil, pos end
-			pos = pos + 4
-			local w = readF32(bytecode, pos)
-			if not w then parserPrint("Failed to read vector w at", pos); return nil, pos end
-			pos = pos + 4
-			constants[i] = Constant.new("vector", {x, y, z, w})
-			addDebugCommentf("parseConstants: Constant %d = vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
-		elseif constType == 8 then
-			local keyCount, newPos = readVarInt(bytecode, pos)
-			if not keyCount then parserPrint("Failed to read table+k keyCount at", pos); return nil, pos end
-			pos = newPos
-			local pairs_ = {}
-			for k = 1, keyCount do
-				local keyIdx, newPos = readVarInt(bytecode, pos)
-				if not keyIdx then parserPrint("Failed to read table+k key at", pos); return nil, pos end
-				pos = newPos
-				local constantIdx = readI32(bytecode, pos)
-				if not constantIdx then parserPrint("Failed to read table+k value at", pos); return nil, pos end
-				pos = pos + 4
-				pairs_[k] = {
-					key = constants[keyIdx + 1],
-					value = constantIdx >= 0 and constants[constantIdx + 1] or nil,
-				}
-			end
-			constants[i] = Constant.new("table+k", pairs_)
-			addDebugCommentf("parseConstants: Constant %d = table+k with %d pairs", i, keyCount)
-		elseif constType == 9 then
-			local isNegative = readU8(bytecode, pos)
-			if not isNegative then parserPrint("Failed to read integer sign at", pos); return nil, pos end
-			pos = pos + 1
-			local magnitude, newPos = readVarInt64(bytecode, pos)
-			if not magnitude then parserPrint("Failed to read integer magnitude at", pos); return nil, pos end
-			pos = newPos
-			local value = isNegative ~= 0 and -magnitude or magnitude
-			constants[i] = Constant.new("integer", value)
-			constants[i].isNegative = isNegative ~= 0
-			addDebugCommentf("parseConstants: Constant %d = integer(%s)", i, tostring(value))
-		elseif constType == 11 then
-			local x = readF64(bytecode, pos)
-			local y = readF64(bytecode, pos + 8)
-			local z = readF64(bytecode, pos + 16)
-			local w = readF64(bytecode, pos + 24)
-			if x == nil or y == nil or z == nil or w == nil then
-				return nil, pos
-			end
-			pos = pos + 32
-			constants[i] = Constant.new("vector", {x, y, z, w})
-			constants[i].doublePrecision = true
-			addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
-		elseif constType == 10 then
-			local classNameIdx, newPos = readVarInt(bytecode, pos)
-			if not classNameIdx then parserPrint("Failed to read class name idx at", pos); return nil, pos end
-			pos = newPos
-			local propCount, newPos = readVarInt(bytecode, pos)
-			if not propCount then parserPrint("Failed to read class propCount at", pos); return nil, pos end
-			pos = newPos
-			local methodCount, newPos = readVarInt(bytecode, pos)
-			if not methodCount then parserPrint("Failed to read class methodCount at", pos); return nil, pos end
-			pos = newPos
-			local properties = {}
-			for k = 1, propCount do
-				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then parserPrint("Failed to read class property idx at", pos); return nil, pos end
-				pos = newPos
-				properties[k] = constants[memberIdx + 1]
-			end
-			local methods = {}
-			for k = 1, methodCount do
-				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then parserPrint("Failed to read class method idx at", pos); return nil, pos end
-				pos = newPos
-				methods[k] = constants[memberIdx + 1]
-			end
-			local classConst = Constant.new("class", nil)
-			classConst.className = constants[classNameIdx + 1]
-			classConst.properties = properties
-			classConst.methods = methods
-			constants[i] = classConst
-			addDebugCommentf("parseConstants: Constant %d = class(%s) with %d props, %d methods", i, tostring(constants[classNameIdx + 1] and constants[classNameIdx + 1]:getValue()), propCount, methodCount)
-		else
-			parserPrint("Unknown constant type", constType, "at position", pos)
-			addDebugCommentf("parseConstants: Unknown constant type %d at position %d", constType, pos)
-			constants[i] = Constant.new("unknown", constType)
-		end
-	end
-	addDebugCommentf("parseConstants: Completed parsing %d constants, new position = %d", count, pos)
-	return constants, pos
+local function parseConstants(bytecode, pos, strings, limit)
+    addDebugCommentf("parseConstants: Starting at position %d", pos)
+    local constants = {}
+    local boundary = math.min(tonumber(limit) or #bytecode, #bytecode)
+
+    local function canRead(at, byteCount)
+        return type(at) == "number" and at >= 0 and byteCount >= 0 and at + byteCount <= boundary
+    end
+    local function readBoundedU8(at)
+        if not canRead(at, 1) then return nil, at end
+        return readU8(bytecode, at), at + 1
+    end
+    local function readBoundedU32(at)
+        if not canRead(at, 4) then return nil, at end
+        return readU32(bytecode, at), at + 4
+    end
+    local function readBoundedI32(at)
+        if not canRead(at, 4) then return nil, at end
+        return readI32(bytecode, at), at + 4
+    end
+    local function readBoundedF32(at)
+        if not canRead(at, 4) then return nil, at end
+        return readF32(bytecode, at), at + 4
+    end
+    local function readBoundedF64(at)
+        if not canRead(at, 8) then return nil, at end
+        return readF64(bytecode, at), at + 8
+    end
+    local function readBoundedVarInt(at)
+        local result = 0
+        local shift = 0
+        for byteIndex = 1, 5 do
+            if not canRead(at, 1) then return nil, at end
+            local byte = readU8(bytecode, at)
+            at = at + 1
+            if byteIndex == 5 and bit_band(byte, 0xF0) ~= 0 then
+                return nil, at
+            end
+            result = result + bit_band(byte, 0x7F) * (2 ^ shift)
+            if bit_band(byte, 0x80) == 0 then
+                return result, at
+            end
+            shift = shift + 7
+        end
+        return nil, at
+    end
+    local function readBoundedVarInt64(at)
+        local result = 0
+        local shift = 0
+        for byteIndex = 1, 10 do
+            if not canRead(at, 1) then return nil, at end
+            local byte = readU8(bytecode, at)
+            at = at + 1
+            if byteIndex == 10 and bit_band(byte, 0xFE) ~= 0 then
+                return nil, at
+            end
+            result = result + bit_band(byte, 0x7F) * (2 ^ shift)
+            if bit_band(byte, 0x80) == 0 then
+                return result, at
+            end
+            shift = shift + 7
+        end
+        return nil, at
+    end
+    local function fail(message, at)
+        parserPrint("Failed to parse constant data:", message, "at", at)
+        addDebugCommentf("parseConstants: Failed: %s at position %d", tostring(message), at)
+        return nil, at
+    end
+
+    local count, newPos = readBoundedVarInt(pos)
+    if count == nil then
+        return fail("constant count is truncated or crosses the prototype boundary", pos)
+    end
+    pos = newPos
+    if count > (boundary - pos) then
+        return fail("constant count exceeds the remaining prototype bytes", pos)
+    end
+    addDebugCommentf("parseConstants: Constant count = %d", count)
+
+    for i = 1, count do
+        local constType = readBoundedU8(pos)
+        if constType == nil then
+            return fail("constant type is truncated", pos)
+        end
+        pos = pos + 1
+        addDebugCommentf("parseConstants: Constant %d: type=%d", i, constType)
+
+        if constType == 0 then
+            constants[i] = Constant.new("nil", nil)
+            addDebugCommentf("parseConstants: Constant %d = nil", i)
+        elseif constType == 1 then
+            local val = readBoundedU8(pos)
+            if val == nil then return fail("boolean value is truncated", pos) end
+            pos = pos + 1
+            constants[i] = Constant.new("boolean", val ~= 0)
+            addDebugCommentf("parseConstants: Constant %d = boolean(%s)", i, tostring(val ~= 0))
+        elseif constType == 2 then
+            local value = readBoundedF64(pos)
+            if value == nil then return fail("number constant is truncated", pos) end
+            pos = pos + 8
+            constants[i] = Constant.new("number", value)
+            addDebugCommentf("parseConstants: Constant %d = number(%s)", i, tostring(value))
+        elseif constType == 3 then
+            local strIdx, nextPos = readBoundedVarInt(pos)
+            if strIdx == nil then return fail("string index is truncated", pos) end
+            pos = nextPos
+            constants[i] = Constant.new("string", strings[strIdx] or "")
+            addDebugCommentf("parseConstants: Constant %d = string(%q) [idx=%d]", i, strings[strIdx] or "", strIdx)
+        elseif constType == 4 then
+            local importId = readBoundedU32(pos)
+            if importId == nil then return fail("import id is truncated", pos) end
+            pos = pos + 4
+            local partCount = bit32.rshift(importId, 30)
+            local parts = {}
+            for j = 1, partCount do
+                local shift = 30 - j * 10
+                local shifted = bit32.band(bit32.rshift(importId, shift), 1023)
+                local ref = constants[shifted + 1]
+                parts[j] = ref and ref.value or ""
+            end
+            local importPath = table.concat(parts, ".")
+            constants[i] = Constant.new("import", importPath)
+            addDebugCommentf("parseConstants: Constant %d = import(%s)", i, importPath)
+            if partCount >= 1 and type(parts[1]) == "string" then
+                addBuiltin(parts[1])
+            end
+        elseif constType == 5 then
+            local keyCount, nextPos = readBoundedVarInt(pos)
+            if keyCount == nil then return fail("table key count is truncated", pos) end
+            pos = nextPos
+            if keyCount > (boundary - pos) then
+                return fail("table key count exceeds remaining prototype bytes", pos)
+            end
+            local keys = {}
+            for k = 1, keyCount do
+                local keyIdx
+                keyIdx, nextPos = readBoundedVarInt(pos)
+                if keyIdx == nil then return fail("table key index is truncated", pos) end
+                pos = nextPos
+                keys[k] = constants[keyIdx + 1]
+            end
+            constants[i] = Constant.new("table", keys)
+            addDebugCommentf("parseConstants: Constant %d = table with %d keys", i, keyCount)
+        elseif constType == 6 then
+            local closureIdx, nextPos = readBoundedVarInt(pos)
+            if closureIdx == nil then return fail("closure index is truncated", pos) end
+            pos = nextPos
+            constants[i] = Constant.new("closure", closureIdx)
+            addDebugCommentf("parseConstants: Constant %d = closure(proto=%d)", i, closureIdx)
+        elseif constType == 7 then
+            local x = readBoundedF32(pos)
+            if x == nil then return fail("vector x component is truncated", pos) end
+            pos = pos + 4
+            local y = readBoundedF32(pos)
+            if y == nil then return fail("vector y component is truncated", pos) end
+            pos = pos + 4
+            local z = readBoundedF32(pos)
+            if z == nil then return fail("vector z component is truncated", pos) end
+            pos = pos + 4
+            local w = readBoundedF32(pos)
+            if w == nil then return fail("vector w component is truncated", pos) end
+            pos = pos + 4
+            constants[i] = Constant.new("vector", {x, y, z, w})
+            addDebugCommentf("parseConstants: Constant %d = vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
+        elseif constType == 8 then
+            local keyCount, nextPos = readBoundedVarInt(pos)
+            if keyCount == nil then return fail("table-with-constants key count is truncated", pos) end
+            pos = nextPos
+            if keyCount > math.floor((boundary - pos) / 5) then
+                return fail("table-with-constants key count exceeds remaining prototype bytes", pos)
+            end
+            local pairs_ = {}
+            for k = 1, keyCount do
+                local keyIdx
+                keyIdx, nextPos = readBoundedVarInt(pos)
+                if keyIdx == nil then return fail("table-with-constants key index is truncated", pos) end
+                pos = nextPos
+                local constantIdx = readBoundedI32(pos)
+                if constantIdx == nil then return fail("table-with-constants value index is truncated", pos) end
+                pos = pos + 4
+                pairs_[k] = {
+                    key = constants[keyIdx + 1],
+                    value = constantIdx >= 0 and constants[constantIdx + 1] or nil,
+                }
+            end
+            constants[i] = Constant.new("table+k", pairs_)
+            addDebugCommentf("parseConstants: Constant %d = table+k with %d pairs", i, keyCount)
+        elseif constType == 9 then
+            local isNegative = readBoundedU8(pos)
+            if isNegative == nil then return fail("integer sign is truncated", pos) end
+            pos = pos + 1
+            local magnitude, nextPos = readBoundedVarInt64(pos)
+            if magnitude == nil then return fail("integer magnitude is truncated", pos) end
+            pos = nextPos
+            local value = isNegative ~= 0 and -magnitude or magnitude
+            constants[i] = Constant.new("integer", value)
+            constants[i].isNegative = isNegative ~= 0
+            addDebugCommentf("parseConstants: Constant %d = integer(%s)", i, tostring(value))
+        elseif constType == 10 then
+            -- LBC_CONSTANT_CLASS_SHAPE serialization: class-name constant, two
+            -- private-member counts, public+private property/method counts, then
+            -- their constant indexes. This is not a three-varint record.
+            local classNameIdx, nextPos = readBoundedVarInt(pos)
+            if classNameIdx == nil then return fail("class shape name index is truncated", pos) end
+            pos = nextPos
+            local privateInstanceCount = readBoundedU8(pos)
+            if privateInstanceCount == nil then return fail("class shape private-instance count is truncated", pos) end
+            pos = pos + 1
+            local privateStaticCount = readBoundedU8(pos)
+            if privateStaticCount == nil then return fail("class shape private-static count is truncated", pos) end
+            pos = pos + 1
+            local propertyCount
+            propertyCount, nextPos = readBoundedVarInt(pos)
+            if propertyCount == nil then return fail("class shape property count is truncated", pos) end
+            pos = nextPos
+            local methodCount
+            methodCount, nextPos = readBoundedVarInt(pos)
+            if methodCount == nil then return fail("class shape method count is truncated", pos) end
+            pos = nextPos
+            if propertyCount < privateInstanceCount or methodCount < privateStaticCount then
+                return fail("class shape private-member counts exceed total member counts", pos)
+            end
+            -- The serialized totals include private members, but the byte stream
+            -- stores names only for public members. Private names are represented
+            -- by their ordinal slots and are not followed by constant indexes.
+            local publicPropertyCount = propertyCount - privateInstanceCount
+            local publicMethodCount = methodCount - privateStaticCount
+            if publicPropertyCount + publicMethodCount > (boundary - pos) then
+                return fail("class shape public member names exceed remaining prototype bytes", pos)
+            end
+            local propertyIndices = {}
+            for k = 1, publicPropertyCount do
+                local memberIdx
+                memberIdx, nextPos = readBoundedVarInt(pos)
+                if memberIdx == nil then return fail("class shape property index is truncated", pos) end
+                pos = nextPos
+                propertyIndices[k] = memberIdx
+            end
+            local methodIndices = {}
+            for k = 1, publicMethodCount do
+                local memberIdx
+                memberIdx, nextPos = readBoundedVarInt(pos)
+                if memberIdx == nil then return fail("class shape method index is truncated", pos) end
+                pos = nextPos
+                methodIndices[k] = memberIdx
+            end
+            local classConst = Constant.new("class", nil)
+            classConst.classNameIndex = classNameIdx
+            classConst.propertyIndices = propertyIndices
+            classConst.methodIndices = methodIndices
+            classConst.numPrivateInstanceProps = privateInstanceCount
+            classConst.numPrivateStaticProps = privateStaticCount
+            classConst.totalPropertyCount = propertyCount
+            classConst.totalMethodCount = methodCount
+            constants[i] = classConst
+            addDebugCommentf("parseConstants: Constant %d = class shape with %d public properties, %d public methods, %d private instance properties, %d private static members", i, publicPropertyCount, publicMethodCount, privateInstanceCount, privateStaticCount)
+        elseif constType == 11 then
+            local x = readBoundedF64(pos)
+            local y = readBoundedF64(pos + 8)
+            local z = readBoundedF64(pos + 16)
+            local w = readBoundedF64(pos + 24)
+            if x == nil or y == nil or z == nil or w == nil then
+                return fail("double-precision vector is truncated", pos)
+            end
+            pos = pos + 32
+            constants[i] = Constant.new("vector", {x, y, z, w})
+            constants[i].doublePrecision = true
+            addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
+        else
+            return fail("unsupported constant type " .. tostring(constType), pos - 1)
+        end
+    end
+
+    -- Resolve ClassShape references after the entire constant pool is available;
+    -- this permits forward references without silently producing nil members.
+    for constantIndex, classConst in ipairs(constants) do
+        if classConst and classConst.type == "class" then
+            local className = constants[(classConst.classNameIndex or -1) + 1]
+            if not className or className.type ~= "string" then
+                return fail("class shape name does not reference a string constant", pos)
+            end
+            classConst.className = className
+            local properties = {}
+            for index, memberIndex in ipairs(classConst.propertyIndices or {}) do
+                local member = constants[memberIndex + 1]
+                if not member or member.type ~= "string" then
+                    return fail("class shape property name does not reference a string constant", pos)
+                end
+                properties[index] = member
+            end
+            local methods = {}
+            for index, memberIndex in ipairs(classConst.methodIndices or {}) do
+                local member = constants[memberIndex + 1]
+                if not member or member.type ~= "string" then
+                    return fail("class shape method name does not reference a string constant", pos)
+                end
+                methods[index] = member
+            end
+            classConst.properties = properties
+            classConst.methods = methods
+            classConst.classNameIndex = nil
+            classConst.propertyIndices = nil
+            classConst.methodIndices = nil
+            addDebugCommentf("parseConstants: Resolved class shape constant %d", constantIndex)
+        end
+    end
+
+    addDebugCommentf("parseConstants: Completed parsing %d constants, new position = %d", count, pos)
+    return constants, pos
 end
 local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, version, deserializer, encodingKey)
-	addDebugCommentf("parseProto: Parsing proto %d at position %d", protoIndex, pos)
-	local startPos = pos
-	local protoSize, protoBodyStart, protoEnd
-	if version >= 12 then
-		protoSize, pos = readVarInt(bytecode, pos)
-		if protoSize == nil or protoSize < 4 then
-			return nil, pos
-		end
-		protoBodyStart = pos
-		protoEnd = protoBodyStart + protoSize
-		if protoEnd < protoBodyStart or protoEnd > #bytecode then
-			return nil, pos
-		end
-	end
-	local proto = Proto.new(protoIndex)
-	proto.maxStackSize = readU8(bytecode, pos)
-	if not proto.maxStackSize then parserPrint("Failed to read maxStackSize at", pos); return nil, pos end
-	pos = pos + 1
-	addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
-	proto.parameterCount = readU8(bytecode, pos)
-	if not proto.parameterCount then parserPrint("Failed to read parameterCount at", pos); return nil, pos end
-	pos = pos + 1
-	addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
-	proto.upvalueCount = readU8(bytecode, pos)
-	if not proto.upvalueCount then parserPrint("Failed to read upvalueCount at", pos); return nil, pos end
-	pos = pos + 1
-	addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
-	proto.isVararg = readU8(bytecode, pos) == 1
-	pos = pos + 1
-	addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
-	if version >= 4 then
-		local flags = readU8(bytecode, pos)
-		if not flags then parserPrint("Failed to read flags at", pos); return nil, pos end
-		pos = pos + 1
-		proto.typeFlags = flags
-		addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
-		local typeSize, newPos = readVarInt(bytecode, pos)
-		if not typeSize then parserPrint("Failed to read typeSize at", pos); return nil, pos end
-		pos = newPos
-		proto.typeSize = typeSize
-		addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
-		if typeSize > 0 then
-			pos = pos + typeSize
-		end
-	end
-	local insnCount, newPos = readVarInt(bytecode, pos)
-	if not insnCount then parserPrint("Failed to read insnCount at", pos); return nil, pos end
-	pos = newPos
-	if insnCount > math.floor((#bytecode - pos) / 4) then
-		return nil, pos
-	end
-	proto.instructionCount = insnCount
-	addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
-	local wordsConsumed = 0
-	local logicalIndex = 0
-	while wordsConsumed < proto.instructionCount do
-		local word = readU32(bytecode, pos)
-		if not word then parserPrint("Failed to read instruction word at", pos); return nil, pos end
-		local insn, meta, words = decodeInstruction(word, encodingKey)
-		if not meta then
-			local warning = string.format(
-				"Unknown opcode %d at word PC %d (byte offset %d); remaining instruction words were not decoded.",
-				insn.opcode,
-				wordsConsumed,
-				pos
-			)
-			table_insert(proto.parseWarnings, warning)
-				parserPrint("[Velox Decompiler] " .. warning)
-			addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
-			pos = pos + (proto.instructionCount - wordsConsumed) * 4
-			break
-		end
-		local auxWord = nil
-		if meta.aux then
-			auxWord = readU32(bytecode, pos + 4)
-			if not auxWord then parserPrint("Failed to read aux word at", pos + 4); return nil, pos end
-			addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
-		end
-		insn.aux = auxWord
-		insn.meta = meta
-		insn.pc = wordsConsumed
-		insn.logicalPc = logicalIndex
-		table.insert(proto.instructions, {insn = insn, aux = auxWord, meta = meta, wordPc = wordsConsumed + 1})
-		logicalIndex = logicalIndex + 1
-		pos = pos + 4
-		wordsConsumed = wordsConsumed + 1
-		if words == 2 then
-			pos = pos + 4
-			wordsConsumed = wordsConsumed + 1
-		end
-	end
-	proto.logicalInstructionCount = logicalIndex
-	addDebugCommentf("parseProto: Proto %d - Parsed %d logical instructions", protoIndex, logicalIndex)
-	local constants, newPos = parseConstants(bytecode, pos, strings)
-	if not constants or not newPos then
-		parserPrint("Failed to parse constants at", pos)
-		return nil, pos
-	end
-	pos = newPos
-	for _, const in ipairs(constants) do
-		table.insert(proto.constants, const)
-	end
-	addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
-	local childCount, newPos = readVarInt(bytecode, pos)
-	if not childCount then parserPrint("Failed to read childCount at", pos); return nil, pos end
-	pos = newPos
-	proto.childCount = childCount
-	addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
-	for k = 1, proto.childCount do
-		local childId, newPos = readVarInt(bytecode, pos)
-		if not childId then parserPrint("Failed to read childId at", pos); return nil, pos end
-		pos = newPos
-		table.insert(proto.children, childId)
-		addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
-	end
-	local lineDefined, newPos = readVarInt(bytecode, pos)
-	if not lineDefined then parserPrint("Failed to read lineDefined at", pos); return nil, pos end
-	pos = newPos
-	proto.lineDefined = lineDefined
-	addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
-	proto.lastLineDefined = 0
-	local nameIdx, newPos = readVarInt(bytecode, pos)
-	if not nameIdx then parserPrint("Failed to read nameIdx at", pos); return nil, pos end
-	pos = newPos
-	proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
-	addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
-	local hasLineInfo = readU8(bytecode, pos)
-	if not hasLineInfo then parserPrint("Failed to read hasLineInfo at", pos); return nil, pos end
-	pos = pos + 1
-	proto.hasLineInfo = hasLineInfo == 1
-	addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
-	if proto.hasLineInfo then
-		local lineGapLog2 = readU8(bytecode, pos)
-		if not lineGapLog2 then return nil, pos end
-		pos = pos + 1
-		local lineInfo = {}
-		for pc = 1, insnCount do
-			local delta = readU8(bytecode, pos)
-			if not delta then return nil, pos end
-			pos = pos + 1
-			local last = pc > 1 and lineInfo[pc - 1] or 0
-			lineInfo[pc] = bit_band(last + delta, 0xFF)
-		end
-		addDebugCommentf("parseProto: Proto %d - Parsed line info for %d instructions", protoIndex, insnCount)
-		local intervals = bit_rshift(insnCount - 1, lineGapLog2) + 1
-		local absLineInfo = {}
-		local lastLine = 0
-		for k = 1, intervals do
-			local delta = readI32(bytecode, pos)
-			if not delta then return nil, pos end
-			pos = pos + 4
-			lastLine = lastLine + delta
-			absLineInfo[k] = lastLine
-		end
-		addDebugCommentf("parseProto: Proto %d - Parsed %d line intervals", protoIndex, intervals)
-		local lineDefinedArr = {}
-		for wordPc = 1, insnCount do
-			lineDefinedArr[wordPc] = absLineInfo[bit_rshift(wordPc - 1, lineGapLog2) + 1] + lineInfo[wordPc]
-		end
-		proto.lineDefinedByWordPc = lineDefinedArr
-		for _, insnEntry in ipairs(proto.instructions) do
-			insnEntry.line = lineDefinedArr[insnEntry.wordPc]
-		end
-		if insnCount > 0 then
-			proto.lastLineDefined = lineDefinedArr[insnCount]
-			addDebugCommentf("parseProto: Proto %d - lastLineDefined=%d", protoIndex, proto.lastLineDefined)
-		end
-	end
-	local hasDebugInfo = readU8(bytecode, pos)
-	if not hasDebugInfo then parserPrint("Failed to read hasDebugInfo at", pos); return nil, pos end
-	pos = pos + 1
-	proto.hasDebugInfo = hasDebugInfo == 1
-	addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
-	if proto.hasDebugInfo then
-		local localCount, newPos = readVarInt(bytecode, pos)
-		if not localCount then return nil, pos end
-		pos = newPos
-		addDebugCommentf("parseProto: Proto %d - localCount=%d", protoIndex, localCount)
-		for k = 1, localCount do
-			local nameIdx, newPos = readVarInt(bytecode, pos)
-			if not nameIdx then return nil, pos end
-			pos = newPos
-			local startPc, newPos = readVarInt(bytecode, pos)
-			if not startPc then return nil, pos end
-			pos = newPos
-			local endPc, newPos = readVarInt(bytecode, pos)
-			if not endPc then return nil, pos end
-			pos = newPos
-			local reg = readU8(bytecode, pos)
-			if not reg then return nil, pos end
-			pos = pos + 1
-			local localName = nameIdx ~= 0 and strings[nameIdx] or nil
-			local localObj = Local.new(reg, localName, startPc, endPc)
-			table.insert(proto.locals, localObj)
-			addDebugCommentf("parseProto: Proto %d - Local %d: name=%s, reg=%d, pc=%d-%d", protoIndex, k, tostring(localName), reg, startPc, endPc)
-		end
-		local upvalueCount, newPos = readVarInt(bytecode, pos)
-		if not upvalueCount then return nil, pos end
-		pos = newPos
-		addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, upvalueCount)
-		for k = 1, upvalueCount do
-			local nameIdx, newPos = readVarInt(bytecode, pos)
-			if not nameIdx then return nil, pos end
-			pos = newPos
-			local upvalName = nameIdx ~= 0 and strings[nameIdx] or nil
-			local upvalObj = Upvalue.new(k - 1, upvalName)
-			table.insert(proto.upvalues, upvalObj)
-			addDebugCommentf("parseProto: Proto %d - Upvalue %d: name=%s", protoIndex, k, tostring(upvalName))
-		end
-	end
-	if version >= 11 then
-		local feedbackCount, newPos = readVarInt(bytecode, pos)
-		if not feedbackCount then return nil, pos end
-		pos = newPos
-		proto.feedbackCount = feedbackCount
-		addDebugCommentf("parseProto: Proto %d - feedbackCount=%d", protoIndex, feedbackCount)
-		proto.feedback = {}
-		for _ = 1, proto.feedbackCount do
-			local slotType = readU8(bytecode, pos)
-			if not slotType then return nil, pos end
-			pos = pos + 1
-			local slotPc, newPos = readVarInt(bytecode, pos)
-			if not slotPc then return nil, pos end
-			pos = newPos
-			table.insert(proto.feedback, {type = slotType, pc = slotPc})
-			addDebugCommentf("parseProto: Proto %d - Feedback: type=%d, pc=%d", protoIndex, slotType, slotPc)
-		end
-	end
-	if version >= 12 and bit_band(proto.typeFlags or 0, 0x08) ~= 0 then
-		if pos >= protoEnd then
-			addDebugCommentf("parseProto: Proto %d - inlinable cost field is missing at the declared proto boundary", protoIndex)
-			return nil, pos
-		end
-		local cost, nextPos = readVarInt(bytecode, pos)
-		if cost == nil or not nextPos or nextPos > protoEnd then
-			addDebugCommentf("parseProto: Proto %d - invalid or truncated inlinable cost field at byte offset %d", protoIndex, pos)
-			return nil, pos
-		end
-		proto.cost = cost
-		proto.isInlinable = true
-		pos = nextPos
-	end
-	if version >= 12 then
-		if pos > protoEnd then
-			addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
-			return nil, pos
-		end
-		if pos < protoEnd then
-			local skippedBytes = protoEnd - pos
-			proto.opaqueTrailingBytes = skippedBytes
-			local warning = string.format(
-				"Skipped %d unparsed trailing bytes inside the declared prototype body.",
-				skippedBytes
-			)
-			table_insert(proto.parseWarnings, warning)
-			addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
-		end
-		pos = protoEnd
-	end
-	addDebugCommentf("parseProto: Proto %d - Completed parsing, bytes consumed: %d", protoIndex, pos - startPos)
-	return proto, pos
+    addDebugCommentf("parseProto: Parsing proto %d at position %d", protoIndex, pos)
+    local startPos = pos
+    local protoSize, protoBodyStart, protoEnd
+    if version >= 12 then
+        protoSize, pos = readVarInt(bytecode, pos)
+        if protoSize == nil or protoSize < 4 then
+            addDebugCommentf("parseProto: Proto %d has an invalid serialized size", protoIndex)
+            return nil, pos
+        end
+        protoBodyStart = pos
+        protoEnd = protoBodyStart + protoSize
+        if protoEnd < protoBodyStart or protoEnd > #bytecode then
+            addDebugCommentf("parseProto: Proto %d declared size exceeds bytecode length", protoIndex)
+            return nil, pos
+        end
+    end
+
+    local boundary = protoEnd or #bytecode
+    local function canRead(at, byteCount)
+        return type(at) == "number" and at >= 0 and byteCount >= 0 and at + byteCount <= boundary
+    end
+    local function readProtoU8(at)
+        if not canRead(at, 1) then return nil, at end
+        return readU8(bytecode, at), at + 1
+    end
+    local function readProtoU32(at)
+        if not canRead(at, 4) then return nil, at end
+        return readU32(bytecode, at), at + 4
+    end
+    local function readProtoI32(at)
+        if not canRead(at, 4) then return nil, at end
+        return readI32(bytecode, at), at + 4
+    end
+    local function readProtoVarInt(at)
+        local result = 0
+        local shift = 0
+        for byteIndex = 1, 5 do
+            if not canRead(at, 1) then return nil, at end
+            local byte = readU8(bytecode, at)
+            at = at + 1
+            if byteIndex == 5 and bit_band(byte, 0xF0) ~= 0 then
+                return nil, at
+            end
+            result = result + bit_band(byte, 0x7F) * (2 ^ shift)
+            if bit_band(byte, 0x80) == 0 then
+                return result, at
+            end
+            shift = shift + 7
+        end
+        return nil, at
+    end
+
+    local proto = Proto.new(protoIndex)
+    proto.maxStackSize = readProtoU8(pos)
+    if proto.maxStackSize == nil then parserPrint("Failed to read maxStackSize at", pos); return nil, pos end
+    pos = pos + 1
+    addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
+    proto.parameterCount = readProtoU8(pos)
+    if proto.parameterCount == nil then parserPrint("Failed to read parameterCount at", pos); return nil, pos end
+    pos = pos + 1
+    addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
+    proto.upvalueCount = readProtoU8(pos)
+    if proto.upvalueCount == nil then parserPrint("Failed to read upvalueCount at", pos); return nil, pos end
+    pos = pos + 1
+    addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
+    local isVararg = readProtoU8(pos)
+    if isVararg == nil then parserPrint("Failed to read isVararg at", pos); return nil, pos end
+    proto.isVararg = isVararg == 1
+    pos = pos + 1
+    addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
+
+    if version >= 4 then
+        local flags = readProtoU8(pos)
+        if flags == nil then parserPrint("Failed to read flags at", pos); return nil, pos end
+        pos = pos + 1
+        proto.typeFlags = flags
+        addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
+        local typeSize, nextPos = readProtoVarInt(pos)
+        if typeSize == nil then parserPrint("Failed to read typeSize at", pos); return nil, pos end
+        pos = nextPos
+        if not canRead(pos, typeSize) then
+            addDebugCommentf("parseProto: Proto %d - type information crosses the prototype boundary", protoIndex)
+            return nil, pos
+        end
+        proto.typeSize = typeSize
+        addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
+        pos = pos + typeSize
+    end
+
+    local insnCount, nextPos = readProtoVarInt(pos)
+    if insnCount == nil then parserPrint("Failed to read insnCount at", pos); return nil, pos end
+    pos = nextPos
+    if insnCount > math.floor((boundary - pos) / 4) then
+        addDebugCommentf("parseProto: Proto %d - instruction count crosses the prototype boundary", protoIndex)
+        return nil, pos
+    end
+    proto.instructionCount = insnCount
+    addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
+    local wordsConsumed = 0
+    local logicalIndex = 0
+    while wordsConsumed < proto.instructionCount do
+        local word = readProtoU32(pos)
+        if word == nil then parserPrint("Failed to read instruction word at", pos); return nil, pos end
+        local insn, meta, words = decodeInstruction(word, encodingKey)
+        if not meta then
+            local warning = string.format(
+                "Unknown opcode %d at word PC %d (byte offset %d); remaining instruction words were not decoded.",
+                insn.opcode,
+                wordsConsumed,
+                pos
+            )
+            table_insert(proto.parseWarnings, warning)
+            parserPrint("[Velox Decompiler] " .. warning)
+            addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
+            local remainingBytes = (proto.instructionCount - wordsConsumed) * 4
+            if not canRead(pos, remainingBytes) then return nil, pos end
+            pos = pos + remainingBytes
+            wordsConsumed = proto.instructionCount
+            break
+        end
+        local auxWord = nil
+        if meta.aux then
+            auxWord = readProtoU32(pos + 4)
+            if auxWord == nil then parserPrint("Failed to read aux word at", pos + 4); return nil, pos end
+            addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
+        end
+        insn.aux = auxWord
+        insn.meta = meta
+        insn.pc = wordsConsumed
+        insn.logicalPc = logicalIndex
+        table.insert(proto.instructions, {insn = insn, aux = auxWord, meta = meta, wordPc = wordsConsumed + 1})
+        logicalIndex = logicalIndex + 1
+        pos = pos + 4
+        wordsConsumed = wordsConsumed + 1
+        if words == 2 then
+            if wordsConsumed >= proto.instructionCount or not canRead(pos, 4) then
+                addDebugCommentf("parseProto: Proto %d - instruction auxiliary word exceeds the declared instruction count", protoIndex)
+                return nil, pos
+            end
+            pos = pos + 4
+            wordsConsumed = wordsConsumed + 1
+        end
+    end
+    proto.logicalInstructionCount = logicalIndex
+    addDebugCommentf("parseProto: Proto %d - Parsed %d logical instructions", protoIndex, logicalIndex)
+
+    local constants, constantsPos = parseConstants(bytecode, pos, strings, boundary)
+    if not constants or constantsPos == nil then
+        parserPrint("Failed to parse constants at", pos)
+        return nil, pos
+    end
+    pos = constantsPos
+    for _, const in ipairs(constants) do
+        table.insert(proto.constants, const)
+    end
+    addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
+
+    local childCount
+    childCount, nextPos = readProtoVarInt(pos)
+    if childCount == nil then parserPrint("Failed to read childCount at", pos); return nil, pos end
+    pos = nextPos
+    if childCount > (boundary - pos) then
+        addDebugCommentf("parseProto: Proto %d - child count exceeds remaining prototype bytes", protoIndex)
+        return nil, pos
+    end
+    proto.childCount = childCount
+    addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
+    for k = 1, proto.childCount do
+        local childId
+        childId, nextPos = readProtoVarInt(pos)
+        if childId == nil then parserPrint("Failed to read childId at", pos); return nil, pos end
+        pos = nextPos
+        table.insert(proto.children, childId)
+        addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
+    end
+
+    local lineDefined
+    lineDefined, nextPos = readProtoVarInt(pos)
+    if lineDefined == nil then parserPrint("Failed to read lineDefined at", pos); return nil, pos end
+    pos = nextPos
+    proto.lineDefined = lineDefined
+    addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
+    proto.lastLineDefined = 0
+
+    local nameIdx
+    nameIdx, nextPos = readProtoVarInt(pos)
+    if nameIdx == nil then parserPrint("Failed to read nameIdx at", pos); return nil, pos end
+    pos = nextPos
+    proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
+    addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
+
+    local hasLineInfo = readProtoU8(pos)
+    if hasLineInfo == nil then parserPrint("Failed to read hasLineInfo at", pos); return nil, pos end
+    pos = pos + 1
+    proto.hasLineInfo = hasLineInfo == 1
+    addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
+    if proto.hasLineInfo then
+        local lineGapLog2 = readProtoU8(pos)
+        if lineGapLog2 == nil or lineGapLog2 > 24 then
+            addDebugCommentf("parseProto: Proto %d - invalid line-info span exponent %s", protoIndex, tostring(lineGapLog2))
+            return nil, pos
+        end
+        pos = pos + 1
+        local intervals = insnCount > 0 and (bit_rshift(insnCount - 1, lineGapLog2) + 1) or 0
+        local minimumLineBytes = insnCount + intervals * 4
+        if not canRead(pos, minimumLineBytes) then
+            addDebugCommentf("parseProto: Proto %d - line information crosses the prototype boundary", protoIndex)
+            return nil, pos
+        end
+        local lineInfo = {}
+        for pc = 1, insnCount do
+            local delta = readProtoU8(pos)
+            if delta == nil then return nil, pos end
+            pos = pos + 1
+            local last = pc > 1 and lineInfo[pc - 1] or 0
+            lineInfo[pc] = bit_band(last + delta, 0xFF)
+        end
+        addDebugCommentf("parseProto: Proto %d - Parsed line info for %d instructions", protoIndex, insnCount)
+        local absLineInfo = {}
+        local lastLine = 0
+        for k = 1, intervals do
+            local delta = readProtoI32(pos)
+            if delta == nil then return nil, pos end
+            pos = pos + 4
+            lastLine = lastLine + delta
+            absLineInfo[k] = lastLine
+        end
+        addDebugCommentf("parseProto: Proto %d - Parsed %d line intervals", protoIndex, intervals)
+        local lineDefinedArr = {}
+        for wordPc = 1, insnCount do
+            local intervalIndex = bit_rshift(wordPc - 1, lineGapLog2) + 1
+            if not absLineInfo[intervalIndex] then return nil, pos end
+            lineDefinedArr[wordPc] = absLineInfo[intervalIndex] + lineInfo[wordPc]
+        end
+        proto.lineDefinedByWordPc = lineDefinedArr
+        for _, insnEntry in ipairs(proto.instructions) do
+            insnEntry.line = lineDefinedArr[insnEntry.wordPc]
+        end
+        if insnCount > 0 then
+            proto.lastLineDefined = lineDefinedArr[insnCount]
+            addDebugCommentf("parseProto: Proto %d - lastLineDefined=%d", protoIndex, proto.lastLineDefined)
+        end
+    end
+
+    local hasDebugInfo = readProtoU8(pos)
+    if hasDebugInfo == nil then parserPrint("Failed to read hasDebugInfo at", pos); return nil, pos end
+    pos = pos + 1
+    proto.hasDebugInfo = hasDebugInfo == 1
+    addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
+    if proto.hasDebugInfo then
+        local localCount
+        localCount, nextPos = readProtoVarInt(pos)
+        if localCount == nil then return nil, pos end
+        pos = nextPos
+        if localCount > math.floor((boundary - pos) / 4) then return nil, pos end
+        addDebugCommentf("parseProto: Proto %d - localCount=%d", protoIndex, localCount)
+        for k = 1, localCount do
+            local localNameIdx, localNextPos = readProtoVarInt(pos)
+            if localNameIdx == nil then return nil, pos end
+            pos = localNextPos
+            local startPc
+            startPc, localNextPos = readProtoVarInt(pos)
+            if startPc == nil then return nil, pos end
+            pos = localNextPos
+            local endPc
+            endPc, localNextPos = readProtoVarInt(pos)
+            if endPc == nil then return nil, pos end
+            pos = localNextPos
+            local reg = readProtoU8(pos)
+            if reg == nil then return nil, pos end
+            pos = pos + 1
+            local localName = localNameIdx ~= 0 and strings[localNameIdx] or nil
+            local localObj = Local.new(reg, localName, startPc, endPc)
+            table.insert(proto.locals, localObj)
+            addDebugCommentf("parseProto: Proto %d - Local %d: name=%s, reg=%d, pc=%d-%d", protoIndex, k, tostring(localName), reg, startPc, endPc)
+        end
+        local upvalueCount
+        upvalueCount, nextPos = readProtoVarInt(pos)
+        if upvalueCount == nil then return nil, pos end
+        pos = nextPos
+        if upvalueCount > (boundary - pos) then return nil, pos end
+        addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, upvalueCount)
+        for k = 1, upvalueCount do
+            local upvalNameIdx
+            upvalNameIdx, nextPos = readProtoVarInt(pos)
+            if upvalNameIdx == nil then return nil, pos end
+            pos = nextPos
+            local upvalName = upvalNameIdx ~= 0 and strings[upvalNameIdx] or nil
+            local upvalObj = Upvalue.new(k - 1, upvalName)
+            table.insert(proto.upvalues, upvalObj)
+            addDebugCommentf("parseProto: Proto %d - Upvalue %d: name=%s", protoIndex, k, tostring(upvalName))
+        end
+    end
+
+    if version >= 11 then
+        local feedbackCount
+        feedbackCount, nextPos = readProtoVarInt(pos)
+        if feedbackCount == nil then return nil, pos end
+        pos = nextPos
+        if feedbackCount > math.floor((boundary - pos) / 2) then return nil, pos end
+        proto.feedbackCount = feedbackCount
+        addDebugCommentf("parseProto: Proto %d - feedbackCount=%d", protoIndex, feedbackCount)
+        proto.feedback = {}
+        for _ = 1, proto.feedbackCount do
+            local slotType = readProtoU8(pos)
+            if slotType == nil then return nil, pos end
+            pos = pos + 1
+            local slotPc
+            slotPc, nextPos = readProtoVarInt(pos)
+            if slotPc == nil then return nil, pos end
+            pos = nextPos
+            table.insert(proto.feedback, {type = slotType, pc = slotPc})
+        end
+    end
+
+    if version >= 12 and bit_band(proto.typeFlags or 0, 0x08) ~= 0 then
+        if pos >= boundary then
+            addDebugCommentf("parseProto: Proto %d - inlinable cost field is missing at the declared proto boundary", protoIndex)
+            return nil, pos
+        end
+        local cost
+        cost, nextPos = readProtoVarInt(pos)
+        if cost == nil or nextPos > boundary then
+            addDebugCommentf("parseProto: Proto %d - invalid or truncated inlinable cost field at byte offset %d", protoIndex, pos)
+            return nil, pos
+        end
+        proto.cost = cost
+        proto.isInlinable = true
+        pos = nextPos
+    end
+
+    if version >= 12 then
+        if pos > protoEnd then
+            addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
+            return nil, pos
+        end
+        if pos < protoEnd then
+            local skippedBytes = protoEnd - pos
+            proto.opaqueTrailingBytes = skippedBytes
+            local warning = string.format(
+                "Skipped %d unparsed trailing bytes inside the declared prototype body.",
+                skippedBytes
+            )
+            table_insert(proto.parseWarnings, warning)
+            addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
+        end
+        pos = protoEnd
+    end
+
+    addDebugCommentf("parseProto: Proto %d - Completed parsing, bytes consumed: %d", protoIndex, pos - startPos)
+    return proto, pos
 end
 disassemble = function(bytecode, config)
 	addDebugComment("disassemble: Starting disassembly")
@@ -6585,8 +6866,11 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V29.txt",
-    artifactFolder = "VeloxDecompiler_V29_Artifacts",
+    outputFile = "Decompiled_GameScripts_V30.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V30_Source.txt",
+    exportCombinedSource = true,
+    includeSourceInReport = false,
+    artifactFolder = "VeloxDecompiler_V30_Artifacts",
     backendMode = "fallback", -- velox, fallback, native_first
     exportIndividualSources = false,
     exportRawBytecode = false,
@@ -6880,7 +7164,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V29",
+        "VELOX HUB  /  DECOMPILER V30",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7027,17 +7311,25 @@ local function buildDecompilerGui()
         settingsPanel, "INDIVIDUAL SOURCE EXPORT: OFF",
         UDim2.fromOffset(12, 96), UDim2.new(1, -24, 0, 30)
     )
+    local combinedSourceExportButton = uiButton(
+        settingsPanel, "COMBINED SOURCE EXPORT: ON",
+        UDim2.fromOffset(12, 132), UDim2.new(1, -24, 0, 30)
+    )
     local bytecodeExportButton = uiButton(
         settingsPanel, "RAW BYTECODE EXPORT: OFF",
-        UDim2.fromOffset(12, 132), UDim2.new(1, -24, 0, 30)
+        UDim2.fromOffset(12, 168), UDim2.new(1, -24, 0, 30)
     )
     local disassemblyExportButton = uiButton(
         settingsPanel, "DISASSEMBLY EXPORT: OFF",
-        UDim2.fromOffset(12, 168), UDim2.new(1, -24, 0, 30)
+        UDim2.fromOffset(12, 204), UDim2.new(1, -24, 0, 30)
+    )
+    local embedSourceButton = uiButton(
+        settingsPanel, "EMBED SOURCE IN REPORT: OFF",
+        UDim2.fromOffset(12, 240), UDim2.new(1, -24, 0, 30)
     )
     local inspectorInfo = uiLabel(
-        settingsPanel, "Compact reports hide excluded paths and verbose prototype details by default. Native fallback is used when reconstruction is invalid or unresolved.",
-        9, UDim2.fromOffset(12, 206), UDim2.new(1, -24, 0, 36),
+        settingsPanel, "Compact report is separate from reconstructed source. Combined source export is enabled by default; generated upvalue/debug annotations are removed from clean exports.",
+        9, UDim2.fromOffset(12, 274), UDim2.new(1, -24, 0, 42),
         UIColors.lightGray, Enum.Font.Code
     )
     inspectorInfo.TextWrapped = true
@@ -7159,8 +7451,10 @@ local function buildDecompilerGui()
         }
         backendModeButton.Text = backendLabels[DecompilerSettings.backendMode] or backendLabels.fallback
         sourceExportButton.Text = "INDIVIDUAL SOURCE EXPORT: " .. (DecompilerSettings.exportIndividualSources and "ON" or "OFF")
+        combinedSourceExportButton.Text = "COMBINED SOURCE EXPORT: " .. (DecompilerSettings.exportCombinedSource and "ON" or "OFF")
         bytecodeExportButton.Text = "RAW BYTECODE EXPORT: " .. (DecompilerSettings.exportRawBytecode and "ON" or "OFF")
         disassemblyExportButton.Text = "DISASSEMBLY EXPORT: " .. (DecompilerSettings.exportDisassembly and "ON" or "OFF")
+        embedSourceButton.Text = "EMBED SOURCE IN REPORT: " .. (DecompilerSettings.includeSourceInReport and "ON" or "OFF")
     end
     refreshAdvancedOptions()
 
@@ -7184,12 +7478,20 @@ local function buildDecompilerGui()
         DecompilerSettings.exportIndividualSources = not DecompilerSettings.exportIndividualSources
         refreshAdvancedOptions()
     end)
+    connect(combinedSourceExportButton.Activated, function()
+        DecompilerSettings.exportCombinedSource = not DecompilerSettings.exportCombinedSource
+        refreshAdvancedOptions()
+    end)
     connect(bytecodeExportButton.Activated, function()
         DecompilerSettings.exportRawBytecode = not DecompilerSettings.exportRawBytecode
         refreshAdvancedOptions()
     end)
     connect(disassemblyExportButton.Activated, function()
         DecompilerSettings.exportDisassembly = not DecompilerSettings.exportDisassembly
+        refreshAdvancedOptions()
+    end)
+    connect(embedSourceButton.Activated, function()
+        DecompilerSettings.includeSourceInReport = not DecompilerSettings.includeSourceInReport
         refreshAdvancedOptions()
     end)
 
@@ -7634,13 +7936,15 @@ local function assessDecompiledSource(source)
 		"table reference removed",
 		"ssa variable",
         "__velox_invalid_register",
-        "_upval",
 	}
 	for _, marker in ipairs(knownMarkers) do
 		if lowered:find(marker, 1, true) then
 			table_insert(issues, "Reconstruction marker detected: " .. marker)
 		end
 	end
+    if lowered:find("_upval%d+") then
+        table_insert(issues, "Reconstruction marker detected: unresolved upvalue reference")
+    end
 
 	local syntaxChecked = false
 	if type(loadstring) == "function" then
@@ -7703,12 +8007,19 @@ local function stripGeneratedSourceAnnotations(source)
             or trimmed:match("^%-%-%s*VELOX_MISSING_CHILD_PROTO:")
             or trimmed:match("^%-%-%s*%[DEBUG%]")
             or trimmed:match("^%-%-%s*VELOX_BACKEND:")
+            or trimmed:match("^%-%-%s*upvalues:%s*%(")
+            or trimmed:match("^%-%-%s*upvalues:%s*<")
         if not generatedOnly then
             line = line:gsub("%s+%-%-%[%[%s*captures:.-%]%]%s*$", "")
             cleaned[#cleaned + 1] = line
         end
     end
     return table.concat(cleaned, "\n"):gsub("\n%s*\n%s*\n+", "\n\n"):match("^%s*(.-)%s*$") or ""
+end
+
+local function buildIndividualSourceArtifact(source)
+    local cleaned = stripGeneratedSourceAnnotations(source)
+    return "-- Reconstructed from client-visible Luau bytecode by Velox Hub Decompiler V30; not the original source.\n" .. cleaned
 end
 
 local function resetDecompilerStats()
@@ -7764,7 +8075,7 @@ local function startAutoDecompile()
         local workerArtifacts = {
             output = {}, partialOutput = {}, excludedDetails = {}, failures = {},
             disassemblyDiagnostics = {}, records = {}, failureReasonCounts = {},
-            saved = false, finalText = nil,
+            saved = false, finalText = nil, combinedSourceText = nil, combinedSourcePath = nil,
         }
         -- Protect the whole scan worker so one unexpected runtime error cannot
         -- leave the GUI permanently stuck or discard already reconstructed source.
@@ -7805,11 +8116,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V29_" .. fileName
+                path = "VeloxDecompiler_V30_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V29_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V30_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -7817,6 +8128,31 @@ local function startAutoDecompile()
                 return true, path
             end
             return false, tostring(saveError)
+        end
+
+        local function buildCombinedSourceText(validatedSections, partialSections)
+            local sourceParts = {
+                "VELOX HUB DECOMPILER V30 - RECONSTRUCTED SOURCE EXPORT",
+                "Generated from client-visible bytecode; this is not the original source file.",
+                "Syntax validation does not prove semantic equivalence or runtime behavior.",
+                "",
+            }
+            if #validatedSections > 0 then
+                sourceParts[#sourceParts + 1] = "VALIDATED (SYNTAX ONLY)"
+                for _, section in ipairs(validatedSections) do
+                    sourceParts[#sourceParts + 1] = section
+                end
+            end
+            if #partialSections > 0 then
+                sourceParts[#sourceParts + 1] = "PARTIAL / UNVERIFIED"
+                for _, section in ipairs(partialSections) do
+                    sourceParts[#sourceParts + 1] = section
+                end
+            end
+            if #validatedSections == 0 and #partialSections == 0 then
+                sourceParts[#sourceParts + 1] = "No source text was generated."
+            end
+            return table.concat(sourceParts, "\n")
         end
 
         local function countReason(reason)
@@ -8047,14 +8383,35 @@ local function startAutoDecompile()
                     resultStatus = "FAILED"
                 else
                     quality, qualityReason, syntaxChecked = assessDecompiledSource(result)
-                    resultStatus = quality
                     sourceText = result
+                    -- A parseable chunk is not considered fully validated when
+                    -- Velox itself reported parser/CFG losses. Native fallback
+                    -- output is handled separately because those diagnostics may
+                    -- describe the failed Velox attempt rather than native source.
+                    if quality == "SUCCESS" and not coreDiagnostics.nativeBackendUsed then
+                        local reconstructionWarning = nil
+                        if #(coreDiagnostics.parserWarnings or {}) > 0 then
+                            reconstructionWarning = coreDiagnostics.parserWarnings[1]
+                        elseif #(coreDiagnostics.cfgWarnings or {}) > 0 then
+                            reconstructionWarning = coreDiagnostics.cfgWarnings[1]
+                        elseif type(coreDiagnostics.unknownOpcodes) == "table" then
+                            for opcodeName, opcodeCount in pairs(coreDiagnostics.unknownOpcodes) do
+                                reconstructionWarning = string.format("Unknown opcode %s encountered %d time(s).", tostring(opcodeName), tonumber(opcodeCount) or 0)
+                                break
+                            end
+                        end
+                        if reconstructionWarning then
+                            quality = "PARTIAL"
+                            qualityReason = "Velox reconstruction has unresolved parser/CFG diagnostics: " .. tostring(reconstructionWarning)
+                        end
+                    end
+                    resultStatus = quality
                 end
 
                 if DecompilerSettings.exportIndividualSources and quality ~= "FAILED"
                     and type(sourceText) == "string" and sourceText ~= "" then
                     local sourceSuffix = quality == "SUCCESS" and ".luau" or ".partial.luau"
-                    local saved, artifactPath = saveArtifact(artifactBase .. sourceSuffix, sourceText)
+                    local saved, artifactPath = saveArtifact(artifactBase .. sourceSuffix, buildIndividualSourceArtifact(sourceText))
                     if saved then
                         artifactPaths[#artifactPaths + 1] = "source=" .. artifactPath
                     else
@@ -8226,33 +8583,68 @@ local function startAutoDecompile()
         end
 
         local cancelled = DecompilerState.stopRequested
+        local combinedSourcePath = nil
+        if DecompilerSettings.exportCombinedSource then
+            local combinedSourceText = buildCombinedSourceText(output, partialOutput)
+            workerArtifacts.combinedSourceText = combinedSourceText
+            local sourceSaved, sourcePathOrError = saveArtifact(DecompilerSettings.sourceOutputFile, combinedSourceText)
+            if sourceSaved then
+                combinedSourcePath = sourcePathOrError
+                workerArtifacts.combinedSourcePath = sourcePathOrError
+            else
+                workerArtifacts.combinedSourceExportError = tostring(sourcePathOrError)
+            end
+        end
         local elapsedSeconds = math.max(0, os.clock() - startedAt)
         local generatedDate = os.date("%Y-%m-%d")
         local generatedTime = os.date("%H:%M:%S")
         local executorLabel = getExecutorLabel()
+        local nativeBackendCount = 0
+        local veloxBackendCount = 0
+        for _, record in ipairs(records) do
+            if record.nativeBackendUsed or tostring(record.backend or ""):find("executor-native", 1, true) then
+                nativeBackendCount += 1
+            elseif record.status ~= "DUPLICATE_SKIPPED" then
+                veloxBackendCount += 1
+            end
+        end
         local overallStatus = cancelled and "Cancelled (partial results)"
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V29",
+            "VELOX HUB DECOMPILER V30",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
-            string.format("Status: %s | Backend: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
+            string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
                 DecompilerState.localScripts + DecompilerState.moduleScripts,
                 DecompilerState.localScripts,
                 DecompilerState.moduleScripts),
-            string.format("Results: %d validated | %d partial | %d failed | %d duplicates skipped",
+            string.format("Results: %d syntax-validated | %d partial | %d failed | %d duplicates skipped",
                 DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
+            string.format("Backend usage: %d executor-native | %d Velox bytecode",
+                nativeBackendCount, veloxBackendCount),
             string.format("Filtered: %d system | %d package/non-game | %d uncertain",
                 DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
-            "Note: Syntax validation does not prove semantic equivalence. Reconstructed output is not the original source file.",
-            string.format("Exports: individual source %s | raw bytecode %s | disassembly %s",
+            "Verification: syntax-only. Semantic equivalence and runtime behavior are not verified.",
+            (DecompilerSettings.exportCombinedSource or DecompilerSettings.exportIndividualSources)
+                and "Source output is exported separately unless source embedding is enabled."
+                or "Source export is disabled; enable combined or individual source export to save reconstructed code.",
+            string.format("Exports: combined source %s | individual source %s | embed source in report %s | raw bytecode %s | disassembly %s",
+                DecompilerSettings.exportCombinedSource and "ON" or "OFF",
                 DecompilerSettings.exportIndividualSources and "ON" or "OFF",
+                DecompilerSettings.includeSourceInReport and "ON" or "OFF",
                 DecompilerSettings.exportRawBytecode and "ON" or "OFF",
                 DecompilerSettings.exportDisassembly and "ON" or "OFF"),
-            "",
-            "SCRIPT DIAGNOSTICS"
+            ""
         }
+        if combinedSourcePath then
+            report[#report + 1] = "Source file: " .. tostring(combinedSourcePath)
+        end
+        if workerArtifacts.combinedSourceExportError then
+            report[#report + 1] = "Source export error: " .. compactReportField(workerArtifacts.combinedSourceExportError, 220)
+        end
+        report[#report + 1] = ""
+        report[#report + 1] = "SCRIPT DIAGNOSTICS"
 
         for _, record in ipairs(records) do
             local issue = record.reason
@@ -8282,15 +8674,15 @@ local function startAutoDecompile()
             report[#report + 1] = summary
         end
 
-        if #output > 0 then
+        if DecompilerSettings.includeSourceInReport and #output > 0 then
             report[#report + 1] = ""
-            report[#report + 1] = "VALIDATED SOURCE"
+            report[#report + 1] = "VALIDATED SOURCE (SYNTAX ONLY)"
             for _, section in ipairs(output) do
                 report[#report + 1] = section
             end
         end
 
-        if #partialOutput > 0 then
+        if DecompilerSettings.includeSourceInReport and #partialOutput > 0 then
             report[#report + 1] = ""
             report[#report + 1] = "PARTIAL / UNVERIFIED SOURCE"
             for _, section in ipairs(partialOutput) do
@@ -8373,22 +8765,20 @@ local function startAutoDecompile()
             DecompilerState.current,
             DecompilerState.total,
             string.format(
-                "Saved %s (%d characters) in %.2fs. Validated: %d | Partial: %d | Errors: %d | Excluded: system %d / non-game %d / uncertain %d.",
+                "Saved report %s (%d characters) in %.2fs. Syntax-validated: %d | Partial: %d | Failed: %d | Source: %s.",
                 DecompilerSettings.outputFile,
                 #finalText,
                 elapsedSeconds,
                 DecompilerState.exported,
                 DecompilerState.partials,
                 DecompilerState.failures,
-                DecompilerState.systemExcluded,
-                DecompilerState.nonGameExcluded,
-                DecompilerState.uncertainSkipped
+                combinedSourcePath or (DecompilerSettings.exportCombinedSource and "export failed" or "disabled")
             ),
             cancelled and "CANCELLED" or "COMPLETE"
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V29] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V30] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8416,13 +8806,13 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V29",
+                        "-- Velox Hub Decompiler V30",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
                             DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
                         "--",
-                        "-- Completed validated source",
+                        "-- Completed syntax-validated source",
                     }
                     for _, section in ipairs(workerArtifacts.output) do emergency[#emergency + 1] = section end
                     emergency[#emergency + 1] = "-- Completed partial source"
@@ -8468,7 +8858,7 @@ else
         "Ready",
         0,
         0,
-        "V29: improved syntax-aware fallback, compact reports, quieter parser diagnostics.",
+        "V30: bounded bytecode parsing, safer fallback validation, separate compact reports and source exports.",
         "READY"
     )
 end
