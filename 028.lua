@@ -593,164 +593,180 @@ local defaultOpcodeMeta = {
 Config.opcodeMeta = defaultOpcodeMeta
 local opcodeMeta = Config.opcodeMeta
 local function skipProto(bytecode, pos, version)
+    local bytecodeLength = #bytecode
 
-	if version >= 12 then
-		local protoSize, bodyStart = readVarInt(bytecode, pos)
-		if protoSize == nil or protoSize < 4 then
-			return nil
-		end
-		local expectedEnd = bodyStart + protoSize
-		if expectedEnd > #bytecode or expectedEnd < bodyStart then
-			return nil
-		end
-		return expectedEnd
-	end
+    local function canRead(at, byteCount)
+        return type(at) == "number" and type(byteCount) == "number"
+            and at >= 0 and byteCount >= 0 and at + byteCount <= bytecodeLength
+    end
 
-	pos = pos + 4
-	if version >= 4 then
-		pos = pos + 1
-		local typeSize
-		typeSize, pos = readVarInt(bytecode, pos)
-		if not typeSize then return nil end
-		pos = pos + typeSize
-	end
+    local function skipBytes(byteCount)
+        if not canRead(pos, byteCount) then return false end
+        pos = pos + byteCount
+        return true
+    end
 
-	local sizeCode
-	sizeCode, pos = readVarInt(bytecode, pos)
-	if not sizeCode then return nil end
-	pos = pos + sizeCode * 4
+    local function readBoundedU8()
+        if not canRead(pos, 1) then return nil end
+        local value = readU8(bytecode, pos)
+        pos = pos + 1
+        return value
+    end
 
-	local constantCount
-	constantCount, pos = readVarInt(bytecode, pos)
-	if not constantCount then return nil end
-	for _ = 1, constantCount do
-		local kind = readU8(bytecode, pos)
-		if kind == nil then return nil end
-		pos = pos + 1
-		if kind == 1 then
-			pos = pos + 1
-		elseif kind == 2 then
-			pos = pos + 8
-		elseif kind == 3 or kind == 6 then
-			local _, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-		elseif kind == 4 then
-			pos = pos + 4
-		elseif kind == 5 then
-			local keyCount
-			keyCount, pos = readVarInt(bytecode, pos)
-			if not keyCount then return nil end
-			for _ = 1, keyCount do
-				local _, nextPos = readVarInt(bytecode, pos)
-				if not nextPos then return nil end
-				pos = nextPos
-			end
-		elseif kind == 7 then
-			pos = pos + 16
-		elseif kind == 8 then
-			local pairCount
-			pairCount, pos = readVarInt(bytecode, pos)
-			if not pairCount then return nil end
-			for _ = 1, pairCount do
-				local _, nextPos = readVarInt(bytecode, pos)
-				if not nextPos then return nil end
-				pos = nextPos + 4
-			end
-		elseif kind == 9 then
-			pos = pos + 1
-			local _, nextPos = readVarInt64(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-		elseif kind == 10 then
-			local _, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-			local propCount
-			propCount, pos = readVarInt(bytecode, pos)
-			if not propCount then return nil end
-			local methodCount
-			methodCount, pos = readVarInt(bytecode, pos)
-			if not methodCount then return nil end
-			for _ = 1, propCount + methodCount do
-				local _, nextPos = readVarInt(bytecode, pos)
-				if not nextPos then return nil end
-				pos = nextPos
-			end
-		elseif kind == 11 then
-			pos = pos + 32
-		else
-			return nil
-		end
-	end
+    local function readBoundedVarInt()
+        local startPos = pos
+        local value, nextPos = readVarInt(bytecode, pos)
+        if value == nil or nextPos == nil or nextPos <= startPos or nextPos > bytecodeLength then
+            return nil
+        end
+        pos = nextPos
+        return value
+    end
 
-	local protoCount
-	protoCount, pos = readVarInt(bytecode, pos)
-	if not protoCount then return nil end
-	for _ = 1, protoCount do
-		local _, nextPos = readVarInt(bytecode, pos)
-		if not nextPos then return nil end
-		pos = nextPos
-	end
-	local _, nextPos = readVarInt(bytecode, pos)
-	if not nextPos then return nil end
-	pos = nextPos
-	_, nextPos = readVarInt(bytecode, pos)
-	if not nextPos then return nil end
-	pos = nextPos
+    local function readBoundedVarInt64()
+        local startPos = pos
+        local value, nextPos = readVarInt64(bytecode, pos)
+        if value == nil or nextPos == nil or nextPos <= startPos or nextPos > bytecodeLength then
+            return nil
+        end
+        pos = nextPos
+        return value
+    end
 
-	local hasLineInfo = readU8(bytecode, pos)
-	if hasLineInfo == nil then return nil end
-	pos = pos + 1
-	if hasLineInfo == 1 then
-		local lineGapLog2 = readU8(bytecode, pos)
-		if lineGapLog2 == nil then return nil end
-		pos = pos + 1
-		local intervals = bit_rshift(sizeCode - 1, lineGapLog2) + 1
-		pos = pos + sizeCode + intervals * 4
-	end
+    if version >= 12 then
+        local protoSize = readBoundedVarInt()
+        if protoSize == nil or protoSize < 5 or not canRead(pos, protoSize) then
+            return nil
+        end
+        return pos + protoSize
+    end
 
-	local hasDebugInfo = readU8(bytecode, pos)
-	if hasDebugInfo == nil then return nil end
-	pos = pos + 1
-	if hasDebugInfo == 1 then
-		local localCount
-		localCount, pos = readVarInt(bytecode, pos)
-		if not localCount then return nil end
-		for _ = 1, localCount do
-			local _, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-			_, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-			_, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos + 1
-		end
-		local upvalueCount
-		upvalueCount, pos = readVarInt(bytecode, pos)
-		if not upvalueCount then return nil end
-		for _ = 1, upvalueCount do
-			local _, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-		end
-	end
+    if not skipBytes(4) then return nil end
+    if version >= 4 then
+        if not skipBytes(1) then return nil end
+        local typeSize = readBoundedVarInt()
+        if typeSize == nil or not skipBytes(typeSize) then return nil end
+    end
 
-	if version >= 11 then
-		local feedbackCount
-		feedbackCount, pos = readVarInt(bytecode, pos)
-		if not feedbackCount then return nil end
-		for _ = 1, feedbackCount do
-			pos = pos + 1
-			local _, nextPos = readVarInt(bytecode, pos)
-			if not nextPos then return nil end
-			pos = nextPos
-		end
-	end
+    local instructionCount = readBoundedVarInt()
+    if instructionCount == nil or instructionCount > math.floor((bytecodeLength - pos) / 4) then
+        return nil
+    end
+    if not skipBytes(instructionCount * 4) then return nil end
 
-	return pos
+    local constantCount = readBoundedVarInt()
+    if constantCount == nil or constantCount > bytecodeLength - pos then
+        return nil
+    end
+
+    for _ = 1, constantCount do
+        local kind = readBoundedU8()
+        if kind == nil then return nil end
+
+        if kind == 0 then
+        elseif kind == 1 then
+            if not skipBytes(1) then return nil end
+        elseif kind == 2 then
+            if not skipBytes(8) then return nil end
+        elseif kind == 3 or kind == 6 then
+            if readBoundedVarInt() == nil then return nil end
+        elseif kind == 4 then
+            if not skipBytes(4) then return nil end
+        elseif kind == 5 then
+            local keyCount = readBoundedVarInt()
+            if keyCount == nil or keyCount > bytecodeLength - pos then return nil end
+            for _ = 1, keyCount do
+                if readBoundedVarInt() == nil then return nil end
+            end
+        elseif kind == 7 then
+            if not skipBytes(16) then return nil end
+        elseif kind == 8 then
+            local pairCount = readBoundedVarInt()
+            if pairCount == nil or pairCount > math.floor((bytecodeLength - pos) / 5) then
+                return nil
+            end
+            for _ = 1, pairCount do
+                if readBoundedVarInt() == nil or not skipBytes(4) then return nil end
+            end
+        elseif kind == 9 then
+            if not skipBytes(1) or readBoundedVarInt64() == nil then return nil end
+        elseif kind == 10 then
+            if readBoundedVarInt() == nil then return nil end
+            local privateInstanceCount = readBoundedU8()
+            local privateStaticCount = readBoundedU8()
+            if privateInstanceCount == nil or privateStaticCount == nil then return nil end
+            local propertyCount = readBoundedVarInt()
+            local methodCount = readBoundedVarInt()
+            if propertyCount == nil or methodCount == nil
+                or propertyCount < privateInstanceCount or methodCount < privateStaticCount then
+                return nil
+            end
+            local publicNameCount = (propertyCount - privateInstanceCount) + (methodCount - privateStaticCount)
+            if publicNameCount > bytecodeLength - pos then return nil end
+            for _ = 1, publicNameCount do
+                if readBoundedVarInt() == nil then return nil end
+            end
+        elseif kind == 11 then
+            if not skipBytes(32) then return nil end
+        else
+            return nil
+        end
+    end
+
+    local childCount = readBoundedVarInt()
+    if childCount == nil or childCount > bytecodeLength - pos then return nil end
+    for _ = 1, childCount do
+        if readBoundedVarInt() == nil then return nil end
+    end
+
+    if readBoundedVarInt() == nil or readBoundedVarInt() == nil then
+        return nil
+    end
+
+    local hasLineInfo = readBoundedU8()
+    if hasLineInfo == nil then return nil end
+    if hasLineInfo == 1 then
+        local lineGapLog2 = readBoundedU8()
+        if lineGapLog2 == nil or lineGapLog2 > 24 then return nil end
+        local intervals = instructionCount > 0
+            and (bit_rshift(instructionCount - 1, lineGapLog2) + 1) or 0
+        if not skipBytes(instructionCount + intervals * 4) then return nil end
+    end
+
+    local hasDebugInfo = readBoundedU8()
+    if hasDebugInfo == nil then return nil end
+    if hasDebugInfo == 1 then
+        local localCount = readBoundedVarInt()
+        if localCount == nil or localCount > math.floor((bytecodeLength - pos) / 4) then
+            return nil
+        end
+        for _ = 1, localCount do
+            if readBoundedVarInt() == nil or readBoundedVarInt() == nil
+                or readBoundedVarInt() == nil or not skipBytes(1) then
+                return nil
+            end
+        end
+
+        local upvalueCount = readBoundedVarInt()
+        if upvalueCount == nil or upvalueCount > bytecodeLength - pos then return nil end
+        for _ = 1, upvalueCount do
+            if readBoundedVarInt() == nil then return nil end
+        end
+    end
+
+    if version >= 11 then
+        local feedbackCount = readBoundedVarInt()
+        if feedbackCount == nil or feedbackCount > math.floor((bytecodeLength - pos) / 2) then
+            return nil
+        end
+        for _ = 1, feedbackCount do
+            if readBoundedU8() == nil or readBoundedVarInt() == nil then
+                return nil
+            end
+        end
+    end
+
+    return pos
 end
 local function determineEncodingKey(bytecode, config)
     addDebugComment("determineEncodingKey: Starting encoding key determination")
@@ -771,6 +787,9 @@ local function determineEncodingKey(bytecode, config)
     local typesVersion = 0
     if version >= 4 then
         typesVersion = readU8(bytecode, pos)
+        if typesVersion == nil then
+            return nil, "truncated type encoding version"
+        end
         pos += 1
         addDebugCommentf("determineEncodingKey: Types version = %d", typesVersion)
         if typesVersion < 1 or typesVersion > 3 then
@@ -785,24 +804,38 @@ local function determineEncodingKey(bytecode, config)
         return nil, "failed to read string count"
     end
     addDebugCommentf("determineEncodingKey: String count = %d", stringCount)
-    for _ = 1, stringCount do
-        local len
-        len, pos = readVarInt(bytecode, pos)
-        if not len then
+    if stringCount > #bytecode - pos then
+        return nil, "string count exceeds remaining bytecode capacity"
+    end
+    for stringIndex = 1, stringCount do
+        local len, stringPos = readVarInt(bytecode, pos)
+        if len == nil then
             addDebugComment("determineEncodingKey: Failed to read string length")
-            return nil, "failed to read string length"
+            return nil, "failed to read string length at index " .. tostring(stringIndex)
+        end
+        pos = stringPos
+        if len > #bytecode - pos then
+            return nil, "truncated string data at index " .. tostring(stringIndex)
         end
         pos += len
     end
     if typesVersion == 3 then
         local idx = readU8(bytecode, pos)
+        if idx == nil then
+            return nil, "truncated userdata type-name table"
+        end
         pos += 1
         while idx ~= 0 do
-            _, pos = readVarInt(bytecode, pos)
-            if not pos then
-                return nil, "failed to read userdata type name"
+            local typeNameIndex, typeNamePos = readVarInt(bytecode, pos)
+            if typeNameIndex == nil or typeNamePos == nil or typeNamePos <= pos
+                or typeNameIndex < 1 or typeNameIndex > stringCount then
+                return nil, "invalid or truncated userdata type-name string reference"
             end
+            pos = typeNamePos
             idx = readU8(bytecode, pos)
+            if idx == nil then
+                return nil, "truncated userdata type-name table terminator"
+            end
             pos += 1
         end
     end
@@ -812,15 +845,20 @@ local function determineEncodingKey(bytecode, config)
         addDebugCommentf("determineEncodingKey: Invalid proto count %d", protoCount or 0)
         return nil, "invalid proto count: " .. tostring(protoCount or 0)
     end
+    if protoCount > #bytecode - pos then
+        return nil, "proto count exceeds remaining bytecode capacity"
+    end
     addDebugCommentf("determineEncodingKey: Proto count = %d", protoCount)
     local starts = table.create(protoCount)
+    local protoBoundaries = table.create(protoCount)
     for i = 1, protoCount do
         starts[i] = pos
         pos = skipProto(bytecode, pos, version)
-        if not pos then
+        if not pos or pos <= starts[i] or pos > #bytecode then
             addDebugCommentf("determineEncodingKey: Failed to skip proto %d", i - 1)
             return nil, "failed to skip proto " .. tostring(i - 1)
         end
+        protoBoundaries[i] = pos
     end
     local mainId
     mainId, pos = readVarInt(bytecode, pos)
@@ -862,16 +900,16 @@ local function determineEncodingKey(bytecode, config)
     addDebugCommentf("determineEncodingKey: Wire byte = %d", wire)
     if wire == 65 then
         addDebugComment("determineEncodingKey: Bytecode appears unencoded; using identity opcode transform")
-        return 1
+        return 1, nil, protoBoundaries
     end
     if bit_band(wire * 203, 0xFF) == 65 then
         addDebugComment("determineEncodingKey: Encoding key = 203 (standard)")
-        return 203
+        return 203, nil, protoBoundaries
     end
     for key = 3, 255, 2 do
         if key ~= 203 and bit_band(wire * key, 0xFF) == 65 then
             addDebugCommentf("determineEncodingKey: Encoding key = %d (non-standard)", key)
-            return key
+            return key, nil, protoBoundaries
         end
     end
     addDebugComment("determineEncodingKey: Could not determine encoding key")
@@ -1736,9 +1774,11 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		local lines = {}
 		local indentStr = string_rep("  ", indent)
 	local currentSSAVersions = {}
+	local maxStackSize = tonumber(proto and proto.maxStackSize)
 	local function getReg(r, insnSSAVersions)
-		if type(r) ~= "number" or r < 0 or r > 254 or r % 1 ~= 0 then
-			local warning = "Invalid register operand passed to source reconstruction: " .. tostring(r)
+		if type(r) ~= "number" or r < 0 or r > 254 or r % 1 ~= 0
+            or (maxStackSize ~= nil and r >= maxStackSize) then
+			local warning = string.format("Invalid register operand passed to source reconstruction: %s (max stack size: %s)", tostring(r), tostring(maxStackSize or "unknown"))
 			proto.cfgWarnings = proto.cfgWarnings or {}
 			if not proto._invalidRegisterWarning then
 				table_insert(proto.cfgWarnings, warning)
@@ -4490,8 +4530,83 @@ local function canCompileLuauSource(source)
     return true, nil
 end
 
+local function maskLuaStringLiterals(source)
+    if type(source) ~= "string" or source == "" then
+        return ""
+    end
+
+    local output = {}
+    local length = #source
+    local index = 1
+
+    local function appendMasked(first, last)
+        if last < first then return end
+        local fragment = source:sub(first, last)
+        fragment = fragment:gsub("[^\r\n]", " ")
+        output[#output + 1] = fragment
+    end
+
+    local function longBracketAt(at)
+        local equals = source:sub(at):match("^%[(=*)%[")
+        if equals == nil then return nil end
+        return "]" .. equals .. "]", at + #equals + 2
+    end
+
+    while index <= length do
+        local pair = source:sub(index, index + 1)
+        local char = source:sub(index, index)
+
+        if pair == "--" then
+            local closeToken, bodyStart = longBracketAt(index + 2)
+            if closeToken then
+                local closeStart = source:find(closeToken, bodyStart, true)
+                local last = closeStart and (closeStart + #closeToken - 1) or length
+                output[#output + 1] = source:sub(index, last)
+                index = last + 1
+            else
+                local newline = source:find("\n", index + 2, true)
+                local last = newline and (newline - 1) or length
+                output[#output + 1] = source:sub(index, last)
+                index = last + 1
+            end
+        elseif char == "'" or char == '"' or char == "`" then
+            local quote = char
+            local start = index
+            index = index + 1
+            while index <= length do
+                local current = source:sub(index, index)
+                if current == "\\" then
+                    index = math.min(length + 1, index + 2)
+                elseif current == quote then
+                    index = index + 1
+                    break
+                else
+                    index = index + 1
+                end
+            end
+            appendMasked(start, index - 1)
+        elseif char == "[" then
+            local closeToken, bodyStart = longBracketAt(index)
+            if closeToken then
+                local closeStart = source:find(closeToken, bodyStart, true)
+                local last = closeStart and (closeStart + #closeToken - 1) or length
+                appendMasked(index, last)
+                index = last + 1
+            else
+                output[#output + 1] = char
+                index = index + 1
+            end
+        else
+            output[#output + 1] = char
+            index = index + 1
+        end
+    end
+
+    return table.concat(output)
+end
+
 local function findUnresolvedReconstructionMarker(source)
-    local lowered = string.lower(tostring(source or ""))
+    local lowered = string.lower(maskLuaStringLiterals(tostring(source or "")))
     local markers = {
         {token = "velox_unverified_capture_map", reason = "Unresolved closure capture mapping"},
         {token = "velox_missing_child_proto", reason = "Missing child prototype"},
@@ -4522,7 +4637,7 @@ local function isUsableNativeSource(source)
     if trimmed == "" then
         return false
     end
-    local lowered = string.lower(trimmed)
+    local lowered = string.lower(maskLuaStringLiterals(trimmed))
     local errorMarkers = {
         "unable to view source",
         "failed to decompile",
@@ -4776,8 +4891,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		end
 		return ("_upval" .. tostring(upvalIndex))
 	end
+    local maxStackSize = tonumber(proto and proto.maxStackSize)
 	local function noteInvalidRegister(r)
-			local warning = "Invalid register operand passed to instruction source generation: " .. tostring(r)
+			local warning = string.format("Invalid register operand passed to instruction source generation: %s (max stack size: %s)", tostring(r), tostring(maxStackSize or "unknown"))
 			proto.cfgWarnings = proto.cfgWarnings or {}
 			if not proto._invalidRegisterWarning then
 				table_insert(proto.cfgWarnings, warning)
@@ -4787,6 +4903,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		end
 	local function isValidRegisterOperand(r)
 		return type(r) == "number" and r >= 0 and r <= 254 and r % 1 == 0
+            and (maxStackSize == nil or r < maxStackSize)
 	end
 	local function getReg(r, ssaVersion)
 
@@ -6064,7 +6181,7 @@ local function parseConstants(bytecode, pos, strings, limit)
     local function fail(message, at)
         parserPrint("Failed to parse constant data:", message, "at", at)
         addDebugCommentf("parseConstants: Failed: %s at position %d", tostring(message), at)
-        return nil, at
+        return nil, at, tostring(message)
     end
 
     local count, newPos = readBoundedVarInt(pos)
@@ -6302,25 +6419,34 @@ local function parseConstants(bytecode, pos, strings, limit)
     addDebugCommentf("parseConstants: Completed parsing %d constants, new position = %d", count, pos)
     return constants, pos
 end
-local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, version, deserializer, encodingKey)
+local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, version, deserializer, encodingKey, protoBoundary)
     addDebugCommentf("parseProto: Parsing proto %d at position %d", protoIndex, pos)
     local startPos = pos
+    local parseStage = "prototype size"
     local protoSize, protoBodyStart, protoEnd
     if version >= 12 then
         protoSize, pos = readVarInt(bytecode, pos)
-        if protoSize == nil or protoSize < 4 then
+        if protoSize == nil or protoSize < 5 then
             addDebugCommentf("parseProto: Proto %d has an invalid serialized size", protoIndex)
-            return nil, pos
+            return nil, pos, parseStage
         end
         protoBodyStart = pos
         protoEnd = protoBodyStart + protoSize
         if protoEnd < protoBodyStart or protoEnd > #bytecode then
             addDebugCommentf("parseProto: Proto %d declared size exceeds bytecode length", protoIndex)
-            return nil, pos
+            return nil, pos, parseStage
+        end
+        if protoBoundary ~= nil and protoEnd ~= protoBoundary then
+            addDebugCommentf("parseProto: Proto %d declared size disagrees with scanned boundary", protoIndex)
+            return nil, pos, "prototype boundary"
         end
     end
 
-    local boundary = protoEnd or #bytecode
+    parseStage = "prototype header"
+    local boundary = protoEnd or tonumber(protoBoundary) or #bytecode
+    if boundary < pos or boundary > #bytecode then
+        return nil, pos, "prototype boundary"
+    end
     local function canRead(at, byteCount)
         return type(at) == "number" and at >= 0 and byteCount >= 0 and at + byteCount <= boundary
     end
@@ -6354,50 +6480,66 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         end
         return nil, at
     end
+    local function readProtoVarInt64(at)
+        for byteIndex = 1, 10 do
+            if not canRead(at, 1) then return nil, at end
+            local byte = readU8(bytecode, at)
+            at = at + 1
+            if byteIndex == 10 and bit_band(byte, 0xFE) ~= 0 then
+                return nil, at
+            end
+            if bit_band(byte, 0x80) == 0 then
+                return true, at
+            end
+        end
+        return nil, at
+    end
 
     local proto = Proto.new(protoIndex)
     proto.maxStackSize = readProtoU8(pos)
-    if proto.maxStackSize == nil then parserPrint("Failed to read maxStackSize at", pos); return nil, pos end
+    if proto.maxStackSize == nil then parserPrint("Failed to read maxStackSize at", pos); return nil, pos, parseStage end
     pos = pos + 1
     addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
     proto.parameterCount = readProtoU8(pos)
-    if proto.parameterCount == nil then parserPrint("Failed to read parameterCount at", pos); return nil, pos end
+    if proto.parameterCount == nil then parserPrint("Failed to read parameterCount at", pos); return nil, pos, parseStage end
     pos = pos + 1
     addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
     proto.upvalueCount = readProtoU8(pos)
-    if proto.upvalueCount == nil then parserPrint("Failed to read upvalueCount at", pos); return nil, pos end
+    if proto.upvalueCount == nil then parserPrint("Failed to read upvalueCount at", pos); return nil, pos, parseStage end
     pos = pos + 1
     addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
     local isVararg = readProtoU8(pos)
-    if isVararg == nil then parserPrint("Failed to read isVararg at", pos); return nil, pos end
+    if isVararg == nil then parserPrint("Failed to read isVararg at", pos); return nil, pos, parseStage end
     proto.isVararg = isVararg == 1
     pos = pos + 1
     addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
 
     if version >= 4 then
+        parseStage = "type metadata"
         local flags = readProtoU8(pos)
-        if flags == nil then parserPrint("Failed to read flags at", pos); return nil, pos end
+        if flags == nil then parserPrint("Failed to read flags at", pos); return nil, pos, parseStage end
         pos = pos + 1
         proto.typeFlags = flags
         addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
         local typeSize, nextPos = readProtoVarInt(pos)
-        if typeSize == nil then parserPrint("Failed to read typeSize at", pos); return nil, pos end
+        if typeSize == nil then parserPrint("Failed to read typeSize at", pos); return nil, pos, parseStage end
         pos = nextPos
         if not canRead(pos, typeSize) then
             addDebugCommentf("parseProto: Proto %d - type information crosses the prototype boundary", protoIndex)
-            return nil, pos
+            return nil, pos, parseStage
         end
         proto.typeSize = typeSize
         addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
         pos = pos + typeSize
     end
 
+    parseStage = "instruction stream"
     local insnCount, nextPos = readProtoVarInt(pos)
-    if insnCount == nil then parserPrint("Failed to read insnCount at", pos); return nil, pos end
+    if insnCount == nil then parserPrint("Failed to read insnCount at", pos); return nil, pos, parseStage end
     pos = nextPos
     if insnCount > math.floor((boundary - pos) / 4) then
         addDebugCommentf("parseProto: Proto %d - instruction count crosses the prototype boundary", protoIndex)
-        return nil, pos
+        return nil, pos, parseStage
     end
     proto.instructionCount = insnCount
     addDebugCommentf("parseProto: Proto %d - instructionCount=%d", protoIndex, insnCount)
@@ -6405,7 +6547,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     local logicalIndex = 0
     while wordsConsumed < proto.instructionCount do
         local word = readProtoU32(pos)
-        if word == nil then parserPrint("Failed to read instruction word at", pos); return nil, pos end
+        if word == nil then parserPrint("Failed to read instruction word at", pos); return nil, pos, parseStage end
         local insn, meta, words = decodeInstruction(word, encodingKey)
         if not meta then
             local warning = string.format(
@@ -6418,7 +6560,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
             parserPrint("[Velox Decompiler] " .. warning)
             addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
             local remainingBytes = (proto.instructionCount - wordsConsumed) * 4
-            if not canRead(pos, remainingBytes) then return nil, pos end
+            if not canRead(pos, remainingBytes) then return nil, pos, parseStage end
             pos = pos + remainingBytes
             wordsConsumed = proto.instructionCount
             break
@@ -6426,7 +6568,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         local auxWord = nil
         if meta.aux then
             auxWord = readProtoU32(pos + 4)
-            if auxWord == nil then parserPrint("Failed to read aux word at", pos + 4); return nil, pos end
+            if auxWord == nil then parserPrint("Failed to read aux word at", pos + 4); return nil, pos, parseStage end
             addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
         end
         insn.aux = auxWord
@@ -6440,7 +6582,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         if words == 2 then
             if wordsConsumed >= proto.instructionCount or not canRead(pos, 4) then
                 addDebugCommentf("parseProto: Proto %d - instruction auxiliary word exceeds the declared instruction count", protoIndex)
-                return nil, pos
+                return nil, pos, parseStage
             end
             pos = pos + 4
             wordsConsumed = wordsConsumed + 1
@@ -6449,10 +6591,11 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     proto.logicalInstructionCount = logicalIndex
     addDebugCommentf("parseProto: Proto %d - Parsed %d logical instructions", protoIndex, logicalIndex)
 
-    local constants, constantsPos = parseConstants(bytecode, pos, strings, boundary)
+    parseStage = "constant table"
+    local constants, constantsPos, constantsError = parseConstants(bytecode, pos, strings, boundary)
     if not constants or constantsPos == nil then
-        parserPrint("Failed to parse constants at", pos)
-        return nil, pos
+        parserPrint("Failed to parse constants at", pos, constantsError or "unknown constant error")
+        return nil, constantsPos or pos, "constant table: " .. tostring(constantsError or "parse failed")
     end
     pos = constantsPos
     for _, const in ipairs(constants) do
@@ -6460,28 +6603,30 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     end
     addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
 
+    parseStage = "child prototypes"
     local childCount
     childCount, nextPos = readProtoVarInt(pos)
-    if childCount == nil then parserPrint("Failed to read childCount at", pos); return nil, pos end
+    if childCount == nil then parserPrint("Failed to read childCount at", pos); return nil, pos, parseStage end
     pos = nextPos
     if childCount > (boundary - pos) then
         addDebugCommentf("parseProto: Proto %d - child count exceeds remaining prototype bytes", protoIndex)
-        return nil, pos
+        return nil, pos, parseStage
     end
     proto.childCount = childCount
     addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
     for k = 1, proto.childCount do
         local childId
         childId, nextPos = readProtoVarInt(pos)
-        if childId == nil then parserPrint("Failed to read childId at", pos); return nil, pos end
+        if childId == nil then parserPrint("Failed to read childId at", pos); return nil, pos, parseStage end
         pos = nextPos
         table.insert(proto.children, childId)
         addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
     end
 
+    parseStage = "debug metadata"
     local lineDefined
     lineDefined, nextPos = readProtoVarInt(pos)
-    if lineDefined == nil then parserPrint("Failed to read lineDefined at", pos); return nil, pos end
+    if lineDefined == nil then parserPrint("Failed to read lineDefined at", pos); return nil, pos, parseStage end
     pos = nextPos
     proto.lineDefined = lineDefined
     addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
@@ -6489,13 +6634,14 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 
     local nameIdx
     nameIdx, nextPos = readProtoVarInt(pos)
-    if nameIdx == nil then parserPrint("Failed to read nameIdx at", pos); return nil, pos end
+    if nameIdx == nil then parserPrint("Failed to read nameIdx at", pos); return nil, pos, parseStage end
     pos = nextPos
     proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
     addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
 
+    parseStage = "line information"
     local hasLineInfo = readProtoU8(pos)
-    if hasLineInfo == nil then parserPrint("Failed to read hasLineInfo at", pos); return nil, pos end
+    if hasLineInfo == nil then parserPrint("Failed to read hasLineInfo at", pos); return nil, pos, parseStage end
     pos = pos + 1
     proto.hasLineInfo = hasLineInfo == 1
     addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
@@ -6503,19 +6649,19 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         local lineGapLog2 = readProtoU8(pos)
         if lineGapLog2 == nil or lineGapLog2 > 24 then
             addDebugCommentf("parseProto: Proto %d - invalid line-info span exponent %s", protoIndex, tostring(lineGapLog2))
-            return nil, pos
+            return nil, pos, parseStage
         end
         pos = pos + 1
         local intervals = insnCount > 0 and (bit_rshift(insnCount - 1, lineGapLog2) + 1) or 0
         local minimumLineBytes = insnCount + intervals * 4
         if not canRead(pos, minimumLineBytes) then
             addDebugCommentf("parseProto: Proto %d - line information crosses the prototype boundary", protoIndex)
-            return nil, pos
+            return nil, pos, parseStage
         end
         local lineInfo = {}
         for pc = 1, insnCount do
             local delta = readProtoU8(pos)
-            if delta == nil then return nil, pos end
+            if delta == nil then return nil, pos, parseStage end
             pos = pos + 1
             local last = pc > 1 and lineInfo[pc - 1] or 0
             lineInfo[pc] = bit_band(last + delta, 0xFF)
@@ -6525,7 +6671,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         local lastLine = 0
         for k = 1, intervals do
             local delta = readProtoI32(pos)
-            if delta == nil then return nil, pos end
+            if delta == nil then return nil, pos, parseStage end
             pos = pos + 4
             lastLine = lastLine + delta
             absLineInfo[k] = lastLine
@@ -6534,7 +6680,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         local lineDefinedArr = {}
         for wordPc = 1, insnCount do
             local intervalIndex = bit_rshift(wordPc - 1, lineGapLog2) + 1
-            if not absLineInfo[intervalIndex] then return nil, pos end
+            if not absLineInfo[intervalIndex] then return nil, pos, parseStage end
             lineDefinedArr[wordPc] = absLineInfo[intervalIndex] + lineInfo[wordPc]
         end
         proto.lineDefinedByWordPc = lineDefinedArr
@@ -6547,32 +6693,33 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         end
     end
 
+    parseStage = "debug locals and upvalues"
     local hasDebugInfo = readProtoU8(pos)
-    if hasDebugInfo == nil then parserPrint("Failed to read hasDebugInfo at", pos); return nil, pos end
+    if hasDebugInfo == nil then parserPrint("Failed to read hasDebugInfo at", pos); return nil, pos, parseStage end
     pos = pos + 1
     proto.hasDebugInfo = hasDebugInfo == 1
     addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
     if proto.hasDebugInfo then
         local localCount
         localCount, nextPos = readProtoVarInt(pos)
-        if localCount == nil then return nil, pos end
+        if localCount == nil then return nil, pos, parseStage end
         pos = nextPos
-        if localCount > math.floor((boundary - pos) / 4) then return nil, pos end
+        if localCount > math.floor((boundary - pos) / 4) then return nil, pos, parseStage end
         addDebugCommentf("parseProto: Proto %d - localCount=%d", protoIndex, localCount)
         for k = 1, localCount do
             local localNameIdx, localNextPos = readProtoVarInt(pos)
-            if localNameIdx == nil then return nil, pos end
+            if localNameIdx == nil then return nil, pos, parseStage end
             pos = localNextPos
             local startPc
             startPc, localNextPos = readProtoVarInt(pos)
-            if startPc == nil then return nil, pos end
+            if startPc == nil then return nil, pos, parseStage end
             pos = localNextPos
             local endPc
             endPc, localNextPos = readProtoVarInt(pos)
-            if endPc == nil then return nil, pos end
+            if endPc == nil then return nil, pos, parseStage end
             pos = localNextPos
             local reg = readProtoU8(pos)
-            if reg == nil then return nil, pos end
+            if reg == nil then return nil, pos, parseStage end
             pos = pos + 1
             local localName = localNameIdx ~= 0 and strings[localNameIdx] or nil
             local localObj = Local.new(reg, localName, startPc, endPc)
@@ -6581,14 +6728,14 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         end
         local upvalueCount
         upvalueCount, nextPos = readProtoVarInt(pos)
-        if upvalueCount == nil then return nil, pos end
+        if upvalueCount == nil then return nil, pos, parseStage end
         pos = nextPos
-        if upvalueCount > (boundary - pos) then return nil, pos end
+        if upvalueCount > (boundary - pos) then return nil, pos, parseStage end
         addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, upvalueCount)
         for k = 1, upvalueCount do
             local upvalNameIdx
             upvalNameIdx, nextPos = readProtoVarInt(pos)
-            if upvalNameIdx == nil then return nil, pos end
+            if upvalNameIdx == nil then return nil, pos, parseStage end
             pos = nextPos
             local upvalName = upvalNameIdx ~= 0 and strings[upvalNameIdx] or nil
             local upvalObj = Upvalue.new(k - 1, upvalName)
@@ -6598,46 +6745,52 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     end
 
     if version >= 11 then
+        parseStage = "feedback vector"
         local feedbackCount
         feedbackCount, nextPos = readProtoVarInt(pos)
-        if feedbackCount == nil then return nil, pos end
+        if feedbackCount == nil then return nil, pos, parseStage end
         pos = nextPos
-        if feedbackCount > math.floor((boundary - pos) / 2) then return nil, pos end
+        if feedbackCount > math.floor((boundary - pos) / 2) then return nil, pos, parseStage end
         proto.feedbackCount = feedbackCount
         addDebugCommentf("parseProto: Proto %d - feedbackCount=%d", protoIndex, feedbackCount)
         proto.feedback = {}
         for _ = 1, proto.feedbackCount do
             local slotType = readProtoU8(pos)
-            if slotType == nil then return nil, pos end
+            if slotType == nil then return nil, pos, parseStage end
             pos = pos + 1
             local slotPc
             slotPc, nextPos = readProtoVarInt(pos)
-            if slotPc == nil then return nil, pos end
+            if slotPc == nil then return nil, pos, parseStage end
             pos = nextPos
             table.insert(proto.feedback, {type = slotType, pc = slotPc})
         end
     end
 
     if version >= 12 and bit_band(proto.typeFlags or 0, 0x08) ~= 0 then
+        parseStage = "inlinable cost"
         if pos >= boundary then
             addDebugCommentf("parseProto: Proto %d - inlinable cost field is missing at the declared proto boundary", protoIndex)
-            return nil, pos
+            return nil, pos, parseStage
         end
-        local cost
-        cost, nextPos = readProtoVarInt(pos)
-        if cost == nil or nextPos > boundary then
+        local costValid
+        costValid, nextPos = readProtoVarInt64(pos)
+        if costValid ~= true or nextPos > boundary then
             addDebugCommentf("parseProto: Proto %d - invalid or truncated inlinable cost field at byte offset %d", protoIndex, pos)
-            return nil, pos
+            return nil, pos, parseStage
         end
-        proto.cost = cost
         proto.isInlinable = true
         pos = nextPos
+    end
+
+    if version < 12 and protoBoundary ~= nil and pos ~= protoBoundary then
+        addDebugCommentf("parseProto: Proto %d consumed through byte %d but scanned boundary is %d", protoIndex, pos, protoBoundary)
+        return nil, pos, "prototype boundary"
     end
 
     if version >= 12 then
         if pos > protoEnd then
             addDebugCommentf("parseProto: Proto %d overran declared size by %d bytes", protoIndex, pos - protoEnd)
-            return nil, pos
+            return nil, pos, parseStage
         end
         if pos < protoEnd then
             local skippedBytes = protoEnd - pos
@@ -6667,7 +6820,7 @@ disassemble = function(bytecode, config)
 			or "compiler returned an error chunk without a readable message"
 		return nil, "compiler error chunk: " .. tostring(compilerMessage)
 	end
-	local encodingKey, keyErr = determineEncodingKey(bytecode, cfgParam)
+	local encodingKey, keyErr, protoBoundaries = determineEncodingKey(bytecode, cfgParam)
 	if not encodingKey then
 		addDebugComment("disassemble: Failed to determine encoding key")
 		return nil, keyErr or "failed to determine encoding key"
@@ -6704,20 +6857,25 @@ disassemble = function(bytecode, config)
 		addDebugCommentf("disassemble: Types version = %d", typesVersion)
 	end
 	local stringCount, newPos = readVarInt(bytecode, pos)
-	if not stringCount then
+	if stringCount == nil then
 		addDebugComment("disassemble: Failed to read string count")
 		return nil, "failed to read string count"
 	end
 	pos = newPos
-	if stringCount > #bytecode then
-		return nil, "invalid string count exceeds bytecode size"
+	if stringCount > #bytecode - pos then
+		return nil, "invalid string count exceeds remaining bytecode capacity"
 	end
 	addDebugCommentf("disassemble: String count = %d", stringCount)
 	local strings = {}
 	for i = 1, stringCount do
-		local len, newPos = readVarInt(bytecode, pos)
-		if not len then break end
-		pos = newPos
+		local len, stringPos = readVarInt(bytecode, pos)
+		if len == nil then
+			return nil, "truncated string length at string index " .. tostring(i)
+		end
+		pos = stringPos
+		if len > #bytecode - pos then
+			return nil, "truncated string data at string index " .. tostring(i)
+		end
 		strings[i] = bytecode:sub(pos + 1, pos + len)
 		pos = pos + len
 	end
@@ -6732,19 +6890,17 @@ disassemble = function(bytecode, config)
 		pos = pos + 1
 		while idx ~= 0 do
 			local strIdx, newPos = readVarInt(bytecode, pos)
-			if not strIdx then
-				addDebugComment("disassemble: Failed to read userdata type name string ref")
-				return nil, "failed to read userdata type name string ref"
+			if strIdx == nil or strIdx < 1 or strIdx > #strings or newPos == nil or newPos <= pos then
+				addDebugComment("disassemble: Invalid or truncated userdata type name string ref")
+				return nil, "invalid or truncated userdata type name string ref"
 			end
 			pos = newPos
-			if strIdx ~= 0 then
-				userdataTypeNames[idx] = strings[strIdx] or ""
-				addDebugCommentf("disassemble: UserdataType[%d] = %s", idx, userdataTypeNames[idx])
-			end
+			userdataTypeNames[idx] = strings[strIdx]
+			addDebugCommentf("disassemble: UserdataType[%d] = %s", idx, userdataTypeNames[idx])
 			idx = readU8(bytecode, pos)
-			if not idx then
-				addDebugComment("disassemble: Failed to read userdata type name index")
-				return nil, "failed to read userdata type name index"
+			if idx == nil then
+				addDebugComment("disassemble: Truncated userdata type-name table terminator")
+				return nil, "truncated userdata type-name table terminator"
 			end
 			pos = pos + 1
 		end
@@ -6766,18 +6922,26 @@ disassemble = function(bytecode, config)
 	local protos = {}
 	for i = 1, protoCount do
 		addDebugCommentf("disassemble: Parsing proto %d/%d", i, protoCount)
-		local proto, newPos = parseProto(bytecode, pos, strings, i - 1, typesVersion, version, deserializer, encodingKey)
+		local proto, newPos, parseError = parseProto(
+            bytecode, pos, strings, i - 1, typesVersion, version, deserializer, encodingKey,
+            protoBoundaries and protoBoundaries[i] or nil
+        )
 		if not proto then
-			addDebugCommentf("disassemble: Failed to parse proto %d at position %d", i - 1, pos)
-			return nil, "failed to parse proto " .. tostring(i - 1) .. " at position " .. tostring(pos)
+			local failureOffset = tonumber(newPos) or pos
+			local failureStage = tostring(parseError or "unknown parser stage")
+			addDebugCommentf("disassemble: Failed to parse proto %d at byte offset %d (%s)", i - 1, failureOffset, failureStage)
+			return nil, string.format("failed to parse proto %d at byte offset %d (%s)", i - 1, failureOffset, failureStage)
 		end
 		protos[i] = proto
 		pos = newPos
 	end
 	local entryPoint, newPos = readVarInt(bytecode, pos)
-	if not entryPoint then
+	if entryPoint == nil then
 		addDebugComment("disassemble: Failed to read entry proto")
 		return nil, "failed to read entry proto"
+	end
+	if entryPoint < 0 or entryPoint >= protoCount then
+		return nil, "invalid entry proto index: " .. tostring(entryPoint)
 	end
 	pos = newPos
 	addDebugCommentf("disassemble: Entry point = proto %d", entryPoint)
@@ -6811,11 +6975,11 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V31.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V31_Source.txt",
+    outputFile = "Decompiled_GameScripts_V32.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V32_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V31_Artifacts",
+    artifactFolder = "VeloxDecompiler_V32_Artifacts",
     backendMode = "fallback",
     exportIndividualSources = false,
     exportRawBytecode = false,
@@ -7108,7 +7272,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V31",
+        "VELOX HUB  /  DECOMPILER V32",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7827,7 +7991,7 @@ local function assessDecompiledSource(source)
 	end
 
 	local trimmed = source:match("^%s*(.-)%s*$") or source
-	local lowered = string.lower(trimmed)
+	local lowered = string.lower(maskLuaStringLiterals(trimmed))
 	if trimmed == "" then
 		return "FAILED", "Decompiler returned empty source.", false
 	end
@@ -8065,11 +8229,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V31_" .. fileName
+                path = "VeloxDecompiler_V32_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V31_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V32_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8081,7 +8245,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V31 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V32 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -8555,7 +8719,7 @@ local function startAutoDecompile()
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V31",
+            "VELOX HUB DECOMPILER V32",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
@@ -8720,7 +8884,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V31] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V32] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8748,7 +8912,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V31",
+                        "-- Velox Hub Decompiler V32",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -8800,7 +8964,7 @@ else
         "Ready",
         0,
         0,
-        "V31: bounded bytecode parsing, safer fallback validation, separate compact reports and source exports.",
+        "V32: stricter bytecode bounds, corrected legacy class-shape skipping, detailed parser errors and separate source exports.",
         "READY"
     )
 end
