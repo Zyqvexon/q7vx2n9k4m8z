@@ -1925,6 +1925,95 @@ local function StopBasketballMovement(HUD, State)
     LastMoveProgress = 0
 end
 
+local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root, State)
+    local function Horizontal(Unit)
+        if typeof(Unit) == "CFrame" then
+            Unit = Unit.LookVector
+        end
+
+        if typeof(Unit) ~= "Vector3" then
+            return nil
+        end
+
+        local Flat = Vector3.new(Unit.X, 0, Unit.Z)
+        if Flat.Magnitude < 0.05 then
+            return nil
+        end
+
+        return Flat.Unit
+    end
+
+    if type(Opponent) == "table" then
+        local Facing = Horizontal(Opponent.face or Opponent.Face)
+        if Facing then
+            return Facing
+        end
+
+        local RootPart = Opponent.root or Opponent.Root
+        if typeof(RootPart) == "Instance" and RootPart:IsA("BasePart") then
+            Facing = Horizontal(RootPart.CFrame)
+            if Facing then
+                return Facing
+            end
+        end
+
+        local Model = Opponent.model or Opponent.Model
+        if typeof(Model) == "Instance" and Model:IsA("Model") then
+            local ModelRoot = Model:FindFirstChild("HumanoidRootPart")
+                or Model.PrimaryPart
+            if ModelRoot and ModelRoot:IsA("BasePart") then
+                local Facing = Horizontal(ModelRoot.CFrame)
+                if Facing then
+                    return Facing
+                end
+            end
+
+            local Facing = Horizontal(Model:GetPivot())
+            if Facing then
+                return Facing
+            end
+        end
+
+        Facing = Horizontal(Opponent.rootCF or Opponent.RootCF)
+        if Facing then
+            return Facing
+        end
+
+        local LookTarget = Opponent.look or Opponent.Look
+        if typeof(LookTarget) == "Vector3" and OpponentPosition then
+            LookTarget = GetWorldPosition(LookTarget, GetCourtOrigin(State)) or LookTarget
+            Facing = Horizontal(LookTarget - OpponentPosition)
+            if Facing then
+                return Facing
+            end
+        end
+    end
+
+    if HoopPosition and OpponentPosition then
+        local TowardHoop = Horizontal(HoopPosition - OpponentPosition)
+        if TowardHoop then
+            return TowardHoop
+        end
+    end
+
+    if Root and OpponentPosition then
+        return Horizontal(Root.Position - OpponentPosition)
+    end
+
+    return Vector3.new(1, 0, 0)
+end
+
+local function GetFrontDefenseTarget(Opponent, OpponentPosition, HoopPosition, Root, State)
+    if not OpponentPosition then
+        return nil
+    end
+
+    local Facing = GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root, State)
+    local FrontGap = 2.65
+    local Target = OpponentPosition + Facing * FrontGap
+    return ClampCourtTarget(State, Target, 2.6)
+end
+
 local function SetDefensivePosture(Me, Root, OpponentPosition, OpponentDistance, OpponentShooting)
     if not Me then
         return
@@ -2276,10 +2365,18 @@ local function RunBasketballStep(HUD, State, Match)
         SetBasketballMode(HUD, "Defense")
 
         if OpponentPosition then
+            local FrontTarget = GetFrontDefenseTarget(
+                Opponent,
+                OpponentPosition,
+                HoopPosition,
+                Root,
+                State
+            ) or OpponentPosition
+
             SetBasketballMovement(
                 HUD,
                 State,
-                OpponentPosition,
+                FrontTarget,
                 true,
                 2.2
             )
@@ -2383,7 +2480,15 @@ local function RunBasketballStep(HUD, State, Match)
             3.6
         )
     elseif OpponentPosition then
-        SetBasketballMovement(HUD, State, OpponentPosition, true, 2.2)
+        local FrontTarget = GetFrontDefenseTarget(
+            Opponent,
+            OpponentPosition,
+            HoopPosition,
+            Root,
+            State
+        ) or OpponentPosition
+        SetBasketballMovement(HUD, State, FrontTarget, true, 2.2)
+        SetDefensivePosture(Me, Root, OpponentPosition, OpponentDistance, false)
     else
         StopBasketballMovement(HUD, State)
     end
