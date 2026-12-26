@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V28 | Native fallback, prototype inspection, and artifact exports
+-- Velox Hub Decompiler V29 | Native fallback, prototype inspection, and artifact exports
 local StartupEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local OriginalExecutorDecompiler = nil
 if type(StartupEnvironment) == "table" then
@@ -323,6 +323,12 @@ end
 local function addDebugCommentf(fmt, ...)
     if Config.debugMode then
         table.insert(debugComments, "-- [DEBUG] " .. string_format(fmt, ...))
+    end
+end
+
+local function parserPrint(...)
+    if Config.debugMode and type(print) == "function" then
+        print("[Velox Parser]", ...)
     end
 end
 
@@ -4517,6 +4523,42 @@ local function decompileImpl(script, config, providedBytecode)
 
     return result
 end
+local function canCompileLuauSource(source)
+    if type(source) ~= "string" or type(loadstring) ~= "function" then
+        return nil, "syntax checker unavailable"
+    end
+    local ok, chunk, compileError = pcall(loadstring, source)
+    if not ok then
+        return false, tostring(chunk)
+    end
+    if type(chunk) ~= "function" then
+        return false, tostring(compileError or "syntax validation failed")
+    end
+    return true, nil
+end
+
+local function findUnresolvedReconstructionMarker(source)
+    local lowered = string.lower(tostring(source or ""))
+    local markers = {
+        {token = "velox_unverified_capture_map", reason = "Unresolved closure capture mapping"},
+        {token = "velox_missing_child_proto", reason = "Missing child prototype"},
+        {token = "velox_diagnostic:", reason = "Control-flow or reconstruction diagnostic"},
+        {token = "failed to build cfg", reason = "Control-flow graph construction failed"},
+        {token = "failed to build ssa", reason = "SSA reconstruction failed"},
+        {token = "failed to structure block", reason = "Control-flow block structuring failed"},
+        {token = "velox_unsupported_opcode", reason = "Unsupported bytecode opcode"},
+        {token = "__velox_invalid_register", reason = "Invalid register operand"},
+        {token = "_upval", reason = "Unresolved upvalue reference"},
+        {token = "(not implemented)", reason = "Unimplemented reconstruction operation"},
+    }
+    for _, marker in ipairs(markers) do
+        if lowered:find(marker.token, 1, true) then
+            return marker.reason
+        end
+    end
+    return nil
+end
+
 local function isUsableNativeSource(source)
     if type(source) ~= "string" then
         return false
@@ -4594,20 +4636,43 @@ local function decompiled(script, config, providedBytecode)
             diagnostics.nativeBackendMode = backendMode
             LastDecompileDiagnostics = diagnostics
         end
-        local shouldFallback = backendMode == "fallback"
-            and (diagnostics.sourceGenerated ~= true or diagnostics.failureStage ~= nil)
+        local veloxSyntaxOk, veloxSyntaxError = canCompileLuauSource(result)
+        local unresolvedMarker = findUnresolvedReconstructionMarker(result)
+        local shouldFallback = backendMode == "fallback" and (
+            diagnostics.sourceGenerated ~= true
+            or diagnostics.failureStage ~= nil
+            or veloxSyntaxOk == false
+            or unresolvedMarker ~= nil
+        )
         if shouldFallback then
+            local fallbackReason = diagnostics.failureReason
+            if veloxSyntaxOk == false then
+                fallbackReason = "Velox output failed Luau syntax validation: " .. tostring(veloxSyntaxError)
+            elseif unresolvedMarker then
+                fallbackReason = unresolvedMarker
+            end
             local nativeSource, nativeError = callOriginalExecutorDecompiler(script)
             if nativeSource then
-                diagnostics.nativeBackendUsed = true
-                diagnostics.nativeBackend = "executor-native"
-                diagnostics.nativeFallbackReason = tostring(diagnostics.failureReason or "Velox did not generate source.")
-                diagnostics.sourceGenerated = true
-                LastDecompileDiagnostics = diagnostics
-                return "-- VELOX_BACKEND: executor-native fallback\n-- Velox bytecode reconstruction encountered an issue; this output came from the executor provider.\n" .. nativeSource
+                local nativeSyntaxOk, nativeSyntaxError = canCompileLuauSource(nativeSource)
+                if nativeSyntaxOk == true then
+                    diagnostics.nativeBackendUsed = true
+                    diagnostics.nativeBackend = "executor-native"
+                    diagnostics.nativeFallbackReason = tostring(fallbackReason or "Velox did not generate source.")
+                    diagnostics.sourceGenerated = true
+                    diagnostics.veloxFailureStage = diagnostics.failureStage
+                    diagnostics.veloxFailureReason = diagnostics.failureReason
+                    diagnostics.failureStage = nil
+                    diagnostics.failureReason = nil
+                    LastDecompileDiagnostics = diagnostics
+                    return "-- VELOX_BACKEND: executor-native fallback\n" .. nativeSource
+                else
+                    diagnostics.nativeBackendUsed = false
+                    diagnostics.nativeBackendError = "Native fallback source was not syntax-validated: " .. tostring(nativeSyntaxError or nativeError or "unknown error")
+                end
+            else
+                diagnostics.nativeBackendUsed = false
+                diagnostics.nativeBackendError = nativeError
             end
-            diagnostics.nativeBackendUsed = false
-            diagnostics.nativeBackendError = nativeError
             LastDecompileDiagnostics = diagnostics
         end
         return result
@@ -5933,7 +5998,7 @@ local function parseConstants(bytecode, pos, strings)
 	local constants = {}
 	local count, newPos = readVarInt(bytecode, pos)
 	if not count then
-		print("Failed to read constant count at", pos)
+		parserPrint("Failed to read constant count at", pos)
 		addDebugComment("parseConstants: Failed to read constant count")
 		return nil, pos
 	end
@@ -5942,7 +6007,7 @@ local function parseConstants(bytecode, pos, strings)
 	for i = 1, count do
 		local constType = readU8(bytecode, pos)
 		if not constType then
-			print("Failed to read constType for constant", i, "at", pos)
+			parserPrint("Failed to read constType for constant", i, "at", pos)
 			addDebugCommentf("parseConstants: Failed to read constType for constant %d", i)
 			return nil, pos
 		end
@@ -5953,25 +6018,25 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = nil", i)
 		elseif constType == 1 then
 			local val = readU8(bytecode, pos)
-			if not val then print("Failed to read boolean value at", pos); return nil, pos end
+			if not val then parserPrint("Failed to read boolean value at", pos); return nil, pos end
 			pos = pos + 1
 			constants[i] = Constant.new("boolean", val ~= 0)
 			addDebugCommentf("parseConstants: Constant %d = boolean(%s)", i, tostring(val ~= 0))
 		elseif constType == 2 then
 			local value = readF64(bytecode, pos)
-			if not value then print("Failed to read number bytes at", pos); return nil, pos end
+			if not value then parserPrint("Failed to read number bytes at", pos); return nil, pos end
 			pos = pos + 8
 			constants[i] = Constant.new("number", value)
 			addDebugCommentf("parseConstants: Constant %d = number(%s)", i, tostring(value))
 		elseif constType == 3 then
 			local strIdx, newPos = readVarInt(bytecode, pos)
-			if not strIdx then print("Failed to read string index at", pos); return nil, pos end
+			if not strIdx then parserPrint("Failed to read string index at", pos); return nil, pos end
 			pos = newPos
 			constants[i] = Constant.new("string", strings[strIdx] or "")
 			addDebugCommentf("parseConstants: Constant %d = string(%q) [idx=%d]", i, strings[strIdx] or "", strIdx)
 		elseif constType == 4 then
 			local importId = readU32(bytecode, pos)
-			if not importId then print("Failed to read import ID at", pos); return nil, pos end
+			if not importId then parserPrint("Failed to read import ID at", pos); return nil, pos end
 			pos = pos + 4
 			local count = bit32.rshift(importId, 30)
 			local parts = {}
@@ -5988,12 +6053,12 @@ local function parseConstants(bytecode, pos, strings)
 			end
 		elseif constType == 5 then
 			local keyCount, newPos = readVarInt(bytecode, pos)
-			if not keyCount then print("Failed to read table keyCount at", pos); return nil, pos end
+			if not keyCount then parserPrint("Failed to read table keyCount at", pos); return nil, pos end
 			pos = newPos
 			local keys = {}
 			for k = 1, keyCount do
 				local keyIdx, newPos = readVarInt(bytecode, pos)
-				if not keyIdx then print("Failed to read table keyIdx at", pos); return nil, pos end
+				if not keyIdx then parserPrint("Failed to read table keyIdx at", pos); return nil, pos end
 				pos = newPos
 				keys[k] = constants[keyIdx + 1]
 			end
@@ -6001,36 +6066,36 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = table with %d keys", i, keyCount)
 		elseif constType == 6 then
 			local closureIdx, newPos = readVarInt(bytecode, pos)
-			if not closureIdx then print("Failed to read closure index at", pos); return nil, pos end
+			if not closureIdx then parserPrint("Failed to read closure index at", pos); return nil, pos end
 			pos = newPos
 			constants[i] = Constant.new("closure", closureIdx)
 			addDebugCommentf("parseConstants: Constant %d = closure(proto=%d)", i, closureIdx)
 		elseif constType == 7 then
 			local x = readF32(bytecode, pos)
-			if not x then print("Failed to read vector x at", pos); return nil, pos end
+			if not x then parserPrint("Failed to read vector x at", pos); return nil, pos end
 			pos = pos + 4
 			local y = readF32(bytecode, pos)
-			if not y then print("Failed to read vector y at", pos); return nil, pos end
+			if not y then parserPrint("Failed to read vector y at", pos); return nil, pos end
 			pos = pos + 4
 			local z = readF32(bytecode, pos)
-			if not z then print("Failed to read vector z at", pos); return nil, pos end
+			if not z then parserPrint("Failed to read vector z at", pos); return nil, pos end
 			pos = pos + 4
 			local w = readF32(bytecode, pos)
-			if not w then print("Failed to read vector w at", pos); return nil, pos end
+			if not w then parserPrint("Failed to read vector w at", pos); return nil, pos end
 			pos = pos + 4
 			constants[i] = Constant.new("vector", {x, y, z, w})
 			addDebugCommentf("parseConstants: Constant %d = vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
 		elseif constType == 8 then
 			local keyCount, newPos = readVarInt(bytecode, pos)
-			if not keyCount then print("Failed to read table+k keyCount at", pos); return nil, pos end
+			if not keyCount then parserPrint("Failed to read table+k keyCount at", pos); return nil, pos end
 			pos = newPos
 			local pairs_ = {}
 			for k = 1, keyCount do
 				local keyIdx, newPos = readVarInt(bytecode, pos)
-				if not keyIdx then print("Failed to read table+k key at", pos); return nil, pos end
+				if not keyIdx then parserPrint("Failed to read table+k key at", pos); return nil, pos end
 				pos = newPos
 				local constantIdx = readI32(bytecode, pos)
-				if not constantIdx then print("Failed to read table+k value at", pos); return nil, pos end
+				if not constantIdx then parserPrint("Failed to read table+k value at", pos); return nil, pos end
 				pos = pos + 4
 				pairs_[k] = {
 					key = constants[keyIdx + 1],
@@ -6041,10 +6106,10 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = table+k with %d pairs", i, keyCount)
 		elseif constType == 9 then
 			local isNegative = readU8(bytecode, pos)
-			if not isNegative then print("Failed to read integer sign at", pos); return nil, pos end
+			if not isNegative then parserPrint("Failed to read integer sign at", pos); return nil, pos end
 			pos = pos + 1
 			local magnitude, newPos = readVarInt64(bytecode, pos)
-			if not magnitude then print("Failed to read integer magnitude at", pos); return nil, pos end
+			if not magnitude then parserPrint("Failed to read integer magnitude at", pos); return nil, pos end
 			pos = newPos
 			local value = isNegative ~= 0 and -magnitude or magnitude
 			constants[i] = Constant.new("integer", value)
@@ -6064,25 +6129,25 @@ local function parseConstants(bytecode, pos, strings)
 			addDebugCommentf("parseConstants: Constant %d = double vector(%s, %s, %s, %s)", i, tostring(x), tostring(y), tostring(z), tostring(w))
 		elseif constType == 10 then
 			local classNameIdx, newPos = readVarInt(bytecode, pos)
-			if not classNameIdx then print("Failed to read class name idx at", pos); return nil, pos end
+			if not classNameIdx then parserPrint("Failed to read class name idx at", pos); return nil, pos end
 			pos = newPos
 			local propCount, newPos = readVarInt(bytecode, pos)
-			if not propCount then print("Failed to read class propCount at", pos); return nil, pos end
+			if not propCount then parserPrint("Failed to read class propCount at", pos); return nil, pos end
 			pos = newPos
 			local methodCount, newPos = readVarInt(bytecode, pos)
-			if not methodCount then print("Failed to read class methodCount at", pos); return nil, pos end
+			if not methodCount then parserPrint("Failed to read class methodCount at", pos); return nil, pos end
 			pos = newPos
 			local properties = {}
 			for k = 1, propCount do
 				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then print("Failed to read class property idx at", pos); return nil, pos end
+				if not memberIdx then parserPrint("Failed to read class property idx at", pos); return nil, pos end
 				pos = newPos
 				properties[k] = constants[memberIdx + 1]
 			end
 			local methods = {}
 			for k = 1, methodCount do
 				local memberIdx, newPos = readVarInt(bytecode, pos)
-				if not memberIdx then print("Failed to read class method idx at", pos); return nil, pos end
+				if not memberIdx then parserPrint("Failed to read class method idx at", pos); return nil, pos end
 				pos = newPos
 				methods[k] = constants[memberIdx + 1]
 			end
@@ -6093,7 +6158,7 @@ local function parseConstants(bytecode, pos, strings)
 			constants[i] = classConst
 			addDebugCommentf("parseConstants: Constant %d = class(%s) with %d props, %d methods", i, tostring(constants[classNameIdx + 1] and constants[classNameIdx + 1]:getValue()), propCount, methodCount)
 		else
-			print("Unknown constant type", constType, "at position", pos)
+			parserPrint("Unknown constant type", constType, "at position", pos)
 			addDebugCommentf("parseConstants: Unknown constant type %d at position %d", constType, pos)
 			constants[i] = Constant.new("unknown", constType)
 		end
@@ -6118,15 +6183,15 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	local proto = Proto.new(protoIndex)
 	proto.maxStackSize = readU8(bytecode, pos)
-	if not proto.maxStackSize then print("Failed to read maxStackSize at", pos); return nil, pos end
+	if not proto.maxStackSize then parserPrint("Failed to read maxStackSize at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - maxStackSize=%d", protoIndex, proto.maxStackSize)
 	proto.parameterCount = readU8(bytecode, pos)
-	if not proto.parameterCount then print("Failed to read parameterCount at", pos); return nil, pos end
+	if not proto.parameterCount then parserPrint("Failed to read parameterCount at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - parameterCount=%d", protoIndex, proto.parameterCount)
 	proto.upvalueCount = readU8(bytecode, pos)
-	if not proto.upvalueCount then print("Failed to read upvalueCount at", pos); return nil, pos end
+	if not proto.upvalueCount then parserPrint("Failed to read upvalueCount at", pos); return nil, pos end
 	pos = pos + 1
 	addDebugCommentf("parseProto: Proto %d - upvalueCount=%d", protoIndex, proto.upvalueCount)
 	proto.isVararg = readU8(bytecode, pos) == 1
@@ -6134,12 +6199,12 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
 	if version >= 4 then
 		local flags = readU8(bytecode, pos)
-		if not flags then print("Failed to read flags at", pos); return nil, pos end
+		if not flags then parserPrint("Failed to read flags at", pos); return nil, pos end
 		pos = pos + 1
 		proto.typeFlags = flags
 		addDebugCommentf("parseProto: Proto %d - typeFlags=0x%02X", protoIndex, flags)
 		local typeSize, newPos = readVarInt(bytecode, pos)
-		if not typeSize then print("Failed to read typeSize at", pos); return nil, pos end
+		if not typeSize then parserPrint("Failed to read typeSize at", pos); return nil, pos end
 		pos = newPos
 		proto.typeSize = typeSize
 		addDebugCommentf("parseProto: Proto %d - typeSize=%d", protoIndex, typeSize)
@@ -6148,7 +6213,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local insnCount, newPos = readVarInt(bytecode, pos)
-	if not insnCount then print("Failed to read insnCount at", pos); return nil, pos end
+	if not insnCount then parserPrint("Failed to read insnCount at", pos); return nil, pos end
 	pos = newPos
 	if insnCount > math.floor((#bytecode - pos) / 4) then
 		return nil, pos
@@ -6159,7 +6224,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	local logicalIndex = 0
 	while wordsConsumed < proto.instructionCount do
 		local word = readU32(bytecode, pos)
-		if not word then print("Failed to read instruction word at", pos); return nil, pos end
+		if not word then parserPrint("Failed to read instruction word at", pos); return nil, pos end
 		local insn, meta, words = decodeInstruction(word, encodingKey)
 		if not meta then
 			local warning = string.format(
@@ -6169,7 +6234,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 				pos
 			)
 			table_insert(proto.parseWarnings, warning)
-				print("[Velox Decompiler] " .. warning)
+				parserPrint("[Velox Decompiler] " .. warning)
 			addDebugCommentf("parseProto: Proto %d - %s", protoIndex, warning)
 			pos = pos + (proto.instructionCount - wordsConsumed) * 4
 			break
@@ -6177,7 +6242,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		local auxWord = nil
 		if meta.aux then
 			auxWord = readU32(bytecode, pos + 4)
-			if not auxWord then print("Failed to read aux word at", pos + 4); return nil, pos end
+			if not auxWord then parserPrint("Failed to read aux word at", pos + 4); return nil, pos end
 			addDebugCommentf("parseProto: Proto %d - Instruction %d has aux word 0x%08X", protoIndex, logicalIndex, auxWord)
 		end
 		insn.aux = auxWord
@@ -6197,7 +6262,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	addDebugCommentf("parseProto: Proto %d - Parsed %d logical instructions", protoIndex, logicalIndex)
 	local constants, newPos = parseConstants(bytecode, pos, strings)
 	if not constants or not newPos then
-		print("Failed to parse constants at", pos)
+		parserPrint("Failed to parse constants at", pos)
 		return nil, pos
 	end
 	pos = newPos
@@ -6206,30 +6271,30 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	end
 	addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
 	local childCount, newPos = readVarInt(bytecode, pos)
-	if not childCount then print("Failed to read childCount at", pos); return nil, pos end
+	if not childCount then parserPrint("Failed to read childCount at", pos); return nil, pos end
 	pos = newPos
 	proto.childCount = childCount
 	addDebugCommentf("parseProto: Proto %d - childCount=%d", protoIndex, childCount)
 	for k = 1, proto.childCount do
 		local childId, newPos = readVarInt(bytecode, pos)
-		if not childId then print("Failed to read childId at", pos); return nil, pos end
+		if not childId then parserPrint("Failed to read childId at", pos); return nil, pos end
 		pos = newPos
 		table.insert(proto.children, childId)
 		addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
 	end
 	local lineDefined, newPos = readVarInt(bytecode, pos)
-	if not lineDefined then print("Failed to read lineDefined at", pos); return nil, pos end
+	if not lineDefined then parserPrint("Failed to read lineDefined at", pos); return nil, pos end
 	pos = newPos
 	proto.lineDefined = lineDefined
 	addDebugCommentf("parseProto: Proto %d - lineDefined=%d", protoIndex, lineDefined)
 	proto.lastLineDefined = 0
 	local nameIdx, newPos = readVarInt(bytecode, pos)
-	if not nameIdx then print("Failed to read nameIdx at", pos); return nil, pos end
+	if not nameIdx then parserPrint("Failed to read nameIdx at", pos); return nil, pos end
 	pos = newPos
 	proto.name = nameIdx ~= 0 and strings[nameIdx] or nil
 	addDebugCommentf("parseProto: Proto %d - name=%s", protoIndex, tostring(proto.name))
 	local hasLineInfo = readU8(bytecode, pos)
-	if not hasLineInfo then print("Failed to read hasLineInfo at", pos); return nil, pos end
+	if not hasLineInfo then parserPrint("Failed to read hasLineInfo at", pos); return nil, pos end
 	pos = pos + 1
 	proto.hasLineInfo = hasLineInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasLineInfo=%s", protoIndex, tostring(proto.hasLineInfo))
@@ -6271,7 +6336,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 		end
 	end
 	local hasDebugInfo = readU8(bytecode, pos)
-	if not hasDebugInfo then print("Failed to read hasDebugInfo at", pos); return nil, pos end
+	if not hasDebugInfo then parserPrint("Failed to read hasDebugInfo at", pos); return nil, pos end
 	pos = pos + 1
 	proto.hasDebugInfo = hasDebugInfo == 1
 	addDebugCommentf("parseProto: Proto %d - hasDebugInfo=%s", protoIndex, tostring(proto.hasDebugInfo))
@@ -6520,18 +6585,20 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V28.txt",
-    artifactFolder = "VeloxDecompiler_V28_Artifacts",
+    outputFile = "Decompiled_GameScripts_V29.txt",
+    artifactFolder = "VeloxDecompiler_V29_Artifacts",
     backendMode = "fallback", -- velox, fallback, native_first
     exportIndividualSources = false,
     exportRawBytecode = false,
     exportDisassembly = false,
-    includePrototypeInspector = true,
+    includePrototypeInspector = false,
+    includeExcludedPaths = false,
+    includeVerboseDiagnostics = false,
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
     progressUpdateEvery = 5,
-    maxExcludedDetails = 300,
+    maxExcludedDetails = 50,
     autoStart = true,
 }
 
@@ -6813,7 +6880,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V28",
+        "VELOX HUB  /  DECOMPILER V29",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -6969,7 +7036,7 @@ local function buildDecompilerGui()
         UDim2.fromOffset(12, 168), UDim2.new(1, -24, 0, 30)
     )
     local inspectorInfo = uiLabel(
-        settingsPanel, "Prototype inspector is included in each report. Velox adds no HTTP upload; native provider behavior depends on the executor.",
+        settingsPanel, "Compact reports hide excluded paths and verbose prototype details by default. Native fallback is used when reconstruction is invalid or unresolved.",
         9, UDim2.fromOffset(12, 206), UDim2.new(1, -24, 0, 36),
         UIColors.lightGray, Enum.Font.Code
     )
@@ -7612,6 +7679,38 @@ local function buildDisassemblyDiagnostic(rawBytecode)
 	end
 	return generateDisassemblyText(decoded)
 end
+local function compactReportField(value, maxLength)
+    local textValue = tostring(value or "")
+    textValue = textValue:gsub("[\r\n\t]+", " "):gsub("%s%s+", " "):match("^%s*(.-)%s*$") or ""
+    maxLength = tonumber(maxLength) or 220
+    if #textValue > maxLength then
+        textValue = textValue:sub(1, math.max(1, maxLength - 3)) .. "..."
+    end
+    return textValue
+end
+
+local function stripGeneratedSourceAnnotations(source)
+    if type(source) ~= "string" then
+        return ""
+    end
+    local cleaned = {}
+    for line in (source .. "\n"):gmatch("(.-)\n") do
+        local trimmed = line:match("^%s*(.-)%s*$") or line
+        local generatedOnly = trimmed:match("^%-%-%s*VELOX_SOURCE_RECONSTRUCTION:")
+            or trimmed:match("^%-%-%s*Debug names recovered:")
+            or trimmed:match("^%-%-%s*VELOX_DIAGNOSTIC:")
+            or trimmed:match("^%-%-%s*VELOX_UNVERIFIED_CAPTURE_MAP:")
+            or trimmed:match("^%-%-%s*VELOX_MISSING_CHILD_PROTO:")
+            or trimmed:match("^%-%-%s*%[DEBUG%]")
+            or trimmed:match("^%-%-%s*VELOX_BACKEND:")
+        if not generatedOnly then
+            line = line:gsub("%s+%-%-%[%[%s*captures:.-%]%]%s*$", "")
+            cleaned[#cleaned + 1] = line
+        end
+    end
+    return table.concat(cleaned, "\n"):gsub("\n%s*\n%s*\n+", "\n\n"):match("^%s*(.-)%s*$") or ""
+end
+
 local function resetDecompilerStats()
     DecompilerState.instances = 0
     DecompilerState.localScripts = 0
@@ -7706,11 +7805,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V28_" .. fileName
+                path = "VeloxDecompiler_V29_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V28_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V29_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -7769,7 +7868,7 @@ local function startAutoDecompile()
                 excludedKind = "Script"
                 DecompilerState.filteredScripts += 1
                 DecompilerState.uncertainSkipped += 1
-                if #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
                     excludedDetails[#excludedDetails + 1] = string.format(
                         "-- [Script] %s | Excluded: classification error: %s",
                         getSafePath(instance), tostring(classifyError)
@@ -7797,7 +7896,7 @@ local function startAutoDecompile()
                     DecompilerState.uncertainSkipped += 1
                 end
 
-                if #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
                     local reasonText = classification == "system" and "Roblox/system or other-player script"
                         or (classification == "thirdParty" and "Known package/vendor dependency root"
                         or (classification == "nonGame" and "Outside approved game client containers"
@@ -7967,10 +8066,10 @@ local function startAutoDecompile()
                     failureReason = failureReason or qualityReason or "Decompiler failed without a reason."
                     DecompilerState.failures += 1
                     failures[#failures + 1] = string.format(
-                        "[%s] %s\n%s",
+                        "[%s] %s | %s",
                         item.kind,
                         item.path,
-                        failureReason
+                        compactReportField(failureReason, 320)
                     )
                     if rawBytecode then
                         failedBytecode[rawBytecode] = {
@@ -8006,11 +8105,11 @@ local function startAutoDecompile()
                         partialBytecode[rawBytecode] = item.path
                     end
                     partialOutput[#partialOutput + 1] = string.format(
-                        "\n\n-- [%s] %s\n-- Validation: PARTIAL / UNVERIFIED\n-- Reason:\n%s\n\n%s",
+                        "\n\n===== [%s] %s | PARTIAL =====\nIssue: %s\n\n%s",
                         item.kind,
                         item.path,
-                        tostring(qualityReason),
-                        sourceText
+                        compactReportField(qualityReason, 320),
+                        stripGeneratedSourceAnnotations(sourceText)
                     )
                 else
                     DecompilerState.exported += 1
@@ -8018,10 +8117,10 @@ local function startAutoDecompile()
                         successfulBytecode[rawBytecode] = item.path
                     end
                     output[#output + 1] = string.format(
-                        "\n\n-- [%s] %s\n-- Validation: Luau syntax passed; semantics not guaranteed\n\n%s",
+                        "\n\n===== [%s] %s | VALIDATED =====\n\n%s",
                         item.kind,
                         item.path,
-                        sourceText
+                        stripGeneratedSourceAnnotations(sourceText)
                     )
                 end
             end
@@ -8134,182 +8233,101 @@ local function startAutoDecompile()
         local overallStatus = cancelled and "Cancelled (partial results)"
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
-        -- Report layout follows the requested plain-text report style.
-        -- This formatter does not enumerate remote endpoints, remote payloads,
-        -- hidden connections, or game-wide attributes. Those sections are
-        -- explicitly marked as not collected rather than implying they are empty.
-        local decompiledCount = #output + #partialOutput
         local report = {
-            "-- Velox Hub Decompiler V28",
-            "-- Current Date: " .. generatedDate,
-            "-- Current Time: " .. generatedTime,
-            "-- Executor: " .. executorLabel,
-            string.format("-- Total Decompilation Time: %.2f seconds", elapsedSeconds),
-            "-- Decompilation Status: " .. overallStatus,
-            "-- Backend mode: " .. tostring(DecompilerSettings.backendMode),
-            string.format("-- Individual source export: %s | Raw bytecode export: %s | Disassembly export: %s",
-                tostring(DecompilerSettings.exportIndividualSources),
-                tostring(DecompilerSettings.exportRawBytecode),
-                tostring(DecompilerSettings.exportDisassembly)),
-            "--",
-            string.format(
-                "-- Game-specific scripts found: %d (LocalScripts: %d, ModuleScripts: %d)",
+            "VELOX HUB DECOMPILER V29",
+            string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
+            string.format("Status: %s | Backend: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
+            string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
                 DecompilerState.localScripts + DecompilerState.moduleScripts,
                 DecompilerState.localScripts,
-                DecompilerState.moduleScripts
-            ),
-            string.format("-- Validated (Luau syntax passed; semantics not proven): %d", DecompilerState.exported),
-            string.format("-- Partial / unverified: %d", DecompilerState.partials),
-            string.format("-- Failed: %d", DecompilerState.failures),
-            string.format("-- Duplicate bytecode entries skipped: %d", DecompilerState.duplicates),
-            string.format("-- Roblox system scripts excluded: %d", DecompilerState.systemExcluded),
-            string.format("-- Non-game / package modules excluded: %d", DecompilerState.nonGameExcluded),
-            string.format("-- Uncertain scripts skipped: %d", DecompilerState.uncertainSkipped),
-            "--",
-            "-- Source reconstruction mode: " .. (Config.conservativeRegisters and "conservative VM-register slots; source rewrite optimizers disabled" or "optimized source reconstruction"),
-            "-- Syntax validation does not prove semantic equivalence.",
-            "-- Excluded Script Summary (path and reason; no source is included)",
-            "-- Scope: Only inspect scripts and projects you own or are authorized to review.",
-            "-- Filter policy: Game containers allowlisted; runtime player copies require a matching Starter* template.",
-            "-- Package roots such as Packages, _Index, Vendor, and ThirdParty are excluded by default.",
+                DecompilerState.moduleScripts),
+            string.format("Results: %d validated | %d partial | %d failed | %d duplicates skipped",
+                DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
+            string.format("Filtered: %d system | %d package/non-game | %d uncertain",
+                DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
+            "Note: Syntax validation does not prove semantic equivalence. Reconstructed output is not the original source file.",
+            string.format("Exports: individual source %s | raw bytecode %s | disassembly %s",
+                DecompilerSettings.exportIndividualSources and "ON" or "OFF",
+                DecompilerSettings.exportRawBytecode and "ON" or "OFF",
+                DecompilerSettings.exportDisassembly and "ON" or "OFF"),
+            "",
+            "SCRIPT DIAGNOSTICS"
         }
 
-        if #excludedDetails == 0 then
-            report[#report + 1] = "-- No excluded script paths were recorded."
-        else
-            for _, detail in ipairs(excludedDetails) do
-                report[#report + 1] = detail
-            end
-        end
-        if DecompilerState.filteredScripts > #excludedDetails then
-            report[#report + 1] = string.format(
-                "-- Exclusion detail list capped at %d entries; %d additional excluded scripts were counted but not listed.",
-                DecompilerSettings.maxExcludedDetails,
-                DecompilerState.filteredScripts - #excludedDetails
-            )
-        end
-
-        report[#report + 1] = ""
-        report[#report + 1] = "-- Failure / Warning Reason Summary"
-        local reasonRows = {}
-        for reason, count in pairs(failureReasonCounts) do
-            reasonRows[#reasonRows + 1] = {reason = reason, count = count}
-        end
-        table.sort(reasonRows, function(a, b)
-            if a.count == b.count then return a.reason < b.reason end
-            return a.count > b.count
-        end)
-        if #reasonRows == 0 then
-            report[#report + 1] = "-- No failure or reconstruction warning reasons were recorded."
-        else
-            for i = 1, math.min(#reasonRows, 30) do
-                local row = reasonRows[i]
-                report[#report + 1] = string.format("-- %dx | %s", row.count, row.reason)
-            end
-        end
-        report[#report + 1] = ""
-        report[#report + 1] = "-- Per-Script Diagnostics"
         for _, record in ipairs(records) do
-            report[#report + 1] = string.format("-- [%s] %s | %s", record.kind, record.path, record.status)
-            report[#report + 1] = string.format("-- Name: %s | Source generated: %s | Syntax validation: %s",
-                record.name, tostring(record.sourceGenerated), record.syntaxStatus)
-            report[#report + 1] = string.format("-- Bytecode: %d bytes | Version: %s | Encoding key: %s | Prototypes: %s | Instructions: %s words / %s logical",
-                tonumber(record.bytecodeBytes) or 0,
-                tostring(record.bytecodeVersion or "unknown"),
-                tostring(record.encodingKey or "unknown"),
-                tostring(record.protoCount or "unknown"),
-                tostring(record.instructionWordCount or "unknown"),
-                tostring(record.logicalInstructionCount or "unknown"))
-            if record.failureStage then
-                report[#report + 1] = "-- Failure stage: " .. tostring(record.failureStage)
+            local issue = record.reason
+            if record.nativeFallbackReason and record.nativeFallbackReason ~= "" then
+                issue = "native fallback used: " .. tostring(record.nativeFallbackReason)
+            elseif record.nativeBackendError and record.nativeBackendError ~= "" and (not issue or issue == "") then
+                issue = "native fallback unavailable: " .. tostring(record.nativeBackendError)
             end
-            report[#report + 1] = "-- Backend: " .. tostring(record.backend or "velox-bytecode")
-            if record.nativeFallbackReason then
-                report[#report + 1] = "-- Native fallback reason: " .. tostring(record.nativeFallbackReason)
+            if (not issue or issue == "") and #(record.parserWarnings or {}) > 0 then
+                issue = record.parserWarnings[1]
             end
-            if record.nativeBackendError then
-                report[#report + 1] = "-- Native backend unavailable: " .. tostring(record.nativeBackendError)
+            if (not issue or issue == "") and #(record.cfgWarnings or {}) > 0 then
+                issue = record.cfgWarnings[1]
             end
-            if record.prototypeCount then
-                report[#report + 1] = string.format("-- Function metadata: %d prototypes | %d constants | %d locals | %d upvalues",
-                    tonumber(record.prototypeCount) or 0,
-                    tonumber(record.constantCount) or 0,
-                    tonumber(record.localMetadataCount) or 0,
-                    tonumber(record.upvalueMetadataCount) or 0)
+            local summary = string.format("[%s] %s %s | syntax: %s | backend: %s | %d bytes",
+                tostring(record.status or "UNKNOWN"),
+                tostring(record.kind or "Script"),
+                tostring(record.path or "<unknown>"),
+                tostring(record.syntaxStatus or "unknown"),
+                tostring(record.backend or "velox-bytecode"),
+                tonumber(record.bytecodeBytes) or 0)
+            if issue and issue ~= "" then
+                summary = summary .. " | " .. compactReportField(issue, 240)
+            elseif record.nativeFallbackReason then
+                summary = summary .. " | native fallback: " .. compactReportField(record.nativeFallbackReason, 180)
             end
-            for _, artifactPath in ipairs(record.artifactPaths or {}) do
-                report[#report + 1] = "-- Artifact: " .. tostring(artifactPath)
-            end
-            if record.reason then
-                report[#report + 1] = "-- Reason: " .. tostring(record.reason):gsub("\n", " | ")
-            end
-            for _, warning in ipairs(record.parserWarnings) do
-                report[#report + 1] = "-- Parser warning: " .. tostring(warning)
-            end
-            for _, warning in ipairs(record.cfgWarnings) do
-                report[#report + 1] = "-- Reconstruction warning: " .. tostring(warning)
-            end
-            for opcodeName, count in pairs(record.unknownOpcodes) do
-                report[#report + 1] = string.format("-- Unsupported/unknown opcode: %s (%d occurrences)", opcodeName, count)
-            end
+            report[#report + 1] = summary
         end
 
-        table_insert(report, "")
-        table_insert(report, "-- Remotes")
-        table_insert(report, "-- Remote inventory was not collected by this report formatter.")
-        table_insert(report, "")
-        table_insert(report, "-- Remote References")
-        table_insert(report, "-- Remote-call details and argument payloads are not exported as a separate index.")
-        table_insert(report, "")
-        table_insert(report, "-- Nil Instances (Hidden Connections)")
-        table_insert(report, "-- Hidden-connection and nil-instance metadata was not collected.")
-        table_insert(report, "")
-        table_insert(report, "-- Attributes")
-        table_insert(report, "-- Game-wide instance attributes were not collected.")
-        table_insert(report, "")
-        table_insert(report, "-- Reconstructed output; syntax validation does not prove semantic equivalence.")
-        report[#report + 1] = "\n-- Source Code"
-        if #output == 0 then
-            report[#report + 1] = "-- No source sections passed syntax validation."
-        else
+        if #output > 0 then
+            report[#report + 1] = ""
+            report[#report + 1] = "VALIDATED SOURCE"
             for _, section in ipairs(output) do
                 report[#report + 1] = section
             end
         end
 
-        report[#report + 1] = "\n\n-- Function / Prototype Inspector"
-        if #prototypeSections == 0 then
-            report[#report + 1] = "No prototype metadata was collected."
-        else
-            for _, section in ipairs(prototypeSections) do
-                report[#report + 1] = section
-            end
-        end
-
-        report[#report + 1] = "\n\n-- Partial / Unverified Source"
-        if #partialOutput == 0 then
-            report[#report + 1] = "None."
-        else
+        if #partialOutput > 0 then
+            report[#report + 1] = ""
+            report[#report + 1] = "PARTIAL / UNVERIFIED SOURCE"
             for _, section in ipairs(partialOutput) do
                 report[#report + 1] = section
             end
         end
 
-        report[#report + 1] = "\n\n-- Decompilation Failures"
-        if #failures == 0 then
-            report[#report + 1] = "None."
-        else
+        if #failures > 0 then
+            report[#report + 1] = ""
+            report[#report + 1] = "FAILURES"
             for _, failure in ipairs(failures) do
                 report[#report + 1] = failure
             end
         end
 
-        report[#report + 1] = "\n\n-- Bytecode Diagnostics"
-        if #disassemblyDiagnostics == 0 then
-            report[#report + 1] = "No failure diagnostics were generated."
-        else
-            for _, section in ipairs(disassemblyDiagnostics) do
+        if DecompilerSettings.includePrototypeInspector and #prototypeSections > 0 then
+            report[#report + 1] = ""
+            report[#report + 1] = "PROTOTYPE INSPECTOR"
+            for _, section in ipairs(prototypeSections) do
                 report[#report + 1] = section
+            end
+        end
+
+        if DecompilerSettings.includeVerboseDiagnostics then
+            if #disassemblyDiagnostics > 0 then
+                report[#report + 1] = ""
+                report[#report + 1] = "VERBOSE BYTECODE DIAGNOSTICS"
+                for _, section in ipairs(disassemblyDiagnostics) do
+                    report[#report + 1] = section
+                end
+            end
+            if DecompilerSettings.includeExcludedPaths and #excludedDetails > 0 then
+                report[#report + 1] = ""
+                report[#report + 1] = "EXCLUDED SCRIPT PATHS"
+                for _, detail in ipairs(excludedDetails) do
+                    report[#report + 1] = detail
+                end
             end
         end
 
@@ -8370,7 +8388,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V28] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V29] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8398,7 +8416,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V28",
+                        "-- Velox Hub Decompiler V29",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -8450,7 +8468,7 @@ else
         "Ready",
         0,
         0,
-        "V28: native fallback selector, prototype inspector, optional source/bytecode/disassembly exports.",
+        "V29: improved syntax-aware fallback, compact reports, quieter parser diagnostics.",
         "READY"
     )
 end
