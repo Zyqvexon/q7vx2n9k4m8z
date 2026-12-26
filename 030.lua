@@ -1205,54 +1205,6 @@ local function GetDunkApproachTarget(State, Root, HoopPosition, OpponentPosition
     return ClampCourtTarget(State, Target, 4.0)
 end
 
-local function GetDefensiveTarget(State, Root, HoopPosition, Opponent, OpponentPosition, Contesting)
-    if not Root or not OpponentPosition then
-        return nil
-    end
-
-    local Velocity = LastOpponentVelocity
-    if Opponent then
-        local Candidate = Opponent.vel
-            or Opponent.Vel
-            or Opponent.velocity
-            or Opponent.Velocity
-        if typeof(Candidate) == "Vector3" then
-            Velocity = Vector3.new(Candidate.X, 0, Candidate.Z)
-        end
-    end
-
-    local Distance = (OpponentPosition - Root.Position).Magnitude
-    local LeadTime = Contesting and 0.045
-        or math.clamp(0.16 + Velocity.Magnitude / 190, 0.16, 0.29)
-    local Predicted = PredictOpponentPosition(
-        OpponentPosition,
-        Velocity,
-        LeadTime,
-        Contesting and 0.7 or 2.45
-    )
-    local Target = Predicted
-
-    if HoopPosition then
-        local ToHoop = Vector3.new(
-            HoopPosition.X - Predicted.X,
-            0,
-            HoopPosition.Z - Predicted.Z
-        )
-
-        if ToHoop.Magnitude > 0.05 then
-            local TowardHoop = ToHoop.Unit
-            local Lateral = Vector3.new(-TowardHoop.Z, 0, TowardHoop.X)
-            local Pressing = Distance < 5.2
-            local Gap = Contesting and 0.9 or (Pressing and 1.75 or 2.35)
-            local LateralRead = math.clamp(Velocity:Dot(Lateral) * 0.065, -0.95, 0.95)
-            local TargetSide = Lateral * LateralRead
-            Target = Predicted + TowardHoop * Gap + TargetSide
-        end
-    end
-
-    return ClampCourtTarget(State, Target, 3.8)
-end
-
 local function IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
     if not Root or not HoopPosition or not OpponentPosition then
         return false
@@ -2050,9 +2002,13 @@ local function RunBasketballStep(HUD, State, Match)
         and Possession == 0
         and type(BallState) == "table"
         and BallState.Live == true
+    local FollowOpponentPriority = not MeHasBall
+        and OpponentPosition ~= nil
+        and (Possession == 2 or Possession == 0 or OpponentAirborne or OpponentShooting)
     local BallFree = not MeHasBall
         and not OpponentHasBall
         and not CurrentShot
+        and not FollowOpponentPriority
         and (ExplicitLoose or ConfirmedUnheldBall)
 
     if BallFree then
@@ -2293,29 +2249,13 @@ local function RunBasketballStep(HUD, State, Match)
     then
         SetBasketballMode(HUD, "Defense")
 
-        local FollowOpponentDirectly = Possession == 0 or OpponentAirborne
-        local GuardTarget
-
-        if FollowOpponentDirectly then
-            GuardTarget = OpponentPosition
-        else
-            GuardTarget = GetDefensiveTarget(
-                State,
-                Root,
-                HoopPosition,
-                Opponent,
-                OpponentPosition,
-                OpponentShooting
-            )
-        end
-
-        if GuardTarget then
+        if OpponentPosition then
             SetBasketballMovement(
                 HUD,
                 State,
-                GuardTarget,
-                Stamina > 0.05 and OpponentDistance > 0.65,
-                3.8
+                OpponentPosition,
+                true,
+                2.2
             )
         else
             StopBasketballMovement(HUD, State)
@@ -2365,15 +2305,7 @@ local function RunBasketballStep(HUD, State, Match)
 
         local ReachEvery = tonumber(Me.stats and Me.stats.ReachEvery) or 0.62
         local StealCooldown = math.clamp(ReachEvery * 0.88, 0.32, 0.95)
-        local ToPlayer = OpponentPosition and Vector3.new(
-            Root.Position.X - OpponentPosition.X,
-            0,
-            Root.Position.Z - OpponentPosition.Z
-        ) or Vector3.zero
-        local ClosingSpeed = ToPlayer.Magnitude > 0.05
-            and OpponentVelocity:Dot(ToPlayer.Unit)
-            or 0
-        local StealRange = ClosingSpeed > 1.8 and 5.6 or 4.85
+        local StealRange = 5.6
         local CanSteal = OpponentPosition
             and OpponentDistance <= StealRange
             and not CurrentShot
@@ -2389,7 +2321,7 @@ local function RunBasketballStep(HUD, State, Match)
 
         if OpponentHoopDistance <= 11.0
             and OpponentDistance <= BlockReach + 0.65
-            and (OpponentAirborne or OpponentVelocity.Magnitude > 7.5)
+            and OpponentAirborne
             and Now - LastEarlyBlockAt > 0.62
         then
             LastEarlyBlockAt = Now
@@ -2409,14 +2341,7 @@ local function RunBasketballStep(HUD, State, Match)
             3.6
         )
     elseif OpponentPosition then
-        local GuardTarget = GetDefensiveTarget(
-            State,
-            Root,
-            HoopPosition,
-            Opponent,
-            OpponentPosition
-        ) or OpponentPosition
-        SetBasketballMovement(HUD, State, GuardTarget, Stamina > 0.10, 3.8)
+        SetBasketballMovement(HUD, State, OpponentPosition, true, 2.2)
     else
         StopBasketballMovement(HUD, State)
     end
@@ -2651,7 +2576,7 @@ BasketballTab:Section({
 
 BasketballTab:Toggle({
     Title = "Auto Play Basketball",
-    Desc = "Uses NPC-style lane changes, drives, fakes, stepbacks, dunk priority, predicted defense, timed blocks, and rebound landing prediction.",
+    Desc = "Uses NPC-style offense, direct opponent tracking, timed blocks, and rebound recovery.",
     Value = false,
     Callback = function(Value)
         Flags.AutoPlayBasketball = Value
