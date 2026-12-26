@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V23 | Game-specific script filtering update
+-- Velox Hub Decompiler V24 | Large-report pagination and save-order fix
 local Config = {
     supportedVersions = {min = 3, max = 14},
     builtins = {},
@@ -6039,7 +6039,7 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V22.txt",
+    outputFile = "Decompiled_GameScripts_V24.txt",
     -- Keep each uninterrupted scan slice short to reduce visible frame stutter.
     frameBudgetSeconds = 0.012,
     inventoryYieldEvery = 160,
@@ -6212,7 +6212,12 @@ local function updateDecompilerGui(phase, current, total, message, state)
     DecompilerState.phase = phase or DecompilerState.phase
     DecompilerState.current = current or DecompilerState.current
     DecompilerState.total = total or DecompilerState.total
-    DecompilerState.activity = tostring(message or DecompilerState.activity)
+    local activityText = tostring(message or DecompilerState.activity)
+    -- Activity is a small status preview, never a place to render report/source data.
+    if #activityText > 1200 then
+        activityText = string.sub(activityText, 1, 1197) .. "..."
+    end
+    DecompilerState.activity = activityText
 
     local ratio = 0
     if DecompilerState.total > 0 then
@@ -6320,7 +6325,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V22",
+        "VELOX HUB  /  DECOMPILER V24",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -6448,10 +6453,24 @@ local function buildDecompilerGui()
         viewer, "← BACK TO DASHBOARD",
         UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 30)
     )
+    local previousPageButton = uiButton(
+        viewer, "PREVIOUS PAGE",
+        UDim2.fromOffset(12, 38), UDim2.new(0.5, -18, 0, 28)
+    )
+    local nextPageButton = uiButton(
+        viewer, "NEXT PAGE",
+        UDim2.new(0.5, 6, 0, 38), UDim2.new(0.5, -18, 0, 28)
+    )
+    local reportPageLabel = uiLabel(
+        viewer, "Page 1 / 1", 9,
+        UDim2.fromOffset(12, 68), UDim2.new(1, -24, 0, 16),
+        UIColors.gray, Enum.Font.Code
+    )
+
     local reportScroll = uiCreate("ScrollingFrame", viewer, {
         Name = "ReportScroll",
-        Position = UDim2.fromOffset(12, 38),
-        Size = UDim2.new(1, -24, 1, -48),
+        Position = UDim2.fromOffset(12, 88),
+        Size = UDim2.new(1, -24, 1, -98),
         BackgroundColor3 = UIColors.nearBlack,
         BorderSizePixel = 0,
         ScrollBarThickness = 5,
@@ -6472,6 +6491,59 @@ local function buildDecompilerGui()
     reportText.TextYAlignment = Enum.TextYAlignment.Top
     reportText.TextWrapped = true
     reportText.AutomaticSize = Enum.AutomaticSize.Y
+
+    -- Roblox Text properties have a hard maximum length. Keep each viewer page
+    -- far below that limit while retaining the complete report in memory/on disk.
+    local REPORT_PAGE_CHARS = 40000
+    local currentReportPage = 1
+    local function renderReportPage(requestedPage)
+        local report = DecompilerState.lastOutput
+        if type(report) ~= "string" or report == "" then
+            report = "No report is available yet. Start a scan to generate the output."
+        end
+
+        -- Precompute contiguous UTF-8-safe byte ranges. Using the previous
+        -- page's actual end avoids dropping bytes when a multibyte character
+        -- lands exactly on a page boundary.
+        local pageRanges = {}
+        local firstByte = 1
+        while firstByte <= #report do
+            local lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
+            while lastByte < #report do
+                local nextByte = string.byte(report, lastByte + 1)
+                if nextByte and nextByte >= 128 and nextByte <= 191 then
+                    lastByte -= 1
+                else
+                    break
+                end
+            end
+            if lastByte < firstByte then
+                lastByte = math.min(#report, firstByte + REPORT_PAGE_CHARS - 1)
+            end
+            pageRanges[#pageRanges + 1] = {firstByte, lastByte}
+            firstByte = lastByte + 1
+        end
+
+        local pageCount = math.max(1, #pageRanges)
+        currentReportPage = math.clamp(math.floor(tonumber(requestedPage) or 1), 1, pageCount)
+        local pageRange = pageRanges[currentReportPage]
+        local pageText = string.sub(report, pageRange[1], pageRange[2])
+        local displayOk, displayError = pcall(function()
+            reportText.Text = pageText
+        end)
+        if not displayOk then
+            -- A viewer/display problem must never be allowed to abort saving.
+            pcall(function()
+                reportText.Text = "This report page could not be displayed. The complete report remains available in the exported text file."
+            end)
+            warn("[Velox Decompiler] Report page display failed: " .. tostring(displayError))
+        end
+
+        reportPageLabel.Text = string.format("Page %d / %d  |  %d total characters", currentReportPage, pageCount, #report)
+        previousPageButton.Active = currentReportPage > 1
+        nextPageButton.Active = currentReportPage < pageCount
+        reportScroll.CanvasPosition = Vector2.new(0, 0)
+    end
 
     connect(minimize.Activated, function()
         local expanded = content.Visible
@@ -6502,9 +6574,15 @@ local function buildDecompilerGui()
     end)
 
     connect(viewButton.Activated, function()
-        reportText.Text = DecompilerState.lastOutput or "No report is available yet. Start a scan to generate the output."
+        renderReportPage(1)
         dashboard.Visible = false
         viewer.Visible = true
+    end)
+    connect(previousPageButton.Activated, function()
+        renderReportPage(currentReportPage - 1)
+    end)
+    connect(nextPageButton.Activated, function()
+        renderReportPage(currentReportPage + 1)
     end)
     connect(backButton.Activated, function()
         viewer.Visible = false
@@ -6549,6 +6627,7 @@ local function buildDecompilerGui()
     DecompilerUI.dashboard = dashboard
     DecompilerUI.viewer = viewer
     DecompilerUI.reportText = reportText
+    DecompilerUI.renderReportPage = renderReportPage
     DecompilerUI.status = status
     DecompilerUI.progressText = progressText
     DecompilerUI.barFill = barFill
@@ -7348,10 +7427,8 @@ local function startAutoDecompile()
         end
 
         local finalText = table.concat(report, "\n")
+        -- Preserve the complete report; do not send it to a single Roblox Text property.
         DecompilerState.lastOutput = finalText
-        if DecompilerUI.reportText then
-            DecompilerUI.reportText.Text = finalText
-        end
         updateDecompilerGui(
             "Saving",
             DecompilerState.current,
@@ -7360,6 +7437,7 @@ local function startAutoDecompile()
             "SCANNING"
         )
 
+        -- Persist first. A GUI rendering error must never prevent the export.
         local saveOk, saveError = pcall(writefile, DecompilerSettings.outputFile, finalText)
         DecompilerState.running = false
 
@@ -7372,6 +7450,13 @@ local function startAutoDecompile()
                 "ERROR"
             )
             return
+        end
+
+        if DecompilerUI.renderReportPage then
+            local renderOk, renderError = pcall(DecompilerUI.renderReportPage, 1)
+            if not renderOk then
+                warn("[Velox Decompiler] Could not refresh report viewer: " .. tostring(renderError))
+            end
         end
 
         updateDecompilerGui(
@@ -7394,7 +7479,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V23] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V24] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -7443,7 +7528,7 @@ else
         "Ready",
         0,
         0,
-        "V23: strict game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
+        "V24: paginated large-report viewer; game-specific LocalScripts and ModuleScripts scan; system, package, non-game, and uncertain paths are excluded.",
         "READY"
     )
 end
