@@ -1916,10 +1916,35 @@ local function StopBasketballMovement(HUD, State)
         Me.want = Vector3.zero
         Me.sprint = false
         Me.sprinting = false
+        if Me.baller then
+            Me.baller.HandsUp = 0
+        end
     end
 
     LastMovePosition = nil
     LastMoveProgress = 0
+end
+
+local function SetDefensivePosture(Me, Root, OpponentPosition, OpponentDistance, OpponentShooting)
+    if not Me then
+        return
+    end
+
+    if Me.baller then
+        Me.baller.HandsUp = OpponentShooting and OpponentDistance <= 8 and 1 or 0
+    end
+
+    if Root and OpponentPosition then
+        local Facing = Vector3.new(
+            OpponentPosition.X - Root.Position.X,
+            0,
+            OpponentPosition.Z - Root.Position.Z
+        )
+
+        if Facing.Magnitude > 0.05 then
+            Me.face = Facing.Unit
+        end
+    end
 end
 
 local function RunBasketballStep(HUD, State, Match)
@@ -2002,7 +2027,8 @@ local function RunBasketballStep(HUD, State, Match)
         and Possession == 0
         and type(BallState) == "table"
         and BallState.Live == true
-    local FollowOpponentPriority = not MeHasBall
+    local FollowOpponentPriority = not ExplicitLoose
+        and not MeHasBall
         and OpponentPosition ~= nil
         and (Possession == 2 or Possession == 0 or OpponentAirborne or OpponentShooting)
     local BallFree = not MeHasBall
@@ -2257,6 +2283,13 @@ local function RunBasketballStep(HUD, State, Match)
                 true,
                 2.2
             )
+            SetDefensivePosture(
+                Me,
+                Root,
+                OpponentPosition,
+                OpponentDistance,
+                OpponentShooting
+            )
         else
             StopBasketballMovement(HUD, State)
         end
@@ -2273,12 +2306,13 @@ local function RunBasketballStep(HUD, State, Match)
         end
 
         if CurrentShot and CurrentShot.who == 2 and CurrentShot.dunk then
-            if OpponentDistance <= BlockReach + 2.1
-                and OpponentHoopDistance <= 13.5
-                and Now - LastBlockAt > 0.42
+            if OpponentDistance <= BlockReach + 2.3
+                and OpponentHoopDistance <= 14.0
+                and Now - LastBlockAt > 0.38
+                and not IsBallerAirborne(Me.baller)
             then
                 LastBlockAt = Now
-                TapBasketballAction(HUD, "Block", "Defense", 0.17)
+                TapBasketballAction(HUD, "Block", "Defense", 0.18)
             end
             return
         end
@@ -2290,12 +2324,14 @@ local function RunBasketballStep(HUD, State, Match)
             local TimeToGreen = Progress and Duration
                 and math.max(0, (MeterGreen - Progress) * Duration)
                 or math.huge
-            local BlockWindow = TimeToGreen <= 0.30
+            local BlockWindow = TimeToGreen <= 0.28
+                and TimeToGreen >= -0.02
                 and Progress ~= nil
                 and Progress > 0.12
-                and OpponentDistance <= BlockReach + 1.6 + math.max(0, TimeToGreen) * 5
+                and OpponentDistance <= BlockReach + 1.8 + math.max(0, TimeToGreen) * 5
+                and not IsBallerAirborne(Me.baller)
 
-            if BlockWindow and Now - LastBlockAt > 0.48 then
+            if BlockWindow and Now - LastBlockAt > 0.44 then
                 LastBlockAt = Now
                 LastEarlyBlockAt = Now
                 TapBasketballAction(HUD, "Block", "Defense", 0.16)
@@ -2304,9 +2340,13 @@ local function RunBasketballStep(HUD, State, Match)
         end
 
         local ReachEvery = tonumber(Me.stats and Me.stats.ReachEvery) or 0.62
-        local StealCooldown = math.clamp(ReachEvery * 0.88, 0.32, 0.95)
-        local StealRange = 5.6
+        local StealCooldown = OpponentStunned
+            and math.clamp(ReachEvery * 0.48, 0.22, 0.42)
+            or math.clamp(ReachEvery * 0.88, 0.34, 0.92)
+        local StealRange = math.clamp(BlockReach * 0.12 + 5.0, 5.0, 5.8)
+        local OpponentHoldingBall = OpponentHasBall or Possession == 2
         local CanSteal = OpponentPosition
+            and OpponentHoldingBall
             and OpponentDistance <= StealRange
             and not CurrentShot
             and not OpponentAirborne
@@ -2319,13 +2359,15 @@ local function RunBasketballStep(HUD, State, Match)
             return
         end
 
-        if OpponentHoopDistance <= 11.0
-            and OpponentDistance <= BlockReach + 0.65
+        if OpponentHoopDistance <= 12.0
+            and OpponentDistance <= BlockReach + 1.0
             and OpponentAirborne
-            and Now - LastEarlyBlockAt > 0.62
+            and not IsBallerAirborne(Me.baller)
+            and Now - LastEarlyBlockAt > 0.52
         then
             LastEarlyBlockAt = Now
-            TapBasketballAction(HUD, "Block", "Defense", 0.15)
+            LastBlockAt = Now
+            TapBasketballAction(HUD, "Block", "Defense", 0.16)
         end
 
         return
