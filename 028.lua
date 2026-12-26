@@ -1885,6 +1885,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 			local directAssign = insnData.directTableAssign
 			local captureInfos = {}
 			local captureLabels = {}
+			local valueCaptureDeclarations = {}
 			local captureCount = 0
 			local hasUnknownCaptureType = false
 			local nextIdx = idx + 1
@@ -1903,7 +1904,21 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 
 				if captureType == 0 then
 					captureKind = "VAL"
-					captureName = getReg(sourceIndex, captureData.ssaVersions or insnData.ssaVersions)
+					local sourceName = getReg(sourceIndex, captureData.ssaVersions or insnData.ssaVersions)
+					local aliasBase = string_format("__velox_capture_p%s_pc%s_%d",
+						tostring(proto and proto.index or 0), tostring(insn.pc or A), captureCount)
+					local aliasName = aliasBase
+					local aliasSuffix = 1
+					while regNames and regNames._usedNames and regNames._usedNames[aliasName] do
+						aliasSuffix += 1
+						aliasName = aliasBase .. "_" .. tostring(aliasSuffix)
+					end
+					if regNames and regNames._usedNames then
+						regNames._usedNames[aliasName] = true
+					end
+					valueCaptureDeclarations[#valueCaptureDeclarations + 1] =
+						indentStr .. "local " .. aliasName .. " = " .. tostring(sourceName)
+					captureName = aliasName
 				elseif captureType == 1 then
 					captureKind = "REF"
 					captureName = getReg(sourceIndex, captureData.ssaVersions or insnData.ssaVersions)
@@ -1977,6 +1992,9 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 				or ""
 
 			if childProto then
+				for _, captureDeclaration in ipairs(valueCaptureDeclarations) do
+					table_insert(lines, captureDeclaration)
+				end
 				if closureDiagnostic then
 					table_insert(lines, indentStr .. closureDiagnostic)
 				end
@@ -4738,6 +4756,59 @@ local function decompiled(script, config, providedBytecode)
     local ok, result = pcall(decompileImpl, script, config, providedBytecode)
     if ok and type(result) == "string" then
         local diagnostics = LastDecompileDiagnostics or {}
+
+        local function hasUnknownOpcodeWarnings(candidateDiagnostics)
+            for _, occurrenceCount in pairs(candidateDiagnostics.unknownOpcodes or {}) do
+                if (tonumber(occurrenceCount) or 0) > 0 then
+                    return true
+                end
+            end
+            return false
+        end
+
+        local function isCleanVeloxCandidate(candidateSource, candidateDiagnostics)
+            if type(candidateSource) ~= "string" or candidateSource == ""
+                or candidateDiagnostics.sourceGenerated ~= true
+                or candidateDiagnostics.failureStage ~= nil then
+                return false
+            end
+            local syntaxOk = canCompileLuauSource(candidateSource)
+            if syntaxOk ~= true then
+                return false
+            end
+            if findUnresolvedReconstructionMarker(candidateSource) then
+                return false
+            end
+            if #(candidateDiagnostics.parserWarnings or {}) > 0
+                or #(candidateDiagnostics.cfgWarnings or {}) > 0
+                or hasUnknownOpcodeWarnings(candidateDiagnostics) then
+                return false
+            end
+            return true
+        end
+
+        local firstCandidateClean = isCleanVeloxCandidate(result, diagnostics)
+        local needsRecovery = diagnostics.sourceGenerated == true and not firstCandidateClean
+        if needsRecovery then
+            local originalConservativeMode = Config.conservativeRegisters
+            Config.conservativeRegisters = not originalConservativeMode
+            local retryOk, retrySource = pcall(decompileImpl, script, config, providedBytecode)
+            local retryDiagnostics = LastDecompileDiagnostics or {}
+            Config.conservativeRegisters = originalConservativeMode
+
+            diagnostics.recoveryAttempted = true
+            diagnostics.recoverySelected = "original emission retained"
+            if retryOk and type(retrySource) == "string"
+                and isCleanVeloxCandidate(retrySource, retryDiagnostics) then
+                result = retrySource
+                diagnostics = retryDiagnostics
+                diagnostics.recoveryAttempted = true
+                diagnostics.recoverySelected = originalConservativeMode
+                    and "alternate SSA emission selected"
+                    or "conservative emission selected"
+            end
+            LastDecompileDiagnostics = diagnostics
+        end
         if nativeFirstError then
             diagnostics.nativeBackendError = nativeFirstError
             diagnostics.nativeBackendMode = backendMode
@@ -6975,11 +7046,11 @@ local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V32.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V32_Source.txt",
+    outputFile = "Decompiled_GameScripts_V33.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V33_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V32_Artifacts",
+    artifactFolder = "VeloxDecompiler_V33_Artifacts",
     backendMode = "fallback",
     exportIndividualSources = false,
     exportRawBytecode = false,
@@ -7014,6 +7085,7 @@ local DecompilerState = {
     failures = 0,
     activity = "Ready to scan game-specific scripts.",
     lastOutput = nil,
+    records = {},
 }
 
 local DecompilerUI = {}
@@ -7210,6 +7282,10 @@ local function updateDecompilerGui(phase, current, total, message, state)
         )
         DecompilerUI.activity.Text = DecompilerState.activity
         DecompilerUI.status.TextColor3 = UIColors.white
+        if DecompilerUI.inspectorPanel and DecompilerUI.inspectorPanel.Visible
+            and type(DecompilerUI.refreshInspector) == "function" then
+            pcall(DecompilerUI.refreshInspector, false)
+        end
     end)
 end
 
@@ -7272,7 +7348,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V32",
+        "VELOX HUB  /  DECOMPILER V33",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7395,6 +7471,10 @@ local function buildDecompilerGui()
         dashboard, "VIEW DECOMPILED REPORT",
         UDim2.new(0, 12, 0, 280), UDim2.new(1, -24, 0, 30)
     )
+    local scriptInspectorButton = uiButton(
+        dashboard, "LIVE SCRIPT INSPECTOR",
+        UDim2.new(0, 12, 0, 315), UDim2.new(1, -24, 0, 30)
+    )
 
     local settingsPanel = uiCreate("Frame", content, {
         Name = "AdvancedOptions",
@@ -7492,6 +7572,255 @@ local function buildDecompilerGui()
     reportText.TextWrapped = true
     reportText.AutomaticSize = Enum.AutomaticSize.Y
 
+    local inspectorPanel = uiCreate("Frame", content, {
+        Name = "ScriptInspector",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = false,
+    })
+    local inspectorListPanel = uiCreate("Frame", inspectorPanel, {
+        Name = "ScriptListPanel",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+    })
+    local inspectorBackButton = uiButton(
+        inspectorListPanel, "← BACK TO DASHBOARD",
+        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 28)
+    )
+    local inspectorFilterButton = uiButton(
+        inspectorListPanel, "FILTER: ALL",
+        UDim2.fromOffset(12, 34), UDim2.new(0.5, -18, 0, 27)
+    )
+    local inspectorRefreshButton = uiButton(
+        inspectorListPanel, "REFRESH LIST",
+        UDim2.new(0.5, 6, 0, 34), UDim2.new(0.5, -18, 0, 27)
+    )
+    local inspectorSummary = uiLabel(
+        inspectorListPanel, "No script results yet. Start a scan.", 9,
+        UDim2.fromOffset(12, 65), UDim2.new(1, -24, 0, 16),
+        UIColors.gray, Enum.Font.Code
+    )
+    local inspectorList = uiCreate("ScrollingFrame", inspectorListPanel, {
+        Name = "ScriptList",
+        Position = UDim2.fromOffset(12, 86),
+        Size = UDim2.new(1, -24, 1, -96),
+        BackgroundColor3 = UIColors.nearBlack,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 5,
+        ScrollBarImageColor3 = UIColors.gray,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    })
+    uiCorner(inspectorList, 7)
+
+    local inspectorDetailPanel = uiCreate("Frame", inspectorPanel, {
+        Name = "ScriptDetailPanel",
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = false,
+    })
+    local inspectorDetailBackButton = uiButton(
+        inspectorDetailPanel, "← BACK TO SCRIPT LIST",
+        UDim2.fromOffset(12, 0), UDim2.new(1, -24, 0, 28)
+    )
+    local inspectorCopyButton = uiButton(
+        inspectorDetailPanel, "COPY SOURCE",
+        UDim2.fromOffset(12, 34), UDim2.new(1, -24, 0, 27)
+    )
+    local inspectorDetailInfo = uiLabel(
+        inspectorDetailPanel, "Select a script to inspect its reconstructed source.", 9,
+        UDim2.fromOffset(12, 65), UDim2.new(1, -24, 0, 34),
+        UIColors.white, Enum.Font.Code
+    )
+    inspectorDetailInfo.TextYAlignment = Enum.TextYAlignment.Top
+    local inspectorDiagnostics = uiLabel(
+        inspectorDetailPanel, "Diagnostics will appear here.", 9,
+        UDim2.fromOffset(12, 102), UDim2.new(1, -24, 0, 54),
+        UIColors.lightGray, Enum.Font.Code
+    )
+    inspectorDiagnostics.TextYAlignment = Enum.TextYAlignment.Top
+    inspectorDiagnostics.TextWrapped = true
+    local inspectorSource = uiCreate("TextBox", inspectorDetailPanel, {
+        Name = "SourceText",
+        Position = UDim2.fromOffset(12, 160),
+        Size = UDim2.new(1, -24, 1, -170),
+        BackgroundColor3 = UIColors.nearBlack,
+        BorderSizePixel = 0,
+        Text = "No reconstructed source is available for this script.",
+        TextColor3 = UIColors.white,
+        TextSize = 10,
+        Font = Enum.Font.Code,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = false,
+        TextEditable = false,
+        ClearTextOnFocus = false,
+        MultiLine = true,
+    })
+    uiCorner(inspectorSource, 7)
+
+    local inspectorFilterModes = {"ALL", "VALIDATED", "PARTIAL", "FAILED"}
+    local inspectorFilterIndex = 1
+    local inspectorRenderedCount = 0
+    local inspectorVisibleCount = 0
+    local inspectorRows = {}
+    local selectedInspectorRecord = nil
+
+    local function copyInspectorSource()
+        local selectedSource = selectedInspectorRecord and selectedInspectorRecord.sourceText
+        if not selectedInspectorRecord or selectedInspectorRecord.sourceGenerated ~= true
+            or type(selectedSource) ~= "string" or selectedSource == "" then
+            inspectorCopyButton.Text = "NO SOURCE AVAILABLE"
+            return false
+        end
+        local providers = {}
+        if type(DecompilerEnvironment.setclipboard) == "function" then
+            providers[#providers + 1] = DecompilerEnvironment.setclipboard
+        end
+        if type(DecompilerEnvironment.toclipboard) == "function" then
+            providers[#providers + 1] = DecompilerEnvironment.toclipboard
+        end
+        if type(setclipboard) == "function" then
+            providers[#providers + 1] = setclipboard
+        end
+        if type(toclipboard) == "function" then
+            providers[#providers + 1] = toclipboard
+        end
+        local synLibrary = DecompilerEnvironment.syn or (type(syn) == "table" and syn or nil)
+        if type(synLibrary) == "table" and type(synLibrary.write_clipboard) == "function" then
+            providers[#providers + 1] = synLibrary.write_clipboard
+        end
+        for _, provider in ipairs(providers) do
+            local copied = pcall(provider, selectedSource)
+            if copied then
+                inspectorCopyButton.Text = "SOURCE COPIED"
+                task.delay(1.2, function()
+                    if inspectorCopyButton and inspectorCopyButton.Parent then
+                        inspectorCopyButton.Text = "COPY SOURCE"
+                    end
+                end)
+                return true
+            end
+        end
+        inspectorCopyButton.Text = "CLIPBOARD API UNAVAILABLE"
+        return false
+    end
+
+    local function showInspectorRecord(record)
+        selectedInspectorRecord = record
+        inspectorListPanel.Visible = false
+        inspectorDetailPanel.Visible = true
+        inspectorCopyButton.Text = "COPY SOURCE"
+        inspectorDetailInfo.Text = string.format(
+            "[%s] %s\n%s | %s | %s | %d byte(s) | %s proto(s)",
+            tostring(record.status or "UNKNOWN"),
+            tostring(record.path or "<unknown>"),
+            tostring(record.kind or "Script"),
+            tostring(record.syntaxStatus or "syntax unknown"),
+            tostring(record.backend or "backend unknown"),
+            tonumber(record.bytecodeBytes) or 0,
+            tostring(record.prototypeCount or record.protoCount or "?")
+        )
+        local diagnosticLines = {}
+        if record.reason and record.reason ~= "" then
+            diagnosticLines[#diagnosticLines + 1] = "Reason: " .. tostring(record.reason)
+        end
+        if record.failureStage then
+            diagnosticLines[#diagnosticLines + 1] = "Failure stage: " .. tostring(record.failureStage)
+        end
+        for _, warning in ipairs(record.parserWarnings or {}) do
+            if #diagnosticLines >= 5 then break end
+            diagnosticLines[#diagnosticLines + 1] = "Parser: " .. tostring(warning)
+        end
+        for _, warning in ipairs(record.cfgWarnings or {}) do
+            if #diagnosticLines >= 7 then break end
+            diagnosticLines[#diagnosticLines + 1] = "CFG: " .. tostring(warning)
+        end
+        if record.nativeBackendError then
+            diagnosticLines[#diagnosticLines + 1] = "Native fallback: " .. tostring(record.nativeBackendError)
+        end
+        if record.recoveryAttempted then
+            diagnosticLines[#diagnosticLines + 1] = "Recovery: " .. tostring(record.recoverySelected or "attempted")
+        end
+        if #diagnosticLines == 0 then
+            diagnosticLines[1] = "No reconstruction warnings were recorded. Syntax validation does not prove runtime equivalence."
+        end
+        local diagnosticText = table.concat(diagnosticLines, "\n")
+        if #diagnosticText > 1800 then
+            diagnosticText = diagnosticText:sub(1, 1797) .. "..."
+        end
+        inspectorDiagnostics.Text = diagnosticText
+        if record.sourceGenerated == true and type(record.sourceText) == "string" and record.sourceText ~= "" then
+            local sourcePreviewLimit = 60000
+            if #record.sourceText > sourcePreviewLimit then
+                inspectorSource.Text = record.sourceText:sub(1, sourcePreviewLimit)
+                    .. "\n\n-- [DISPLAY TRUNCATED: use COPY SOURCE for the complete reconstructed script]"
+                inspectorDiagnostics.Text = inspectorDiagnostics.Text
+                    .. "\nSource preview limited to 60,000 characters; Copy Source copies the complete result."
+            else
+                inspectorSource.Text = record.sourceText
+            end
+        else
+            inspectorSource.Text = "No reconstructed source is available for this script.\n\nThe parser or bytecode capture failed before source generation."
+        end
+    end
+
+    local function refreshInspectorList(forceRebuild)
+        local records = DecompilerState.records or {}
+        if forceRebuild or #records < inspectorRenderedCount then
+            for _, row in ipairs(inspectorRows) do
+                pcall(function() row:Destroy() end)
+            end
+            inspectorRows = {}
+            inspectorRenderedCount = 0
+            inspectorVisibleCount = 0
+        end
+        local selectedFilter = inspectorFilterModes[inspectorFilterIndex] or "ALL"
+        inspectorFilterButton.Text = "FILTER: " .. selectedFilter
+        for recordIndex = inspectorRenderedCount + 1, #records do
+            local record = records[recordIndex]
+            inspectorRenderedCount = recordIndex
+            local recordStatus = tostring(record.status or "UNKNOWN")
+            if selectedFilter == "ALL" or selectedFilter == recordStatus then
+                inspectorVisibleCount += 1
+                local title = string.format("[%s] %s", recordStatus, tostring(record.path or record.name or "<unknown>"))
+                if #title > 76 then title = title:sub(1, 73) .. "..." end
+                local row = uiButton(
+                    inspectorList, title,
+                    UDim2.fromOffset(6, (inspectorVisibleCount - 1) * 29 + 4),
+                    UDim2.new(1, -16, 0, 25)
+                )
+                row.Name = "ScriptResult_" .. tostring(recordIndex)
+                row.TextSize = 9
+                row.TextWrapped = false
+                row.TextTruncate = Enum.TextTruncate.AtEnd
+                inspectorRows[#inspectorRows + 1] = row
+                row.Activated:Connect(function()
+                    showInspectorRecord(record)
+                end)
+            end
+        end
+        inspectorSummary.Text = string.format(
+            "Showing %d / %d script result(s) | scan: %s",
+            inspectorVisibleCount, #records, DecompilerState.running and "running" or "stopped"
+        )
+        if inspectorVisibleCount == 0 then
+            inspectorSummary.Text = #records == 0
+                and "No results yet. The list updates as scripts finish."
+                or "No scripts match this filter."
+        end
+    end
+
+    local function openInspector()
+        refreshInspectorList(true)
+        inspectorDetailPanel.Visible = false
+        inspectorListPanel.Visible = true
+        dashboard.Visible = false
+        viewer.Visible = false
+        settingsPanel.Visible = false
+        inspectorPanel.Visible = true
+    end
+
     local REPORT_PAGE_CHARS = 40000
     local currentReportPage = 1
     local cachedReport = nil
@@ -7564,6 +7893,7 @@ local function buildDecompilerGui()
     connect(optionsButton.Activated, function()
         dashboard.Visible = false
         viewer.Visible = false
+        inspectorPanel.Visible = false
         settingsPanel.Visible = true
     end)
     connect(settingsBackButton.Activated, function()
@@ -7629,8 +7959,27 @@ local function buildDecompilerGui()
     connect(viewButton.Activated, function()
         renderReportPage(1)
         dashboard.Visible = false
+        inspectorPanel.Visible = false
         viewer.Visible = true
     end)
+    connect(scriptInspectorButton.Activated, openInspector)
+    connect(inspectorBackButton.Activated, function()
+        inspectorPanel.Visible = false
+        dashboard.Visible = true
+    end)
+    connect(inspectorFilterButton.Activated, function()
+        inspectorFilterIndex = (inspectorFilterIndex % #inspectorFilterModes) + 1
+        refreshInspectorList(true)
+    end)
+    connect(inspectorRefreshButton.Activated, function()
+        refreshInspectorList(true)
+    end)
+    connect(inspectorDetailBackButton.Activated, function()
+        inspectorDetailPanel.Visible = false
+        inspectorListPanel.Visible = true
+        refreshInspectorList(false)
+    end)
+    connect(inspectorCopyButton.Activated, copyInspectorSource)
     connect(previousPageButton.Activated, function()
         renderReportPage(currentReportPage - 1)
     end)
@@ -7681,6 +8030,8 @@ local function buildDecompilerGui()
     DecompilerUI.settingsPanel = settingsPanel
     DecompilerUI.viewer = viewer
     DecompilerUI.reportText = reportText
+    DecompilerUI.inspectorPanel = inspectorPanel
+    DecompilerUI.refreshInspector = refreshInspectorList
     DecompilerUI.renderReportPage = renderReportPage
     DecompilerUI.status = status
     DecompilerUI.progressText = progressText
@@ -8149,6 +8500,7 @@ local function resetDecompilerStats()
     DecompilerState.partials = 0
     DecompilerState.duplicates = 0
     DecompilerState.failures = 0
+    DecompilerState.records = {}
     DecompilerState.current = 0
     DecompilerState.total = 0
 end
@@ -8201,6 +8553,7 @@ local function startAutoDecompile()
         local failures = workerArtifacts.failures
         local disassemblyDiagnostics = workerArtifacts.disassemblyDiagnostics
         local records = workerArtifacts.records
+        DecompilerState.records = records
         local failureReasonCounts = workerArtifacts.failureReasonCounts
         local prototypeSections = {}
         local artifactFolderAvailable = false
@@ -8229,11 +8582,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V32_" .. fileName
+                path = "VeloxDecompiler_V33_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V32_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V33_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8245,7 +8598,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V32 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V33 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -8618,7 +8971,10 @@ local function startAutoDecompile()
                     or failureReason
                     or ((recordStatus == "PARTIAL" or recordStatus == "FAILED") and qualityReason or nil),
                 sourceGenerated = coreDiagnostics and coreDiagnostics.sourceGenerated == true,
+                sourceText = type(sourceText) == "string" and sourceText or nil,
                 syntaxStatus = syntaxStatus,
+                recoveryAttempted = coreDiagnostics and coreDiagnostics.recoveryAttempted == true or false,
+                recoverySelected = coreDiagnostics and coreDiagnostics.recoverySelected or nil,
                 bytecodeBytes = coreDiagnostics and coreDiagnostics.bytecodeBytes or (rawBytecode and #rawBytecode or 0),
                 bytecodeVersion = coreDiagnostics and coreDiagnostics.bytecodeVersion or nil,
                 encodingKey = coreDiagnostics and coreDiagnostics.encodingKey or nil,
@@ -8715,24 +9071,50 @@ local function startAutoDecompile()
                 veloxBackendCount += 1
             end
         end
+        local partialSyntaxFailed = 0
+        local partialSyntaxPassed = 0
+        local partialSyntaxUnverified = 0
+        local recoveryAttempts = 0
+        local recoverySelections = 0
+        for _, record in ipairs(records) do
+            if record.status == "PARTIAL" then
+                if record.syntaxStatus == "Failed" then
+                    partialSyntaxFailed += 1
+                elseif record.syntaxStatus == "Passed" then
+                    partialSyntaxPassed += 1
+                else
+                    partialSyntaxUnverified += 1
+                end
+            end
+            if record.recoveryAttempted then
+                recoveryAttempts += 1
+                if tostring(record.recoverySelected or ""):find("selected", 1, true) then
+                    recoverySelections += 1
+                end
+            end
+        end
         local overallStatus = cancelled and "Cancelled (partial results)"
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V32",
+            "VELOX HUB DECOMPILER V33",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
                 DecompilerState.localScripts + DecompilerState.moduleScripts,
                 DecompilerState.localScripts,
                 DecompilerState.moduleScripts),
-            string.format("Results: %d syntax-validated | %d partial | %d failed | %d duplicates skipped",
+            string.format("Results: %d validated | %d partial | %d failed | %d duplicates skipped",
                 DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
+            string.format("Partial breakdown: %d syntax failed | %d syntax passed with warnings | %d syntax unverified",
+                partialSyntaxFailed, partialSyntaxPassed, partialSyntaxUnverified),
+            string.format("Recovery: %d alternate attempts | %d alternate emissions accepted",
+                recoveryAttempts, recoverySelections),
             string.format("Backend usage: %d executor-native | %d Velox bytecode",
                 nativeBackendCount, veloxBackendCount),
             string.format("Filtered: %d system | %d package/non-game | %d uncertain",
                 DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
-            "Verification: syntax-only. Semantic equivalence and runtime behavior are not verified.",
+            "Verification: syntax and reconstruction checks; semantic equivalence and runtime behavior are not verified.",
             (DecompilerSettings.exportCombinedSource or DecompilerSettings.exportIndividualSources)
                 and "Source output is exported separately unless source embedding is enabled."
                 or "Source export is disabled; enable combined or individual source export to save reconstructed code.",
@@ -8777,6 +9159,9 @@ local function startAutoDecompile()
                 summary = summary .. " | " .. compactReportField(issue, 240)
             elseif record.nativeFallbackReason then
                 summary = summary .. " | native fallback: " .. compactReportField(record.nativeFallbackReason, 180)
+            end
+            if record.recoveryAttempted then
+                summary = summary .. " | recovery: " .. compactReportField(record.recoverySelected or "attempted", 80)
             end
             report[#report + 1] = summary
         end
@@ -8884,7 +9269,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V32] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V33] %s in %.2fs | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8912,7 +9297,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V32",
+                        "-- Velox Hub Decompiler V33",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -8964,7 +9349,7 @@ else
         "Ready",
         0,
         0,
-        "V32: stricter bytecode bounds, corrected legacy class-shape skipping, detailed parser errors and separate source exports.",
+        "V33: alternate reconstruction recovery, explicit confidence checks, and live script inspection.",
         "READY"
     )
 end
