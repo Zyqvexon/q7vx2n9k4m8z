@@ -8062,6 +8062,85 @@ local function getSafePath(instance)
     return name
 end
 
+local REMOTE_CLASS_NAMES = {
+    RemoteEvent = true,
+    RemoteFunction = true,
+    UnreliableRemoteEvent = true,
+}
+
+local REMOTE_PATH_RESERVED_WORDS = {
+    ["and"] = true, ["break"] = true, ["do"] = true, ["else"] = true,
+    ["elseif"] = true, ["end"] = true, ["false"] = true, ["for"] = true,
+    ["function"] = true, ["if"] = true, ["in"] = true, ["local"] = true,
+    ["nil"] = true, ["not"] = true, ["or"] = true, ["repeat"] = true,
+    ["return"] = true, ["then"] = true, ["true"] = true, ["until"] = true,
+    ["while"] = true, ["continue"] = true, ["type"] = true, ["export"] = true,
+    ["goto"] = true,
+}
+
+local function getRemoteClassName(instance)
+    local ok, className = pcall(function()
+        return instance.ClassName
+    end)
+    if ok and type(className) == "string" and REMOTE_CLASS_NAMES[className] then
+        return className
+    end
+    return nil
+end
+
+local function buildRemoteSourcePath(instance)
+    local segments = {}
+    local current = instance
+    while current and current ~= game do
+        local nameOk, name = pcall(function()
+            return current.Name
+        end)
+        if not nameOk or type(name) ~= "string" or name == "" then
+            return nil
+        end
+        table.insert(segments, 1, name)
+        local parentOk, parent = pcall(function()
+            return current.Parent
+        end)
+        if not parentOk then
+            return nil
+        end
+        current = parent
+    end
+
+    if current ~= game or #segments == 0 then
+        return nil
+    end
+
+    local rootName = table.remove(segments, 1)
+    local serviceOk, service = pcall(function()
+        return game:GetService(rootName)
+    end)
+    local rootMatches = false
+    if serviceOk and service then
+        local matchOk, matches = pcall(function()
+            return service == game:FindFirstChild(rootName)
+        end)
+        rootMatches = matchOk and matches == true
+    end
+
+    local expression
+    if rootMatches then
+        expression = "game:GetService(" .. string.format("%q", rootName) .. ")"
+    else
+        expression = "game:FindFirstChild(" .. string.format("%q", rootName) .. ")"
+    end
+
+    for _, name in ipairs(segments) do
+        if name:match("^[%a_][%w_]*$") and not REMOTE_PATH_RESERVED_WORDS[name] then
+            expression = expression .. "." .. name
+        else
+            expression = expression .. "[" .. string.format("%q", name) .. "]"
+        end
+    end
+    return expression
+end
+
 local GAME_SCRIPT_ROOT_SERVICES = {
     ReplicatedStorage = true,
     StarterPlayer = true,
@@ -8596,13 +8675,23 @@ local function startAutoDecompile()
             return false, tostring(saveError)
         end
 
-        local function buildCombinedSourceText(validatedSections, partialSections)
+        local function buildCombinedSourceText(validatedSections, partialSections, remotePaths)
             local sourceParts = {
                 "VELOX HUB DECOMPILER V33 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
+                "REMOTES",
+                "Client-visible RemoteEvent, RemoteFunction, and UnreliableRemoteEvent paths",
             }
+            if type(remotePaths) == "table" and #remotePaths > 0 then
+                for _, remotePath in ipairs(remotePaths) do
+                    sourceParts[#sourceParts + 1] = remotePath
+                end
+            else
+                sourceParts[#sourceParts + 1] = "No client-visible network remotes were found."
+            end
+            sourceParts[#sourceParts + 1] = ""
             if #validatedSections > 0 then
                 sourceParts[#sourceParts + 1] = "VALIDATED (SYNTAX ONLY)"
                 for _, section in ipairs(validatedSections) do
@@ -8633,6 +8722,9 @@ local function startAutoDecompile()
         local successfulBytecode = {}
         local partialBytecode = {}
         local failedBytecode = {}
+        local remotePaths = {}
+        local remoteCount = 0
+        local remotePathFailures = 0
 
         local okDescendants, descendants = pcall(function()
             return game:GetDescendants()
@@ -8659,6 +8751,17 @@ local function startAutoDecompile()
         for index, instance in ipairs(descendants) do
             if DecompilerState.stopRequested then
                 break
+            end
+
+            local remoteClassName = getRemoteClassName(instance)
+            if remoteClassName then
+                remoteCount += 1
+                local remotePath = buildRemoteSourcePath(instance)
+                if remotePath then
+                    remotePaths[#remotePaths + 1] = remotePath
+                else
+                    remotePathFailures += 1
+                end
             end
 
             local classifyOk, eligible, classification, excludedKind = pcall(classifyGameSpecificInstance, instance)
@@ -8731,6 +8834,7 @@ local function startAutoDecompile()
         table.sort(targets, function(a, b)
             return a.path < b.path
         end)
+        table.sort(remotePaths)
 
         DecompilerState.total = #targets
         updateDecompilerGui(
@@ -9048,7 +9152,7 @@ local function startAutoDecompile()
         local cancelled = DecompilerState.stopRequested
         local combinedSourcePath = nil
         if DecompilerSettings.exportCombinedSource then
-            local combinedSourceText = buildCombinedSourceText(output, partialOutput)
+            local combinedSourceText = buildCombinedSourceText(output, partialOutput, remotePaths)
             workerArtifacts.combinedSourceText = combinedSourceText
             local sourceSaved, sourcePathOrError = saveArtifact(DecompilerSettings.sourceOutputFile, combinedSourceText)
             if sourceSaved then
@@ -9112,6 +9216,8 @@ local function startAutoDecompile()
                 recoveryAttempts, recoverySelections),
             string.format("Backend usage: %d executor-native | %d Velox bytecode",
                 nativeBackendCount, veloxBackendCount),
+            string.format("Client-visible network remotes: %d discovered | %d paths listed | %d paths unavailable",
+                remoteCount, #remotePaths, remotePathFailures),
             string.format("Filtered: %d system | %d package/non-game | %d uncertain",
                 DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
             "Verification: syntax and reconstruction checks; semantic equivalence and runtime behavior are not verified.",
