@@ -18,6 +18,7 @@ end)
 
 local Flags = {
     AutoClick = false,
+    AutoBoostClick = false,
     AutoRebirth = false,
     AutoAscend = false,
     AutoPrestige = false,
@@ -31,6 +32,7 @@ local ClickCPS = 15
 
 local Workers = {
     Click = false,
+    BoostClick = false,
     Progress = false,
     Rewards = false,
     Wins = false,
@@ -278,6 +280,23 @@ local function StartClickWorker()
         end
 
         Workers.Click = false
+    end)
+end
+
+local function StartBoostClickWorker()
+    if Workers.BoostClick then
+        return
+    end
+
+    Workers.BoostClick = true
+
+    task.spawn(function()
+        while Flags.AutoBoostClick do
+            SafeFire(Remotes:FindFirstChild("BoostClick"))
+            task.wait(0.1)
+        end
+
+        Workers.BoostClick = false
     end)
 end
 
@@ -2717,6 +2736,19 @@ MainTab:Toggle({
 
         if Value then
             StartClickWorker()
+        end
+    end
+})
+
+MainTab:Toggle({
+    Title = "Auto Boost Click",
+    Desc = "Automatically fires the BoostClick remote while enabled.",
+    Value = false,
+    Callback = function(Value)
+        Flags.AutoBoostClick = Value
+
+        if Value then
+            StartBoostClickWorker()
         end
     end
 })
