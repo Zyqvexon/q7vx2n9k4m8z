@@ -30,7 +30,17 @@ local Config = {
     debugMode = false,
     conservativeRegisters = true,
     nativeBackendMode = "fallback",
+    cooperativeYieldFn = nil,
+    enableAlternateRecovery = false,
+    includePrototypeInspector = false,
 }
+
+local function cooperativeCheckpoint()
+    local callback = Config.cooperativeYieldFn
+    if type(callback) == "function" then
+        callback()
+    end
+end
 
 local Variable = {}
 Variable.__index = Variable
@@ -1284,7 +1294,8 @@ local function buildCFGFromProto(proto)
 	proto.cfgAnalyzed = true
 	proto._invalidRegisterWarning = false
 
-	for _, sourceData in ipairs(proto.instructions) do
+	for sourceIndex, sourceData in ipairs(proto.instructions) do
+		if sourceIndex % 256 == 0 then cooperativeCheckpoint() end
 		local rawWordPc = tonumber(sourceData.wordPc)
 		if not rawWordPc and sourceData.insn then
 			rawWordPc = tonumber(sourceData.insn.pc) and (tonumber(sourceData.insn.pc) + 1) or nil
@@ -1501,6 +1512,7 @@ local function computeDominators(blocks)
     local queueIndex = 1
     reachable[entry] = true
     while queueIndex <= #queue do
+        if queueIndex % 128 == 0 then cooperativeCheckpoint() end
         local current = queue[queueIndex]
         queueIndex = queueIndex + 1
         for _, successor in ipairs(current.successors or {}) do
@@ -1512,13 +1524,15 @@ local function computeDominators(blocks)
     end
 
     local allReachable = {}
-    for _, block in ipairs(blocks) do
+    for blockIndex, block in ipairs(blocks) do
+        if blockIndex % 128 == 0 then cooperativeCheckpoint() end
         if reachable[block] then
             allReachable[block] = true
         end
     end
 
-    for _, block in ipairs(blocks) do
+    for blockIndex, block in ipairs(blocks) do
+        if blockIndex % 64 == 0 then cooperativeCheckpoint() end
         dominators[block] = {}
         if block == entry or not reachable[block] then
             dominators[block][block] = true
@@ -1531,12 +1545,16 @@ local function computeDominators(blocks)
 
     local changed = true
     local passCount = 0
-    local maxPasses = math.max(1, #blocks * #blocks + 1)
+    -- Dominator sets converge monotonically in at most O(V) passes for a finite CFG.
+    -- The previous V^2 cap allowed pathological functions to consume excessive CPU.
+    local maxPasses = math.max(1, #blocks + 1)
     while changed and passCount < maxPasses do
+        if passCount % 2 == 0 then cooperativeCheckpoint() end
         changed = false
         passCount = passCount + 1
 
-        for _, block in ipairs(blocks) do
+        for blockIndex, block in ipairs(blocks) do
+            if blockIndex % 32 == 0 then cooperativeCheckpoint() end
             if block ~= entry and reachable[block] then
                 local intersection = nil
                 for _, predecessor in ipairs(block.predecessors or {}) do
@@ -1544,7 +1562,10 @@ local function computeDominators(blocks)
                         if not intersection then
                             intersection = copyTable(dominators[predecessor] or {})
                         else
+                            local intersectionIndex = 0
                             for candidate in pairs(intersection) do
+                                intersectionIndex += 1
+                                if intersectionIndex % 1024 == 0 then cooperativeCheckpoint() end
                                 if not (dominators[predecessor] and dominators[predecessor][candidate]) then
                                     intersection[candidate] = nil
                                 end
@@ -1564,7 +1585,8 @@ local function computeDominators(blocks)
     end
 
     if changed then
-        for _, block in ipairs(blocks) do
+        for blockIndex, block in ipairs(blocks) do
+            if blockIndex % 64 == 0 then cooperativeCheckpoint() end
             if reachable[block] then
                 block.dominatorWarning = "Dominator analysis reached its iteration limit."
             end
@@ -1575,29 +1597,44 @@ local function computeDominators(blocks)
 end
 local function computeImmediateDominators(blocks, dominators, reachable)
     local idom = {}
-    for _, block in ipairs(blocks) do
+    local dominatorDepth = {}
+
+    -- Precompute each node's dominator-set size once. Strict dominators of a node
+    -- form a chain, so the deepest strict dominator is its immediate dominator.
+    for _, candidate in ipairs(blocks) do
+        if not reachable or reachable[candidate] then
+            local depth = 0
+            local depthIndex = 0
+            for _ in pairs(dominators[candidate] or {}) do
+                depth += 1
+                depthIndex += 1
+                if depthIndex % 1024 == 0 then cooperativeCheckpoint() end
+            end
+            dominatorDepth[candidate] = depth
+        end
+    end
+
+    for blockIndex, block in ipairs(blocks) do
         if not reachable or reachable[block] then
-            for _, candidate in ipairs(blocks) do
-                if candidate ~= block
-                    and (not reachable or reachable[candidate])
-                    and dominators[block]
-                    and dominators[block][candidate] then
-                    local isImmediate = true
-                    for _, other in ipairs(blocks) do
-                        if other ~= block and other ~= candidate
-                            and (not reachable or reachable[other])
-                            and dominators[block][other]
-                            and dominators[other]
-                            and dominators[other][candidate] then
-                            isImmediate = false
-                            break
-                        end
-                    end
-                    if isImmediate then
-                        idom[block] = candidate
-                        break
+            local bestCandidate = nil
+            local bestDepth = -1
+            local candidateIndex = 0
+            for candidate in pairs(dominators[block] or {}) do
+                candidateIndex += 1
+                if candidateIndex % 1024 == 0 then cooperativeCheckpoint() end
+                if candidate ~= block and (not reachable or reachable[candidate]) then
+                    local depth = dominatorDepth[candidate] or 0
+                    if depth > bestDepth then
+                        bestCandidate = candidate
+                        bestDepth = depth
                     end
                 end
+            end
+            if bestCandidate then
+                idom[block] = bestCandidate
+            end
+            if blockIndex % 64 == 0 then
+                cooperativeCheckpoint()
             end
         end
     end
@@ -1605,11 +1642,13 @@ local function computeImmediateDominators(blocks, dominators, reachable)
 end
 local function computeDominanceFrontier(blocks, idom, reachable)
     local frontier = {}
-    for _, block in ipairs(blocks) do
+    for blockIndex, block in ipairs(blocks) do
+        if blockIndex % 128 == 0 then cooperativeCheckpoint() end
         frontier[block] = {}
     end
 
-    for _, block in ipairs(blocks) do
+    for blockIndex, block in ipairs(blocks) do
+        if blockIndex % 32 == 0 then cooperativeCheckpoint() end
         if not reachable or reachable[block] then
             local predecessors = {}
             for _, predecessor in ipairs(block.predecessors or {}) do
@@ -1752,6 +1791,7 @@ local function buildParamList(childProto, decoded)
 end
 local decompileProtoBody
 local function structureBlock(block, blocks, idom, frontier, backEdges, visited, indent, trackedValues, strings, proto, regNames, decoded, upvalueMapping, ssaVariables, pendingSelfCalls)
+        cooperativeCheckpoint()
 		if not block then
 			return "-- structureBlock: block is nil"
 		end
@@ -1874,6 +1914,7 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		lastInsn.insn.name:sub(1, 6) == "JUMPIF" or lastInsn.insn.name:sub(1, 6) == "JUMPX")
 	local skipNext = {}
 	for idx, insnData in ipairs(block.instructions) do
+        if idx % 128 == 0 then cooperativeCheckpoint() end
 		if skipNext[idx] then
 			continue
 		end
@@ -3078,8 +3119,11 @@ local function buildSSA(blocks, proto)
             constValues[i - 1] = const
         end
     end
+    local ssaInstructionCounter = 0
     for _, block in ipairs(blocks) do
         for _, insnData in ipairs(block.instructions) do
+            ssaInstructionCounter += 1
+            if ssaInstructionCounter % 256 == 0 then cooperativeCheckpoint() end
             local insn = insnData.insn
             local n = insn.name
             local A = insn.A
@@ -4148,7 +4192,9 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
             end
         end
     end
+    cooperativeCheckpoint()
     local idom = computeImmediateDominators(blocks, dominators, reachable)
+    cooperativeCheckpoint()
     local frontier = computeDominanceFrontier(blocks, idom, reachable)
     local backEdges = findBackEdges(blocks, dominators, reachable)
     local visited = {}
@@ -4461,12 +4507,15 @@ local function decompileImpl(script, config, providedBytecode)
     diagnostics.bytecodeVersion = decoded.version
     diagnostics.encodingKey = decoded.encodingKey
     diagnostics.protoCount = decoded.protoCount or #(decoded.protos or {})
-    diagnostics.prototypeReport = generatePrototypeReport(decoded)
+    if Config.includePrototypeInspector == true then
+        diagnostics.prototypeReport = generatePrototypeReport(decoded)
+    end
     diagnostics.prototypeCount = #(decoded.protos or {})
     diagnostics.constantCount = 0
     diagnostics.localMetadataCount = 0
     diagnostics.upvalueMetadataCount = 0
-    for _, proto in ipairs(decoded.protos or {}) do
+    for protoIndex, proto in ipairs(decoded.protos or {}) do
+        if protoIndex % 16 == 0 then cooperativeCheckpoint() end
         diagnostics.instructionWordCount += tonumber(proto.instructionCount) or 0
         diagnostics.logicalInstructionCount += tonumber(proto.logicalInstructionCount) or #(proto.instructions or {})
         diagnostics.constantCount += #(proto.constants or {})
@@ -4718,6 +4767,8 @@ local function decompiled(script, config, providedBytecode)
         diagnostics.backend = backendName == "executor-native" and "executor-native" or "executor-native-fallback"
         diagnostics.nativeFallbackReason = reason and tostring(reason) or nil
         diagnostics.sourceGenerated = true
+        diagnostics.syntaxValidated = true
+        diagnostics.syntaxValidationError = nil
         if diagnostics.failureStage then diagnostics.veloxFailureStage = diagnostics.failureStage end
         if diagnostics.failureReason then diagnostics.veloxFailureReason = diagnostics.failureReason end
         diagnostics.failureStage = nil
@@ -4787,8 +4838,10 @@ local function decompiled(script, config, providedBytecode)
             return true
         end
 
-        local firstCandidateClean = isCleanVeloxCandidate(result, diagnostics)
-        local needsRecovery = diagnostics.sourceGenerated == true and not firstCandidateClean
+        local needsRecovery = false
+        if Config.enableAlternateRecovery == true and diagnostics.sourceGenerated == true then
+            needsRecovery = not isCleanVeloxCandidate(result, diagnostics)
+        end
         if needsRecovery then
             local originalConservativeMode = Config.conservativeRegisters
             Config.conservativeRegisters = not originalConservativeMode
@@ -4815,6 +4868,8 @@ local function decompiled(script, config, providedBytecode)
             LastDecompileDiagnostics = diagnostics
         end
         local veloxSyntaxOk, veloxSyntaxError = canCompileLuauSource(result)
+        diagnostics.syntaxValidated = veloxSyntaxOk
+        diagnostics.syntaxValidationError = veloxSyntaxOk == false and tostring(veloxSyntaxError) or nil
         local unresolvedMarker = findUnresolvedReconstructionMarker(result)
         local hasParserWarnings = type(diagnostics.parserWarnings) == "table" and #diagnostics.parserWarnings > 0
         local hasCfgWarnings = type(diagnostics.cfgWarnings) == "table" and #diagnostics.cfgWarnings > 0
@@ -6266,6 +6321,7 @@ local function parseConstants(bytecode, pos, strings, limit)
     addDebugCommentf("parseConstants: Constant count = %d", count)
 
     for i = 1, count do
+        if i % 256 == 0 then cooperativeCheckpoint() end
         local constType = readBoundedU8(pos)
         if constType == nil then
             return fail("constant type is truncated", pos)
@@ -6617,6 +6673,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     local wordsConsumed = 0
     local logicalIndex = 0
     while wordsConsumed < proto.instructionCount do
+        if logicalIndex > 0 and logicalIndex % 256 == 0 then cooperativeCheckpoint() end
         local word = readProtoU32(pos)
         if word == nil then parserPrint("Failed to read instruction word at", pos); return nil, pos, parseStage end
         local insn, meta, words = decodeInstruction(word, encodingKey)
@@ -6939,6 +6996,7 @@ disassemble = function(bytecode, config)
 	addDebugCommentf("disassemble: String count = %d", stringCount)
 	local strings = {}
 	for i = 1, stringCount do
+		if i % 256 == 0 then cooperativeCheckpoint() end
 		local len, stringPos = readVarInt(bytecode, pos)
 		if len == nil then
 			return nil, "truncated string length at string index " .. tostring(i)
@@ -6992,6 +7050,7 @@ disassemble = function(bytecode, config)
 	}
 	local protos = {}
 	for i = 1, protoCount do
+		if i % 16 == 0 then cooperativeCheckpoint() end
 		addDebugCommentf("disassemble: Parsing proto %d/%d", i, protoCount)
 		local proto, newPos, parseError = parseProto(
             bytecode, pos, strings, i - 1, typesVersion, version, deserializer, encodingKey,
@@ -7044,14 +7103,20 @@ VeloxEnvironment.disassemble = disassemble
 local DecompilerEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local DecompilerPlayers = game:GetService("Players")
 local DecompilerLocalPlayer = DecompilerPlayers.LocalPlayer
+local DecompilerStarterPlayer = game:GetService("StarterPlayer")
+local DecompilerStarterGui = game:GetService("StarterGui")
+local DecompilerStarterPack = game:GetService("StarterPack")
+local DecompilerPlayerSnapshot = {}
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V33.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V33_Source.txt",
+    outputFile = "Decompiled_GameScripts_V34.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V34_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V33_Artifacts",
+    artifactFolder = "VeloxDecompiler_V34_Artifacts",
     backendMode = "fallback",
+    performanceMode = "SAFE",
+    enableAlternateRecovery = false,
     exportIndividualSources = false,
     exportRawBytecode = false,
     exportDisassembly = false,
@@ -7059,12 +7124,54 @@ local DecompilerSettings = {
     includeExcludedPaths = false,
     includeVerboseDiagnostics = false,
 
-    frameBudgetSeconds = 0.012,
-    inventoryYieldEvery = 160,
-    progressUpdateEvery = 5,
+    frameBudgetSeconds = 0.004,
+    inventoryYieldEvery = 64,
+    progressUpdateEvery = 16,
+    progressUpdateIntervalSeconds = 0.4,
+    interScriptYieldSeconds = 0.012,
+    inspectorRefreshIntervalSeconds = 0.75,
     maxExcludedDetails = 50,
     autoStart = true,
 }
+
+local PERFORMANCE_PROFILES = {
+    SAFE = {
+        frameBudgetSeconds = 0.004,
+        inventoryYieldEvery = 64,
+        progressUpdateEvery = 16,
+        progressUpdateIntervalSeconds = 0.4,
+        interScriptYieldSeconds = 0.012,
+        inspectorRefreshIntervalSeconds = 0.75,
+    },
+    BALANCED = {
+        frameBudgetSeconds = 0.009,
+        inventoryYieldEvery = 128,
+        progressUpdateEvery = 12,
+        progressUpdateIntervalSeconds = 0.24,
+        interScriptYieldSeconds = 0.006,
+        inspectorRefreshIntervalSeconds = 0.45,
+    },
+    FAST = {
+        frameBudgetSeconds = 0.014,
+        inventoryYieldEvery = 192,
+        progressUpdateEvery = 8,
+        progressUpdateIntervalSeconds = 0.16,
+        interScriptYieldSeconds = 0,
+        inspectorRefreshIntervalSeconds = 0.3,
+    },
+}
+
+local function applyPerformanceProfile(mode)
+    local selected = PERFORMANCE_PROFILES[mode] and mode or "SAFE"
+    local profile = PERFORMANCE_PROFILES[selected]
+    DecompilerSettings.performanceMode = selected
+    for key, value in pairs(profile) do
+        DecompilerSettings[key] = value
+    end
+    return selected
+end
+
+applyPerformanceProfile(DecompilerSettings.performanceMode)
 
 local DecompilerState = {
     running = false,
@@ -7226,6 +7333,7 @@ local function getGuiParent()
     error("No GUI parent is available.")
 end
 
+local lastInspectorUiRefreshAt = 0
 local function updateDecompilerGui(phase, current, total, message, state)
     DecompilerState.phase = phase or DecompilerState.phase
     DecompilerState.current = current or DecompilerState.current
@@ -7282,8 +7390,12 @@ local function updateDecompilerGui(phase, current, total, message, state)
         )
         DecompilerUI.activity.Text = DecompilerState.activity
         DecompilerUI.status.TextColor3 = UIColors.white
-        if DecompilerUI.inspectorPanel and DecompilerUI.inspectorPanel.Visible
+        local now = os.clock()
+        local inspectorRefreshDue = not DecompilerState.running
+            or (now - lastInspectorUiRefreshAt) >= (DecompilerSettings.inspectorRefreshIntervalSeconds or 0.6)
+        if inspectorRefreshDue and DecompilerUI.inspectorPanel and DecompilerUI.inspectorPanel.Visible
             and type(DecompilerUI.refreshInspector) == "function" then
+            lastInspectorUiRefreshAt = now
             pcall(DecompilerUI.refreshInspector, false)
         end
     end)
@@ -7348,7 +7460,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V33",
+        "VELOX HUB  /  DECOMPILER V34",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7515,9 +7627,13 @@ local function buildDecompilerGui()
         settingsPanel, "EMBED SOURCE IN REPORT: OFF",
         UDim2.fromOffset(12, 240), UDim2.new(1, -24, 0, 30)
     )
+    local performanceModeButton = uiButton(
+        settingsPanel, "PERFORMANCE MODE: SAFE",
+        UDim2.fromOffset(12, 276), UDim2.new(1, -24, 0, 30)
+    )
     local inspectorInfo = uiLabel(
-        settingsPanel, "Compact report is separate from reconstructed source. Combined source export is enabled by default; generated upvalue/debug annotations are removed from clean exports.",
-        9, UDim2.fromOffset(12, 274), UDim2.new(1, -24, 0, 42),
+        settingsPanel, "SAFE yields more often; BALANCED and FAST trade smoother gameplay for scan speed. Alternate recovery can increase processing time when enabled.",
+        9, UDim2.fromOffset(12, 310), UDim2.new(1, -24, 0, 42),
         UIColors.lightGray, Enum.Font.Code
     )
     inspectorInfo.TextWrapped = true
@@ -7887,6 +8003,7 @@ local function buildDecompilerGui()
         bytecodeExportButton.Text = "RAW BYTECODE EXPORT: " .. (DecompilerSettings.exportRawBytecode and "ON" or "OFF")
         disassemblyExportButton.Text = "DISASSEMBLY EXPORT: " .. (DecompilerSettings.exportDisassembly and "ON" or "OFF")
         embedSourceButton.Text = "EMBED SOURCE IN REPORT: " .. (DecompilerSettings.includeSourceInReport and "ON" or "OFF")
+        performanceModeButton.Text = "PERFORMANCE MODE: " .. tostring(DecompilerSettings.performanceMode or "SAFE")
     end
     refreshAdvancedOptions()
 
@@ -7925,6 +8042,12 @@ local function buildDecompilerGui()
     end)
     connect(embedSourceButton.Activated, function()
         DecompilerSettings.includeSourceInReport = not DecompilerSettings.includeSourceInReport
+        refreshAdvancedOptions()
+    end)
+    connect(performanceModeButton.Activated, function()
+        local modes = {"SAFE", "BALANCED", "FAST"}
+        local current = table.find(modes, DecompilerSettings.performanceMode) or 1
+        applyPerformanceProfile(modes[(current % #modes) + 1])
         refreshAdvancedOptions()
     end)
 
@@ -8079,10 +8202,8 @@ local REMOTE_PATH_RESERVED_WORDS = {
 }
 
 local function getRemoteClassName(instance)
-    local ok, className = pcall(function()
-        return instance.ClassName
-    end)
-    if ok and type(className) == "string" and REMOTE_CLASS_NAMES[className] then
+    local className = instance.ClassName
+    if REMOTE_CLASS_NAMES[className] then
         return className
     end
     return nil
@@ -8288,19 +8409,15 @@ local function isSystemPlayerClone(instance, runtimeRoot)
 end
 
 local function classifyGameSpecificInstance(instance)
+    local className = instance.ClassName
     local kind
-    local okKind, resultKind = pcall(function()
-        if instance:IsA("LocalScript") then
-            return "LocalScript"
-        elseif instance:IsA("ModuleScript") then
-            return "ModuleScript"
-        end
-        return nil
-    end)
-    if not okKind or not resultKind then
+    if className == "LocalScript" then
+        kind = "LocalScript"
+    elseif className == "ModuleScript" then
+        kind = "ModuleScript"
+    else
         return false, nil
     end
-    kind = resultKind
 
     local hardExcluded = hasHardExcludedAncestor(instance)
     if hardExcluded then
@@ -8321,10 +8438,10 @@ local function classifyGameSpecificInstance(instance)
             return false, "system", kind
         end
 
-        local starterPlayerScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts")
-        local starterCharacterScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterCharacterScripts")
-        local starterGui = game:GetService("StarterGui")
-        local starterPack = game:GetService("StarterPack")
+        local starterPlayerScripts = DecompilerStarterPlayer:FindFirstChild("StarterPlayerScripts")
+        local starterCharacterScripts = DecompilerStarterPlayer:FindFirstChild("StarterCharacterScripts")
+        local starterGui = DecompilerStarterGui
+        local starterPack = DecompilerStarterPack
         local playerScripts = DecompilerLocalPlayer:FindFirstChild("PlayerScripts")
         local playerGui = DecompilerLocalPlayer:FindFirstChild("PlayerGui")
         local backpack = DecompilerLocalPlayer:FindFirstChildOfClass("Backpack")
@@ -8348,13 +8465,13 @@ local function classifyGameSpecificInstance(instance)
         return false, "uncertain", kind
     end
 
-    for _, player in ipairs(DecompilerPlayers:GetPlayers()) do
+    for _, player in ipairs(DecompilerPlayerSnapshot) do
         local character = player.Character
         if character and isDescendantOf(instance, character) then
             if player ~= DecompilerLocalPlayer then
                 return false, "system", kind
             end
-            local starterCharacterScripts = game:GetService("StarterPlayer"):FindFirstChild("StarterCharacterScripts")
+            local starterCharacterScripts = DecompilerStarterPlayer:FindFirstChild("StarterCharacterScripts")
             if hasExcludedPlayerSystemAncestor(instance, starterCharacterScripts) then
                 return false, "system", kind
             end
@@ -8376,7 +8493,7 @@ local function classifyGameSpecificInstance(instance)
         return false, "thirdParty", kind
     end
 
-    local starterPlayer = game:GetService("StarterPlayer")
+    local starterPlayer = DecompilerStarterPlayer
     local starterPlayerScripts = starterPlayer:FindFirstChild("StarterPlayerScripts")
     local starterCharacterScripts = starterPlayer:FindFirstChild("StarterCharacterScripts")
     if (starterPlayerScripts and isDescendantOf(instance, starterPlayerScripts)
@@ -8415,7 +8532,7 @@ local function getRawBytecode(instance)
     return nil
 end
 
-local function assessDecompiledSource(source)
+local function assessDecompiledSource(source, syntaxValidationOverride, syntaxValidationError)
 	if type(source) ~= "string" then
 		return "FAILED", "Decompiler returned a non-string result.", false
 	end
@@ -8469,7 +8586,11 @@ local function assessDecompiledSource(source)
     end
 
 	local syntaxChecked = false
-	if type(loadstring) == "function" then
+    if syntaxValidationOverride == true then
+        syntaxChecked = true
+    elseif syntaxValidationOverride == false then
+        table_insert(issues, "Luau syntax validation failed: " .. tostring(syntaxValidationError or "unknown compiler error"))
+    elseif type(loadstring) == "function" then
 		local ok, chunk, compileError = pcall(loadstring, trimmed)
 		if not ok then
 			table_insert(issues, "Luau syntax checker raised an error: " .. tostring(chunk))
@@ -8569,6 +8690,7 @@ end
 
 local function resetDecompilerStats()
     DecompilerState.instances = 0
+    DecompilerState.skippedSystemRoots = 0
     DecompilerState.localScripts = 0
     DecompilerState.moduleScripts = 0
     DecompilerState.filteredScripts = 0
@@ -8590,8 +8712,11 @@ local function startAutoDecompile()
     end
 
     buildDecompilerGui()
+    applyPerformanceProfile(DecompilerSettings.performanceMode)
 
     Config.nativeBackendMode = DecompilerSettings.backendMode
+    Config.enableAlternateRecovery = DecompilerSettings.enableAlternateRecovery == true
+    Config.includePrototypeInspector = DecompilerSettings.includePrototypeInspector == true
     local decompileFunction = DecompilerEnvironment.decompile
     if type(decompileFunction) ~= "function" then
         updateDecompilerGui(
@@ -8661,11 +8786,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V33_" .. fileName
+                path = "VeloxDecompiler_V34_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V33_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V34_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8677,7 +8802,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections, remotePaths)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V33 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V34 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -8726,32 +8851,46 @@ local function startAutoDecompile()
         local remoteCount = 0
         local remotePathFailures = 0
 
-        local okDescendants, descendants = pcall(function()
-            return game:GetDescendants()
+        local okServiceRoots, serviceRoots = pcall(function()
+            return game:GetChildren()
         end)
-
-        if not okDescendants or type(descendants) ~= "table" then
+        if not okServiceRoots or type(serviceRoots) ~= "table" then
             DecompilerState.running = false
             updateDecompilerGui(
                 "Inventory failed", 0, 0,
-                "Could not enumerate client-visible descendants.",
+                "Could not enumerate client-visible service roots.",
                 "ERROR"
             )
-            error("Could not enumerate client-visible descendants: " .. tostring(descendants))
+            error("Could not enumerate client-visible service roots: " .. tostring(serviceRoots))
         end
 
-        DecompilerState.instances = #descendants
+        local heavySystemRoots = {
+            CoreGui = true,
+            CorePackages = true,
+            RobloxGui = true,
+            PluginGuiService = true,
+        }
+        local skippedSystemRoots = 0
+        local inventoryInstances = 0
+        DecompilerState.instances = 0
+        local playerSnapshotOk, playerSnapshot = pcall(function()
+            return DecompilerPlayers:GetPlayers()
+        end)
+        DecompilerPlayerSnapshot = playerSnapshotOk and playerSnapshot or {}
         updateDecompilerGui(
-            "Discovering", 0, #descendants,
-            "Finding game-specific LocalScripts and ModuleScripts; non-game, system, package, and uncertain paths are excluded.",
+            "Discovering",
+            0,
+            #serviceRoots,
+            "Walking service roots incrementally; known heavy Roblox UI/package roots are skipped.",
             "SCANNING"
         )
 
         local inventorySliceStartedAt = os.clock()
-        for index, instance in ipairs(descendants) do
-            if DecompilerState.stopRequested then
-                break
-            end
+        local lastInventoryUiUpdateAt = inventorySliceStartedAt
+
+        local function processInventoryInstance(instance, scanGameScripts, rootName)
+            inventoryInstances += 1
+            DecompilerState.instances = inventoryInstances
 
             local remoteClassName = getRemoteClassName(instance)
             if remoteClassName then
@@ -8764,73 +8903,165 @@ local function startAutoDecompile()
                 end
             end
 
-            local classifyOk, eligible, classification, excludedKind = pcall(classifyGameSpecificInstance, instance)
-            if not classifyOk then
-                local classifyError = eligible
-                eligible = false
-                classification = nil
-                excludedKind = "Script"
-                DecompilerState.filteredScripts += 1
-                DecompilerState.uncertainSkipped += 1
-                if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
-                    excludedDetails[#excludedDetails + 1] = string.format(
-                        "-- [Script] %s | Excluded: classification error: %s",
-                        getSafePath(instance), tostring(classifyError)
-                    )
-                end
-            end
-            if eligible then
-                targets[#targets + 1] = {
-                    instance = instance,
-                    path = getSafePath(instance),
-                    kind = classification,
-                }
-                if classification == "LocalScript" then
-                    DecompilerState.localScripts += 1
-                elseif classification == "ModuleScript" then
-                    DecompilerState.moduleScripts += 1
-                end
-            elseif classification then
-                DecompilerState.filteredScripts += 1
-                if classification == "system" then
-                    DecompilerState.systemExcluded += 1
-                elseif classification == "thirdParty" or classification == "nonGame" then
-                    DecompilerState.nonGameExcluded += 1
-                elseif classification == "uncertain" then
+            if scanGameScripts then
+                local classifyOk, eligible, classification, excludedKind = pcall(classifyGameSpecificInstance, instance)
+                if not classifyOk then
+                    local classifyError = eligible
+                    eligible = false
+                    classification = nil
+                    excludedKind = "Script"
+                    DecompilerState.filteredScripts += 1
                     DecompilerState.uncertainSkipped += 1
+                    if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                        excludedDetails[#excludedDetails + 1] = string.format(
+                            "-- [Script] %s | Excluded: classification error: %s",
+                            getSafePath(instance), tostring(classifyError)
+                        )
+                    end
                 end
+                if eligible then
+                    targets[#targets + 1] = {
+                        instance = instance,
+                        path = getSafePath(instance),
+                        kind = classification,
+                    }
+                    if classification == "LocalScript" then
+                        DecompilerState.localScripts += 1
+                    elseif classification == "ModuleScript" then
+                        DecompilerState.moduleScripts += 1
+                    end
+                elseif classification then
+                    DecompilerState.filteredScripts += 1
+                    if classification == "system" then
+                        DecompilerState.systemExcluded += 1
+                    elseif classification == "thirdParty" or classification == "nonGame" then
+                        DecompilerState.nonGameExcluded += 1
+                    elseif classification == "uncertain" then
+                        DecompilerState.uncertainSkipped += 1
+                    end
 
-                if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
-                    local reasonText = classification == "system" and "Roblox/system or other-player script"
-                        or (classification == "thirdParty" and "Known package/vendor dependency root"
-                        or (classification == "nonGame" and "Outside approved game client containers"
-                        or "No matching Starter* source template; ownership uncertain"))
-                    excludedDetails[#excludedDetails + 1] = string.format(
-                        "-- [%s] %s | Excluded: %s",
-                        excludedKind or "Script",
-                        getSafePath(instance),
-                        reasonText
-                    )
+                    if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                        local reasonText = classification == "system" and "Roblox/system or other-player script"
+                            or (classification == "thirdParty" and "Known package/vendor dependency root"
+                            or (classification == "nonGame" and "Outside approved game client containers"
+                            or "No matching Starter* source template; ownership uncertain"))
+                        excludedDetails[#excludedDetails + 1] = string.format(
+                            "-- [%s] %s | Excluded: %s",
+                            excludedKind or "Script",
+                            getSafePath(instance),
+                            reasonText
+                        )
+                    end
                 end
-            end
-
-            local inventorySliceElapsed = os.clock() - inventorySliceStartedAt
-            local inventoryYieldDue = index % DecompilerSettings.inventoryYieldEvery == 0
-                or (index % 32 == 0 and inventorySliceElapsed >= DecompilerSettings.frameBudgetSeconds)
-                or index == #descendants
-            if inventoryYieldDue then
-                updateDecompilerGui(
-                    "Discovering",
-                    index,
-                    #descendants,
-                    string.format("Searching game scripts... %d included, %d filtered.", #targets, DecompilerState.filteredScripts),
-                    "SCANNING"
-                )
-                task.wait()
-                inventorySliceStartedAt = os.clock()
+            else
+                local className = instance.ClassName
+                if className == "LocalScript" or className == "ModuleScript" then
+                    DecompilerState.filteredScripts += 1
+                    if rootName == "RobloxReplicatedStorage" then
+                        DecompilerState.systemExcluded += 1
+                    else
+                        DecompilerState.nonGameExcluded += 1
+                    end
+                end
             end
         end
 
+        for rootIndex, serviceRoot in ipairs(serviceRoots) do
+            if DecompilerState.stopRequested then
+                break
+            end
+
+            local rootName = "Unknown"
+            pcall(function() rootName = serviceRoot.Name end)
+            if heavySystemRoots[rootName] then
+                skippedSystemRoots += 1
+            else
+                local rootOk, rootChildren = pcall(function()
+                    return serviceRoot:GetChildren()
+                end)
+                if rootOk and type(rootChildren) == "table" then
+                    local scanGameScripts = GAME_SCRIPT_ROOT_SERVICES[rootName] == true or rootName == "Players"
+                    local pending = {}
+                    -- Reverse insertion preserves natural child order during depth-first traversal.
+                    for childIndex = #rootChildren, 1, -1 do
+                        pending[#pending + 1] = rootChildren[childIndex]
+                    end
+
+                    while #pending > 0 do
+                        if DecompilerState.stopRequested then
+                            break
+                        end
+
+                        local instance = pending[#pending]
+                        pending[#pending] = nil
+                        processInventoryInstance(instance, scanGameScripts, rootName)
+
+                        -- Incremental traversal avoids allocating one giant GetDescendants() array.
+                        local childrenOk, children = pcall(function()
+                            return instance:GetChildren()
+                        end)
+                        if childrenOk and type(children) == "table" then
+                            for childIndex = #children, 1, -1 do
+                                pending[#pending + 1] = children[childIndex]
+                            end
+                        else
+                            DecompilerState.uncertainSkipped += 1
+                            if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                                excludedDetails[#excludedDetails + 1] = "-- [Instance] " .. getSafePath(instance)
+                                    .. " | Descendant traversal warning: " .. tostring(children)
+                            end
+                        end
+
+                        local inventorySliceElapsed = os.clock() - inventorySliceStartedAt
+                        if inventoryInstances % DecompilerSettings.inventoryYieldEvery == 0
+                            or inventorySliceElapsed >= DecompilerSettings.frameBudgetSeconds then
+                            local now = os.clock()
+                            if now - lastInventoryUiUpdateAt >= DecompilerSettings.progressUpdateIntervalSeconds then
+                                updateDecompilerGui(
+                                    "Discovering",
+                                    rootIndex,
+                                    #serviceRoots,
+                                    string.format(
+                                        "Scanned %d instances; found %d candidate scripts and %d remotes.",
+                                        inventoryInstances, #targets, remoteCount
+                                    ),
+                                    "SCANNING"
+                                )
+                                lastInventoryUiUpdateAt = now
+                            end
+                            task.wait()
+                            inventorySliceStartedAt = os.clock()
+                        end
+                    end
+                else
+                    DecompilerState.uncertainSkipped += 1
+                    if DecompilerSettings.includeExcludedPaths and #excludedDetails < DecompilerSettings.maxExcludedDetails then
+                        excludedDetails[#excludedDetails + 1] = "-- [Service] " .. tostring(rootName)
+                            .. " | Excluded: child enumeration failed: " .. tostring(rootChildren)
+                    end
+                end
+            end
+
+            updateDecompilerGui(
+                "Discovering",
+                rootIndex,
+                #serviceRoots,
+                string.format(
+                    "Scanned service root %d/%d; %d instances inspected, %d scripts included.",
+                    rootIndex, #serviceRoots, inventoryInstances, #targets
+                ),
+                "SCANNING"
+            )
+            if DecompilerSettings.interScriptYieldSeconds > 0 then
+                task.wait(DecompilerSettings.interScriptYieldSeconds)
+            else
+                task.wait()
+            end
+        end
+
+        DecompilerState.instances = inventoryInstances
+        DecompilerState.skippedSystemRoots = skippedSystemRoots
+        table.clear(DecompilerPlayerSnapshot)
         table.sort(targets, function(a, b)
             return a.path < b.path
         end)
@@ -8902,7 +9133,20 @@ local function startAutoDecompile()
                 end
 
                 LastDecompileDiagnostics = nil
+                local previousYieldCallback = Config.cooperativeYieldFn
+                local previousInspectorFlag = Config.includePrototypeInspector
+                local nextCooperativeYieldAt = os.clock() + DecompilerSettings.frameBudgetSeconds
+                Config.includePrototypeInspector = DecompilerSettings.includePrototypeInspector == true
+                Config.cooperativeYieldFn = function()
+                    local now = os.clock()
+                    if now >= nextCooperativeYieldAt then
+                        task.wait()
+                        nextCooperativeYieldAt = os.clock() + DecompilerSettings.frameBudgetSeconds
+                    end
+                end
                 local callOk, result = pcall(decompileFunction, item.instance, nil, rawBytecode)
+                Config.cooperativeYieldFn = previousYieldCallback
+                Config.includePrototypeInspector = previousInspectorFlag
                 coreDiagnostics = LastDecompileDiagnostics or {}
                 if DecompilerSettings.includePrototypeInspector
                     and type(coreDiagnostics.prototypeReport) ~= "string" and rawBytecode then
@@ -8951,7 +9195,11 @@ local function startAutoDecompile()
                     failureReason = "Decompiler call error: " .. tostring(result)
                     resultStatus = "FAILED"
                 else
-                    quality, qualityReason, syntaxChecked = assessDecompiledSource(result)
+                    quality, qualityReason, syntaxChecked = assessDecompiledSource(
+                        result,
+                        coreDiagnostics.syntaxValidated,
+                        coreDiagnostics.syntaxValidationError
+                    )
                     sourceText = result
 
                     if quality == "SUCCESS" and not coreDiagnostics.nativeBackendUsed then
@@ -9122,7 +9370,7 @@ local function startAutoDecompile()
 
             local progressElapsed = os.clock() - lastProgressUpdateAt
             if index % DecompilerSettings.progressUpdateEvery == 0
-                or progressElapsed >= 0.15
+                or progressElapsed >= DecompilerSettings.progressUpdateIntervalSeconds
                 or index == #targets then
                 updateDecompilerGui(
                     "Decompiling",
@@ -9144,7 +9392,11 @@ local function startAutoDecompile()
 
             if os.clock() - decompileSliceStartedAt >= DecompilerSettings.frameBudgetSeconds
                 or index == #targets then
-                task.wait()
+                if DecompilerSettings.interScriptYieldSeconds > 0 then
+                    task.wait(DecompilerSettings.interScriptYieldSeconds)
+                else
+                    task.wait()
+                end
                 decompileSliceStartedAt = os.clock()
             end
         end
@@ -9201,7 +9453,7 @@ local function startAutoDecompile()
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V33",
+            "VELOX HUB DECOMPILER V34",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
@@ -9218,7 +9470,12 @@ local function startAutoDecompile()
                 nativeBackendCount, veloxBackendCount),
             string.format("Client-visible network remotes: %d discovered | %d paths listed | %d paths unavailable",
                 remoteCount, #remotePaths, remotePathFailures),
-            string.format("Filtered: %d system | %d package/non-game | %d uncertain",
+            string.format("Performance: %s | alternate recovery: %s | inspected instances: %d | heavy system roots skipped: %d | inventory: incremental DFS",
+                tostring(DecompilerSettings.performanceMode or "SAFE"),
+                Config.enableAlternateRecovery and "ON" or "OFF",
+                DecompilerState.instances,
+                DecompilerState.skippedSystemRoots or 0),
+            string.format("Filtered (enumerated scripts): %d system | %d package/non-game | %d uncertain",
                 DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
             "Verification: syntax and reconstruction checks; semantic equivalence and runtime behavior are not verified.",
             (DecompilerSettings.exportCombinedSource or DecompilerSettings.exportIndividualSources)
@@ -9375,7 +9632,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V33] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V34] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -9403,7 +9660,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V33",
+                        "-- Velox Hub Decompiler V34",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -9455,7 +9712,7 @@ else
         "Ready",
         0,
         0,
-        "V33: alternate reconstruction recovery, explicit confidence checks, and live script inspection.",
+        "V34: safe performance profile, cooperative decompile yielding, bounded inventory, and live script inspection.",
         "READY"
     )
 end
