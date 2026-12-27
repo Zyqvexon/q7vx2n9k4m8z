@@ -7109,14 +7109,16 @@ local DecompilerStarterPack = game:GetService("StarterPack")
 local DecompilerPlayerSnapshot = {}
 
 local DecompilerSettings = {
-    outputFile = "Decompiled_GameScripts_V34.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V34_Source.txt",
+    outputFile = "Decompiled_GameScripts_V35.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V35_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V34_Artifacts",
+    artifactFolder = "VeloxDecompiler_V35_Artifacts",
     backendMode = "fallback",
     performanceMode = "SAFE",
     enableAlternateRecovery = false,
+    enablePostScanRecovery = true,
+    postScanRecoveryMaxAttempts = 24,
     exportIndividualSources = false,
     exportRawBytecode = false,
     exportDisassembly = false,
@@ -7191,6 +7193,7 @@ local DecompilerState = {
     duplicates = 0,
     failures = 0,
     activity = "Ready to scan game-specific scripts.",
+    performanceSummary = "Performance telemetry: waiting for scan.",
     lastOutput = nil,
     records = {},
 }
@@ -7382,11 +7385,12 @@ local function updateDecompilerGui(phase, current, total, message, state)
         DecompilerUI.partialsValue.Text = tostring(DecompilerState.partials)
         DecompilerUI.failuresValue.Text = tostring(DecompilerState.failures)
         DecompilerUI.filterSummary.Text = string.format(
-            "Duplicates skipped: %d  |  Excluded: system %d  |  non-game %d  |  uncertain %d",
+            "Duplicates: %d | Excluded: system %d | non-game %d | uncertain %d\n%s",
             DecompilerState.duplicates,
             DecompilerState.systemExcluded,
             DecompilerState.nonGameExcluded,
-            DecompilerState.uncertainSkipped
+            DecompilerState.uncertainSkipped,
+            tostring(DecompilerState.performanceSummary or "Performance telemetry unavailable.")
         )
         DecompilerUI.activity.Text = DecompilerState.activity
         DecompilerUI.status.TextColor3 = UIColors.white
@@ -7460,7 +7464,7 @@ local function buildDecompilerGui()
     })
     uiLabel(
         header,
-        "VELOX HUB  /  DECOMPILER V34",
+        "VELOX HUB  /  DECOMPILER V35",
         13,
         UDim2.fromOffset(12, 0),
         UDim2.new(1, -64, 1, 0),
@@ -7556,36 +7560,36 @@ local function buildDecompilerGui()
 
     local filterSummary = uiLabel(
         dashboard, "Excluded: system 0  |  non-game 0  |  uncertain 0", 9,
-        UDim2.fromOffset(12, 168), UDim2.new(1, -24, 0, 17),
+        UDim2.fromOffset(12, 168), UDim2.new(1, -24, 0, 31),
         UIColors.gray, Enum.Font.Code
     )
     uiLabel(
         dashboard, "LIVE ACTIVITY", 9,
-        UDim2.fromOffset(12, 188), UDim2.new(1, -24, 0, 14),
+        UDim2.fromOffset(12, 204), UDim2.new(1, -24, 0, 14),
         UIColors.gray, Enum.Font.GothamBold
     )
     local activity = uiLabel(
         dashboard, "Ready to scan game-specific LocalScripts and ModuleScripts.",
-        10, UDim2.fromOffset(12, 204), UDim2.new(1, -24, 0, 36),
+        10, UDim2.fromOffset(12, 220), UDim2.new(1, -24, 0, 36),
         UIColors.lightGray, Enum.Font.Code
     )
     activity.TextYAlignment = Enum.TextYAlignment.Top
 
     local startButton = uiButton(
         dashboard, "START / RESCAN",
-        UDim2.new(0, 12, 0, 245), UDim2.new(0.5, -18, 0, 30)
+        UDim2.new(0, 12, 0, 260), UDim2.new(0.5, -18, 0, 30)
     )
     local stopButton = uiButton(
         dashboard, "STOP SCAN",
-        UDim2.new(0.5, 6, 0, 245), UDim2.new(0.5, -18, 0, 30)
+        UDim2.new(0.5, 6, 0, 260), UDim2.new(0.5, -18, 0, 30)
     )
     local viewButton = uiButton(
         dashboard, "VIEW DECOMPILED REPORT",
-        UDim2.new(0, 12, 0, 280), UDim2.new(1, -24, 0, 30)
+        UDim2.new(0, 12, 0, 295), UDim2.new(1, -24, 0, 30)
     )
     local scriptInspectorButton = uiButton(
         dashboard, "LIVE SCRIPT INSPECTOR",
-        UDim2.new(0, 12, 0, 315), UDim2.new(1, -24, 0, 30)
+        UDim2.new(0, 12, 0, 330), UDim2.new(1, -24, 0, 30)
     )
 
     local settingsPanel = uiCreate("Frame", content, {
@@ -7631,9 +7635,13 @@ local function buildDecompilerGui()
         settingsPanel, "PERFORMANCE MODE: SAFE",
         UDim2.fromOffset(12, 276), UDim2.new(1, -24, 0, 30)
     )
+    local postScanRecoveryButton = uiButton(
+        settingsPanel, "POST-SCAN PARTIAL RECOVERY: ON",
+        UDim2.fromOffset(12, 312), UDim2.new(1, -24, 0, 30)
+    )
     local inspectorInfo = uiLabel(
-        settingsPanel, "SAFE yields more often; BALANCED and FAST trade smoother gameplay for scan speed. Alternate recovery can increase processing time when enabled.",
-        9, UDim2.fromOffset(12, 310), UDim2.new(1, -24, 0, 42),
+        settingsPanel, "SAFE yields more often. Post-scan recovery retries only partial Velox results after the main scan, using cooperative yields. A single native executor call cannot be preempted.",
+        9, UDim2.fromOffset(12, 348), UDim2.new(1, -24, 0, 28),
         UIColors.lightGray, Enum.Font.Code
     )
     inspectorInfo.TextWrapped = true
@@ -7858,6 +7866,12 @@ local function buildDecompilerGui()
         if record.recoveryAttempted then
             diagnosticLines[#diagnosticLines + 1] = "Recovery: " .. tostring(record.recoverySelected or "attempted")
         end
+        if record.postScanRecoveryAttempted then
+            diagnosticLines[#diagnosticLines + 1] = "Post-scan recovery: " .. tostring(record.postScanRecoverySelected or "attempted")
+            if record.postScanRecoveryReason then
+                diagnosticLines[#diagnosticLines + 1] = "Recovery detail: " .. tostring(record.postScanRecoveryReason)
+            end
+        end
         if #diagnosticLines == 0 then
             diagnosticLines[1] = "No reconstruction warnings were recorded. Syntax validation does not prove runtime equivalence."
         end
@@ -8004,6 +8018,7 @@ local function buildDecompilerGui()
         disassemblyExportButton.Text = "DISASSEMBLY EXPORT: " .. (DecompilerSettings.exportDisassembly and "ON" or "OFF")
         embedSourceButton.Text = "EMBED SOURCE IN REPORT: " .. (DecompilerSettings.includeSourceInReport and "ON" or "OFF")
         performanceModeButton.Text = "PERFORMANCE MODE: " .. tostring(DecompilerSettings.performanceMode or "SAFE")
+        postScanRecoveryButton.Text = "POST-SCAN PARTIAL RECOVERY: " .. (DecompilerSettings.enablePostScanRecovery and "ON" or "OFF")
     end
     refreshAdvancedOptions()
 
@@ -8048,6 +8063,10 @@ local function buildDecompilerGui()
         local modes = {"SAFE", "BALANCED", "FAST"}
         local current = table.find(modes, DecompilerSettings.performanceMode) or 1
         applyPerformanceProfile(modes[(current % #modes) + 1])
+        refreshAdvancedOptions()
+    end)
+    connect(postScanRecoveryButton.Activated, function()
+        DecompilerSettings.enablePostScanRecovery = not DecompilerSettings.enablePostScanRecovery
         refreshAdvancedOptions()
     end)
 
@@ -8688,6 +8707,162 @@ local function buildIndividualSourceArtifact(source)
     return stripGeneratedSourceAnnotations(source)
 end
 
+local function readPerformanceMemory()
+    local luaHeapMb = nil
+    if type(collectgarbage) == "function" then
+        local ok, value = pcall(collectgarbage, "count")
+        if ok and type(value) == "number" then
+            luaHeapMb = value / 1024
+        end
+    end
+
+    local totalMemoryMb = nil
+    local statsOk, statsService = pcall(function()
+        return game:GetService("Stats")
+    end)
+    if statsOk and statsService then
+        local valueOk, value = pcall(function()
+            local getter = statsService.GetTotalMemoryUsageMb
+            if type(getter) == "function" then
+                return getter(statsService)
+            end
+            return nil
+        end)
+        if valueOk and type(value) == "number" then
+            totalMemoryMb = value
+        end
+    end
+    return luaHeapMb, totalMemoryMb
+end
+
+local function createPerformanceTelemetry()
+    local telemetry = {
+        frameSamples = 0,
+        totalFrameSeconds = 0,
+        maxFrameSeconds = 0,
+        framesOver50ms = 0,
+        luaHeapStartMb = nil,
+        luaHeapCurrentMb = nil,
+        luaHeapPeakMb = nil,
+        totalMemoryStartMb = nil,
+        totalMemoryCurrentMb = nil,
+        totalMemoryPeakMb = nil,
+        startedAt = os.clock(),
+        lastMemorySampleAt = 0,
+        connection = nil,
+        unavailable = false,
+    }
+
+    local function sampleMemory()
+        local luaHeapMb, totalMemoryMb = readPerformanceMemory()
+        if luaHeapMb then
+            telemetry.luaHeapCurrentMb = luaHeapMb
+            telemetry.luaHeapPeakMb = math.max(telemetry.luaHeapPeakMb or luaHeapMb, luaHeapMb)
+            telemetry.luaHeapStartMb = telemetry.luaHeapStartMb or luaHeapMb
+        end
+        if totalMemoryMb then
+            telemetry.totalMemoryCurrentMb = totalMemoryMb
+            telemetry.totalMemoryPeakMb = math.max(telemetry.totalMemoryPeakMb or totalMemoryMb, totalMemoryMb)
+            telemetry.totalMemoryStartMb = telemetry.totalMemoryStartMb or totalMemoryMb
+        end
+        telemetry.lastMemorySampleAt = os.clock()
+    end
+
+    sampleMemory()
+    local runServiceOk, runService = pcall(function()
+        return game:GetService("RunService")
+    end)
+    if runServiceOk and runService then
+        local connectOk, connection = pcall(function()
+            return runService.Heartbeat:Connect(function(deltaTime)
+                if not DecompilerState.running then
+                    return
+                end
+                if type(deltaTime) == "number" and deltaTime > 0 then
+                    telemetry.frameSamples += 1
+                    telemetry.totalFrameSeconds += deltaTime
+                    if deltaTime > telemetry.maxFrameSeconds then
+                        telemetry.maxFrameSeconds = deltaTime
+                    end
+                    if deltaTime >= 0.05 then
+                        telemetry.framesOver50ms += 1
+                    end
+                end
+                local now = os.clock()
+                if now - telemetry.lastMemorySampleAt >= 1.25 then
+                    sampleMemory()
+                    local fps = telemetry.totalFrameSeconds > 0
+                        and telemetry.frameSamples / telemetry.totalFrameSeconds or 0
+                    local averageMs = telemetry.frameSamples > 0
+                        and (telemetry.totalFrameSeconds / telemetry.frameSamples) * 1000 or 0
+                    DecompilerState.performanceSummary = string.format(
+                        "%s | %.1f FPS avg | %.1f ms avg frame | Lua heap %s",
+                        tostring(DecompilerSettings.performanceMode or "SAFE"),
+                        fps,
+                        averageMs,
+                        telemetry.luaHeapCurrentMb and string.format("%.1f MB", telemetry.luaHeapCurrentMb) or "n/a"
+                    )
+                end
+            end)
+        end)
+        if connectOk then
+            telemetry.connection = connection
+        else
+            telemetry.unavailable = true
+        end
+    else
+        telemetry.unavailable = true
+    end
+
+    return telemetry
+end
+
+local function finishPerformanceTelemetry(telemetry)
+    if type(telemetry) ~= "table" then
+        return nil
+    end
+    if telemetry.connection then
+        pcall(function() telemetry.connection:Disconnect() end)
+        telemetry.connection = nil
+    end
+    local luaHeapMb, totalMemoryMb = readPerformanceMemory()
+    if luaHeapMb then
+        telemetry.luaHeapCurrentMb = luaHeapMb
+        telemetry.luaHeapPeakMb = math.max(telemetry.luaHeapPeakMb or luaHeapMb, luaHeapMb)
+        telemetry.luaHeapStartMb = telemetry.luaHeapStartMb or luaHeapMb
+    end
+    if totalMemoryMb then
+        telemetry.totalMemoryCurrentMb = totalMemoryMb
+        telemetry.totalMemoryPeakMb = math.max(telemetry.totalMemoryPeakMb or totalMemoryMb, totalMemoryMb)
+        telemetry.totalMemoryStartMb = telemetry.totalMemoryStartMb or totalMemoryMb
+    end
+
+    local elapsed = math.max(0, os.clock() - (telemetry.startedAt or os.clock()))
+    local averageFrameMs = telemetry.frameSamples > 0
+        and (telemetry.totalFrameSeconds / telemetry.frameSamples) * 1000 or 0
+    local effectiveFps = telemetry.totalFrameSeconds > 0
+        and telemetry.frameSamples / telemetry.totalFrameSeconds or 0
+    return {
+        elapsedSeconds = elapsed,
+        frameSamples = telemetry.frameSamples,
+        averageFrameMs = averageFrameMs,
+        effectiveFps = effectiveFps,
+        maxFrameMs = telemetry.maxFrameSeconds * 1000,
+        framesOver50ms = telemetry.framesOver50ms,
+        luaHeapStartMb = telemetry.luaHeapStartMb,
+        luaHeapPeakMb = telemetry.luaHeapPeakMb,
+        luaHeapEndMb = telemetry.luaHeapCurrentMb,
+        totalMemoryStartMb = telemetry.totalMemoryStartMb,
+        totalMemoryPeakMb = telemetry.totalMemoryPeakMb,
+        totalMemoryEndMb = telemetry.totalMemoryCurrentMb,
+        unavailable = telemetry.unavailable,
+    }
+end
+
+local function formatMemoryMetric(value)
+    return type(value) == "number" and string.format("%.1f MB", value) or "unavailable"
+end
+
 local function resetDecompilerStats()
     DecompilerState.instances = 0
     DecompilerState.skippedSystemRoots = 0
@@ -8702,6 +8877,7 @@ local function resetDecompilerStats()
     DecompilerState.duplicates = 0
     DecompilerState.failures = 0
     DecompilerState.records = {}
+    DecompilerState.performanceSummary = "Performance telemetry: initializing."
     DecompilerState.current = 0
     DecompilerState.total = 0
 end
@@ -8750,6 +8926,9 @@ local function startAutoDecompile()
 
         local workerOk, workerError = xpcall(function()
         local startedAt = os.clock()
+        local performanceTelemetry = createPerformanceTelemetry()
+        workerArtifacts.performanceTelemetry = performanceTelemetry
+        local performanceMetrics = nil
         local targets = {}
         local output = workerArtifacts.output
         local partialOutput = workerArtifacts.partialOutput
@@ -8786,11 +8965,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V34_" .. fileName
+                path = "VeloxDecompiler_V35_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V34_" .. fileName
+                local fallbackPath = "VeloxDecompiler_V35_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8802,7 +8981,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections, remotePaths)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V34 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V35 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -9098,6 +9277,7 @@ local function startAutoDecompile()
             local duplicateKind = nil
             local failureReason = nil
             local sourceText = nil
+            local sourceSection = nil
             local resultStatus = nil
             local qualityReason = nil
             local syntaxChecked = false
@@ -9275,24 +9455,26 @@ local function startAutoDecompile()
                     if rawBytecode then
                         partialBytecode[rawBytecode] = item.path
                     end
-                    partialOutput[#partialOutput + 1] = string.format(
+                    sourceSection = string.format(
                         "\n\n===== [%s] %s | PARTIAL =====\nIssue: %s\n\n%s",
                         item.kind,
                         item.path,
                         compactReportField(qualityReason, 320),
                         stripGeneratedSourceAnnotations(sourceText)
                     )
+                    partialOutput[#partialOutput + 1] = sourceSection
                 else
                     DecompilerState.exported += 1
                     if rawBytecode then
                         successfulBytecode[rawBytecode] = item.path
                     end
-                    output[#output + 1] = string.format(
+                    sourceSection = string.format(
                         "\n\n===== [%s] %s | VALIDATED =====\n\n%s",
                         item.kind,
                         item.path,
                         stripGeneratedSourceAnnotations(sourceText)
                     )
+                    output[#output + 1] = sourceSection
                 end
             end
             local recordStatus = resultStatus or "FAILED"
@@ -9324,6 +9506,9 @@ local function startAutoDecompile()
                     or ((recordStatus == "PARTIAL" or recordStatus == "FAILED") and qualityReason or nil),
                 sourceGenerated = coreDiagnostics and coreDiagnostics.sourceGenerated == true,
                 sourceText = type(sourceText) == "string" and sourceText or nil,
+                sourceSection = sourceSection,
+                instanceRef = recordStatus == "PARTIAL" and item.instance or nil,
+                rawBytecode = recordStatus == "PARTIAL" and type(rawBytecode) == "string" and rawBytecode or nil,
                 syntaxStatus = syntaxStatus,
                 recoveryAttempted = coreDiagnostics and coreDiagnostics.recoveryAttempted == true or false,
                 recoverySelected = coreDiagnostics and coreDiagnostics.recoverySelected or nil,
@@ -9401,7 +9586,230 @@ local function startAutoDecompile()
             end
         end
 
+
+        local postScanRecoveryAttempts = 0
+        local postScanRecoveryAccepted = 0
+        local postScanRecoveryRejected = 0
+        local postScanRecoverySkipped = 0
+        if DecompilerSettings.enablePostScanRecovery == true and not DecompilerState.stopRequested then
+            local recoveryQueue = {}
+            for _, record in ipairs(records) do
+                if record.status == "PARTIAL" and record.backend == "velox-bytecode"
+                    and record.sourceGenerated == true and record.instanceRef ~= nil
+                    and type(record.rawBytecode) == "string" and record.rawBytecode ~= "" then
+                    recoveryQueue[#recoveryQueue + 1] = record
+                end
+            end
+
+            local maxRecoveryAttempts = math.max(0, math.floor(tonumber(DecompilerSettings.postScanRecoveryMaxAttempts) or 24))
+            local recoveryLimit = math.min(#recoveryQueue, maxRecoveryAttempts)
+            local previousBackendMode = Config.nativeBackendMode
+            local previousAlternateRecovery = Config.enableAlternateRecovery
+            local previousYieldCallback = Config.cooperativeYieldFn
+            Config.nativeBackendMode = "velox"
+            Config.enableAlternateRecovery = true
+
+            updateDecompilerGui(
+                "Post-scan recovery",
+                0,
+                recoveryLimit,
+                string.format("Retrying up to %d partial Velox script(s) after the primary scan.", recoveryLimit),
+                "RECOVERING"
+            )
+
+            local lastRecoveryProgressAt = os.clock()
+            for recoveryIndex = 1, recoveryLimit do
+                if DecompilerState.stopRequested then
+                    break
+                end
+                local record = recoveryQueue[recoveryIndex]
+                postScanRecoveryAttempts += 1
+                record.postScanRecoveryAttempted = true
+
+                local originalYieldAt = os.clock() + DecompilerSettings.frameBudgetSeconds
+                Config.cooperativeYieldFn = function()
+                    if os.clock() >= originalYieldAt then
+                        task.wait()
+                        originalYieldAt = os.clock() + DecompilerSettings.frameBudgetSeconds
+                    end
+                end
+
+                LastDecompileDiagnostics = nil
+                local retryOk, retrySource = pcall(
+                    decompileFunction,
+                    record.instanceRef,
+                    nil,
+                    record.rawBytecode
+                )
+                local retryDiagnostics = LastDecompileDiagnostics or {}
+
+                local retryQuality = "FAILED"
+                local retryReason = nil
+                local retrySyntaxChecked = false
+                if retryOk then
+                    retryQuality, retryReason, retrySyntaxChecked = assessDecompiledSource(
+                        retrySource,
+                        retryDiagnostics.syntaxValidated,
+                        retryDiagnostics.syntaxValidationError
+                    )
+                    if retryQuality == "SUCCESS" and retryDiagnostics.sourceGenerated == true then
+                        if retryDiagnostics.failureStage ~= nil then
+                            retryQuality = "PARTIAL"
+                            retryReason = "Recovery still reports failure stage: " .. tostring(retryDiagnostics.failureStage)
+                        elseif retryDiagnostics.nativeBackendUsed == true then
+                            retryQuality = "PARTIAL"
+                            retryReason = "Post-scan recovery unexpectedly selected a native backend; bytecode-only recovery was required."
+                        elseif #(retryDiagnostics.parserWarnings or {}) > 0 then
+                            retryQuality = "PARTIAL"
+                            retryReason = "Parser warnings remain: " .. tostring(retryDiagnostics.parserWarnings[1])
+                        elseif #(retryDiagnostics.cfgWarnings or {}) > 0 then
+                            retryQuality = "PARTIAL"
+                            retryReason = "Control-flow warnings remain: " .. tostring(retryDiagnostics.cfgWarnings[1])
+                        elseif type(retryDiagnostics.unknownOpcodes) == "table" then
+                            for opcodeName, opcodeCount in pairs(retryDiagnostics.unknownOpcodes) do
+                                if (tonumber(opcodeCount) or 0) > 0 then
+                                    retryQuality = "PARTIAL"
+                                    retryReason = string.format("Unknown opcode %s encountered %d time(s).", tostring(opcodeName), tonumber(opcodeCount) or 0)
+                                    break
+                                end
+                            end
+                        end
+                    elseif retryQuality == "SUCCESS" and retryDiagnostics.sourceGenerated ~= true then
+                        retryQuality = "PARTIAL"
+                        retryReason = "Recovery output did not confirm source generation."
+                    end
+                else
+                    retryReason = "Post-scan recovery call error: " .. tostring(retrySource)
+                end
+
+                if retryOk and retryQuality == "SUCCESS" and type(retrySource) == "string"
+                    and retrySource ~= "" and findUnresolvedReconstructionMarker(retrySource) == nil then
+                    if type(record.sourceSection) == "string" then
+                        local oldIndex = table.find(partialOutput, record.sourceSection)
+                        if oldIndex then
+                            table.remove(partialOutput, oldIndex)
+                        end
+                    end
+                    local recoveredSection = string.format(
+                        "\n\n===== [%s] %s | VALIDATED =====\n\n%s",
+                        tostring(record.kind or "Script"),
+                        tostring(record.path or "<unknown>"),
+                        stripGeneratedSourceAnnotations(retrySource)
+                    )
+                    output[#output + 1] = recoveredSection
+                    table.sort(output)
+
+                    DecompilerState.partials = math.max(0, DecompilerState.partials - 1)
+                    DecompilerState.exported += 1
+                    record.status = "VALIDATED"
+                    record.reason = nil
+                    record.sourceText = retrySource
+                    record.sourceSection = recoveredSection
+                    record.syntaxStatus = retrySyntaxChecked and "Passed" or "Unavailable"
+                    record.sourceGenerated = true
+                    record.backend = tostring(retryDiagnostics.backend or "velox-bytecode")
+                    record.nativeBackendUsed = retryDiagnostics.nativeBackendUsed == true
+                    record.nativeBackendError = nil
+                    record.nativeFallbackReason = nil
+                    record.parserWarnings = retryDiagnostics.parserWarnings or {}
+                    record.cfgWarnings = retryDiagnostics.cfgWarnings or {}
+                    record.unknownOpcodes = retryDiagnostics.unknownOpcodes or {}
+                    record.failureStage = retryDiagnostics.failureStage
+                    record.recoverySelected = "post-scan alternate emission selected"
+                    record.postScanRecoverySelected = "accepted"
+                    postScanRecoveryAccepted += 1
+                else
+                    record.recoverySelected = "post-scan alternate emission rejected"
+                    record.postScanRecoverySelected = compactReportField(retryReason or "Recovery output did not pass strict validation.", 220)
+                    record.postScanRecoveryReason = record.postScanRecoverySelected
+                    local originalIssue = tostring(record.reason or "Initial reconstruction remained partial.")
+                    local updatedIssue = compactReportField(originalIssue .. " | Post-scan recovery: " .. record.postScanRecoveryReason, 320)
+                    local previousSection = record.sourceSection
+                    if type(previousSection) == "string" then
+                        local previousIndex = table.find(partialOutput, previousSection)
+                        if previousIndex then
+                            table.remove(partialOutput, previousIndex)
+                        end
+                    end
+                    record.sourceSection = string.format(
+                        "\n\n===== [%s] %s | PARTIAL =====\nIssue: %s\n\n%s",
+                        tostring(record.kind or "Script"),
+                        tostring(record.path or "<unknown>"),
+                        updatedIssue,
+                        stripGeneratedSourceAnnotations(record.sourceText or "")
+                    )
+                    partialOutput[#partialOutput + 1] = record.sourceSection
+                    postScanRecoveryRejected += 1
+                end
+
+                record.instanceRef = nil
+                record.rawBytecode = nil
+                local now = os.clock()
+                if recoveryIndex == recoveryLimit or now - lastRecoveryProgressAt >= DecompilerSettings.progressUpdateIntervalSeconds then
+                    updateDecompilerGui(
+                        "Post-scan recovery",
+                        recoveryIndex,
+                        recoveryLimit,
+                        string.format(
+                            "Recovery %d/%d | accepted %d | rejected %d | remaining partial %d.",
+                            recoveryIndex,
+                            recoveryLimit,
+                            postScanRecoveryAccepted,
+                            postScanRecoveryRejected,
+                            DecompilerState.partials
+                        ),
+                        "RECOVERING"
+                    )
+                    lastRecoveryProgressAt = now
+                end
+                if DecompilerSettings.interScriptYieldSeconds > 0 then
+                    task.wait(DecompilerSettings.interScriptYieldSeconds)
+                else
+                    task.wait()
+                end
+            end
+
+            if recoveryLimit < #recoveryQueue then
+                postScanRecoverySkipped += #recoveryQueue - recoveryLimit
+            end
+            if postScanRecoveryAttempts < recoveryLimit then
+                postScanRecoverySkipped += recoveryLimit - postScanRecoveryAttempts
+            end
+            Config.nativeBackendMode = previousBackendMode
+            Config.enableAlternateRecovery = previousAlternateRecovery
+            Config.cooperativeYieldFn = previousYieldCallback
+        else
+            for _, record in ipairs(records) do
+                if record.status == "PARTIAL" then
+                    record.instanceRef = nil
+                    record.rawBytecode = nil
+                end
+            end
+        end
+        -- Release captured Instances and raw bytecode after deferred recovery to limit retained memory.
+        for _, record in ipairs(records) do
+            record.instanceRef = nil
+            record.rawBytecode = nil
+        end
+        table.sort(partialOutput)
+
         local cancelled = DecompilerState.stopRequested
+        local performanceMetrics = finishPerformanceTelemetry(performanceTelemetry)
+        workerArtifacts.performanceMetrics = performanceMetrics
+        if performanceMetrics then
+            if performanceMetrics.unavailable or performanceMetrics.frameSamples == 0 then
+                DecompilerState.performanceSummary = "Heartbeat telemetry unavailable or no samples."
+            else
+                DecompilerState.performanceSummary = string.format(
+                    "%s | %.1f Heartbeat FPS est. | %.1f ms avg | peak %.1f ms | slow frames %d",
+                    tostring(DecompilerSettings.performanceMode or "SAFE"),
+                    performanceMetrics.effectiveFps,
+                    performanceMetrics.averageFrameMs,
+                    performanceMetrics.maxFrameMs,
+                    performanceMetrics.framesOver50ms
+                )
+            end
+        end
         local combinedSourcePath = nil
         if DecompilerSettings.exportCombinedSource then
             local combinedSourceText = buildCombinedSourceText(output, partialOutput, remotePaths)
@@ -9453,7 +9861,7 @@ local function startAutoDecompile()
             or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V34",
+            "VELOX HUB DECOMPILER V35",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(DecompilerSettings.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
@@ -9464,17 +9872,39 @@ local function startAutoDecompile()
                 DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
             string.format("Partial breakdown: %d syntax failed | %d syntax passed with warnings | %d syntax unverified",
                 partialSyntaxFailed, partialSyntaxPassed, partialSyntaxUnverified),
-            string.format("Recovery: %d alternate attempts | %d alternate emissions accepted",
-                recoveryAttempts, recoverySelections),
+            string.format("In-decompile recovery: %d attempts | %d accepted | post-scan recovery: %s | %d attempts | %d accepted | %d rejected | %d skipped by limit",
+                recoveryAttempts,
+                recoverySelections,
+                DecompilerSettings.enablePostScanRecovery and "ON" or "OFF",
+                postScanRecoveryAttempts,
+                postScanRecoveryAccepted,
+                postScanRecoveryRejected,
+                postScanRecoverySkipped),
             string.format("Backend usage: %d executor-native | %d Velox bytecode",
                 nativeBackendCount, veloxBackendCount),
             string.format("Client-visible network remotes: %d discovered | %d paths listed | %d paths unavailable",
                 remoteCount, #remotePaths, remotePathFailures),
-            string.format("Performance: %s | alternate recovery: %s | inspected instances: %d | heavy system roots skipped: %d | inventory: incremental DFS",
+            string.format("Performance: %s | inspected instances: %d | heavy system roots skipped: %d | inventory: incremental DFS",
                 tostring(DecompilerSettings.performanceMode or "SAFE"),
-                Config.enableAlternateRecovery and "ON" or "OFF",
                 DecompilerState.instances,
                 DecompilerState.skippedSystemRoots or 0),
+            performanceMetrics and not performanceMetrics.unavailable and performanceMetrics.frameSamples > 0 and string.format(
+                "Heartbeat telemetry: %d samples | effective %.1f FPS estimate | average %.2f ms | max %.2f ms | frames >=50ms: %d",
+                performanceMetrics.frameSamples,
+                performanceMetrics.effectiveFps,
+                performanceMetrics.averageFrameMs,
+                performanceMetrics.maxFrameMs,
+                performanceMetrics.framesOver50ms
+            ) or "Heartbeat telemetry: unavailable or no samples",
+            performanceMetrics and string.format(
+                "Memory telemetry: Lua heap start/peak/end %s / %s / %s | total memory start/peak/end %s / %s / %s",
+                formatMemoryMetric(performanceMetrics.luaHeapStartMb),
+                formatMemoryMetric(performanceMetrics.luaHeapPeakMb),
+                formatMemoryMetric(performanceMetrics.luaHeapEndMb),
+                formatMemoryMetric(performanceMetrics.totalMemoryStartMb),
+                formatMemoryMetric(performanceMetrics.totalMemoryPeakMb),
+                formatMemoryMetric(performanceMetrics.totalMemoryEndMb)
+            ) or "Memory telemetry: unavailable",
             string.format("Filtered (enumerated scripts): %d system | %d package/non-game | %d uncertain",
                 DecompilerState.systemExcluded, DecompilerState.nonGameExcluded, DecompilerState.uncertainSkipped),
             "Verification: syntax and reconstruction checks; semantic equivalence and runtime behavior are not verified.",
@@ -9524,7 +9954,10 @@ local function startAutoDecompile()
                 summary = summary .. " | native fallback: " .. compactReportField(record.nativeFallbackReason, 180)
             end
             if record.recoveryAttempted then
-                summary = summary .. " | recovery: " .. compactReportField(record.recoverySelected or "attempted", 80)
+                summary = summary .. " | in-decompile recovery: " .. compactReportField(record.recoverySelected or "attempted", 120)
+            end
+            if record.postScanRecoveryAttempted then
+                summary = summary .. " | post-scan recovery: " .. compactReportField(record.postScanRecoverySelected or "attempted", 120)
             end
             report[#report + 1] = summary
         end
@@ -9632,7 +10065,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V34] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V35] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -9655,12 +10088,19 @@ local function startAutoDecompile()
 
         if not workerOk then
             DecompilerState.running = false
+            if workerArtifacts.performanceTelemetry then
+                pcall(finishPerformanceTelemetry, workerArtifacts.performanceTelemetry)
+            end
+            Config.cooperativeYieldFn = nil
+            Config.nativeBackendMode = DecompilerSettings.backendMode or "fallback"
+            Config.enableAlternateRecovery = DecompilerSettings.enableAlternateRecovery == true
+            Config.includePrototypeInspector = DecompilerSettings.includePrototypeInspector == true
             local message = tostring(workerError)
             if not workerArtifacts.saved and type(writefile) == "function" then
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V34",
+                        "-- Velox Hub Decompiler V35",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
@@ -9712,7 +10152,7 @@ else
         "Ready",
         0,
         0,
-        "V34: safe performance profile, cooperative decompile yielding, bounded inventory, and live script inspection.",
+        "V35: frame/memory telemetry, deferred partial recovery, cooperative yielding, incremental inventory, and live source inspection.",
         "READY"
     )
 end
