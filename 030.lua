@@ -104,12 +104,12 @@ local Window = WindUI:CreateWindow({
 })
 
 local MainTab = Window:Tab({
-    Title = "Main",
+    Title = "Training",
     Icon = "mouse-pointer-click"
 })
 
 local ProgressTab = Window:Tab({
-    Title = "Progression",
+    Title = "Progress",
     Icon = "trending-up"
 })
 
@@ -1449,12 +1449,15 @@ local function SetBasketballMovement(HUD, State, Target, Sprint, BoundaryMargin)
         return
     end
 
+    local Distance = Direction.Magnitude
     Direction = Direction.Unit
 
     local Stats = Me.stats or {}
     local BaseSpeed = Sprint and (tonumber(Stats.Sprint) or 21.4)
         or (tonumber(Stats.Run) or 15.4)
+    local ArrivalScale = math.clamp(Distance / 4.8, 0.42, 1)
     local Speed = math.clamp(BaseSpeed * (Sprint and 1.08 or 1.02), 10, 29)
+    Speed = math.max(6, Speed * ArrivalScale)
 
     Me.want = Direction * Speed
     Me.face = Direction
@@ -1479,7 +1482,7 @@ local function SetBasketballMovement(HUD, State, Target, Sprint, BoundaryMargin)
         LastMoveProgress = Now
     end
 
-    if Now - LastMoveProgress > 0.65 then
+    if Distance > 4.2 and Now - LastMoveProgress > 0.65 then
         ReleaseMovementKeys()
         SetMovementKeys(Direction)
         if HUD and HUD.Input then
@@ -1964,7 +1967,7 @@ local function GetShotDecision(State, Me, Root, HoopPosition, OpponentPosition, 
     end
 
     local Open = Contest <= 0.28
-        and not IsOpponentBlockingShot(Root, HoopPosition, OpponentPosition)
+        and not IsOpponentBlockingShot(Root, HoopPosition, ContestPosition)
     local InThreeRange = IsThree or ShotDistance <= Range - 3.0
     local GoodShot = Open and InThreeRange and ExpectedValue >= Threshold
 
@@ -2013,20 +2016,15 @@ local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root,
     end
 
     if type(Opponent) == "table" then
-        local Facing = Horizontal(Opponent.face or Opponent.Face)
-        if Facing then
-            return Facing
-        end
-
         local RootPart = Opponent.root or Opponent.Root
         if typeof(RootPart) == "CFrame" then
-            Facing = Horizontal(RootPart)
+            local Facing = Horizontal(RootPart)
             if Facing then
                 return Facing
             end
         elseif typeof(RootPart) == "Instance" then
             if RootPart:IsA("BasePart") then
-                Facing = Horizontal(RootPart.CFrame)
+                local Facing = Horizontal(RootPart.CFrame)
                 if Facing then
                     return Facing
                 end
@@ -2034,13 +2032,13 @@ local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root,
                 local ModelRoot = RootPart:FindFirstChild("HumanoidRootPart", true)
                     or RootPart.PrimaryPart
                 if ModelRoot and ModelRoot:IsA("BasePart") then
-                    Facing = Horizontal(ModelRoot.CFrame)
+                    local Facing = Horizontal(ModelRoot.CFrame)
                     if Facing then
                         return Facing
                     end
                 end
 
-                Facing = Horizontal(RootPart:GetPivot())
+                local Facing = Horizontal(RootPart:GetPivot())
                 if Facing then
                     return Facing
                 end
@@ -2049,7 +2047,7 @@ local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root,
 
         local Model = Opponent.model or Opponent.Model
         if typeof(Model) == "Instance" and Model:IsA("Model") then
-            local ModelRoot = Model:FindFirstChild("HumanoidRootPart")
+            local ModelRoot = Model:FindFirstChild("HumanoidRootPart", true)
                 or Model.PrimaryPart
             if ModelRoot and ModelRoot:IsA("BasePart") then
                 local Facing = Horizontal(ModelRoot.CFrame)
@@ -2064,14 +2062,39 @@ local function GetOpponentFacing(Opponent, OpponentPosition, HoopPosition, Root,
             end
         end
 
-        Facing = Horizontal(Opponent.rootCF or Opponent.RootCF)
+        local Facing = Horizontal(Opponent.rootCF or Opponent.RootCF)
         if Facing then
             return Facing
         end
 
+        local FaceValue = Opponent.face or Opponent.Face
+        if typeof(FaceValue) == "Vector3" then
+            if FaceValue.Magnitude <= 1.5 then
+                Facing = Horizontal(FaceValue)
+            elseif OpponentPosition then
+                local Origin = GetCourtOrigin(State)
+                if Origin and FaceValue.Magnitude < 100 then
+                    FaceValue = Origin + FaceValue
+                end
+                Facing = Horizontal(FaceValue - OpponentPosition)
+            end
+            if Facing then
+                return Facing
+            end
+        elseif typeof(FaceValue) == "CFrame" then
+            Facing = Horizontal(FaceValue)
+            if Facing then
+                return Facing
+            end
+        end
+
         local LookTarget = Opponent.look or Opponent.Look
         if typeof(LookTarget) == "Vector3" and OpponentPosition then
-            LookTarget = GetWorldPosition(LookTarget, GetCourtOrigin(State)) or LookTarget
+            local Origin = GetCourtOrigin(State)
+            if Origin and LookTarget.Magnitude < 100 then
+                LookTarget = Origin + LookTarget
+            end
+
             Facing = Horizontal(LookTarget - OpponentPosition)
             if Facing then
                 return Facing
@@ -2482,7 +2505,7 @@ local function RunBasketballStep(HUD, State, Match)
                 Root,
                 OpponentPosition,
                 OpponentDistance,
-                OpponentShooting
+                OpponentInAirPhase
             )
         else
             StopBasketballMovement(HUD, State)
@@ -2515,13 +2538,13 @@ local function RunBasketballStep(HUD, State, Match)
             local MeterGreen = HoopsConfig and tonumber(HoopsConfig.METER_GREEN) or 0.8
             local Progress = tonumber(CurrentShot.p)
             local Duration = tonumber(CurrentShot.time)
-            local TimeToGreen = Progress and Duration
-                and math.max(0, (MeterGreen - Progress) * Duration)
+            local TimeToGreen = Progress and Duration and Duration > 0
+                and (MeterGreen - Progress) * Duration
                 or math.huge
-            local BlockWindow = TimeToGreen <= 0.28
-                and TimeToGreen >= -0.02
+            local BlockWindow = math.abs(TimeToGreen) <= 0.28
                 and Progress ~= nil
                 and Progress > 0.12
+                and Progress <= 1.08
                 and OpponentDistance <= BlockReach + 1.8 + math.max(0, TimeToGreen) * 5
                 and not MeAirborne
 
@@ -2720,16 +2743,19 @@ local function StartBasketballWorker()
         CachedMeterFill = nil
         LastMeterScanAt = 0
         Workers.Basketball = false
+        if Flags.AutoPlayBasketball then
+            StartBasketballWorker()
+        end
     end)
 end
 
 MainTab:Section({
-    Title = "Click Automation"
+    Title = "Click Training"
 })
 
 MainTab:Toggle({
     Title = "Auto Click",
-    Desc = "Automatically sends clicks.",
+    Desc = "Repeats regular clicks to train your player automatically.",
     Value = false,
     Callback = function(Value)
         Flags.AutoClick = Value
@@ -2742,7 +2768,7 @@ MainTab:Toggle({
 
 MainTab:Toggle({
     Title = "Auto Boost Click",
-    Desc = "Automatically fires the BoostClick remote while enabled.",
+    Desc = "Automatically activates boost clicks while this is turned on.",
     Value = false,
     Callback = function(Value)
         Flags.AutoBoostClick = Value
@@ -2754,8 +2780,8 @@ MainTab:Toggle({
 })
 
 MainTab:Slider({
-    Title = "Click Speed",
-    Desc = "Maximum supported rate is 15 clicks per second.",
+    Title = "Click Rate",
+    Desc = "Choose how quickly regular clicks repeat (1–15 per second).",
     Step = 1,
     Value = {
         Min = 1,
@@ -2768,12 +2794,12 @@ MainTab:Slider({
 })
 
 ProgressTab:Section({
-    Title = "Progression Automation"
+    Title = "Player Progress"
 })
 
 ProgressTab:Toggle({
     Title = "Auto Rebirth",
-    Desc = "Rebirths when your level reaches its requirement.",
+    Desc = "Rebirths as soon as your level is high enough.",
     Value = false,
     Callback = function(Value)
         Flags.AutoRebirth = Value
@@ -2783,7 +2809,7 @@ ProgressTab:Toggle({
 
 ProgressTab:Toggle({
     Title = "Auto Ascend",
-    Desc = "Ascends when you have enough Wins.",
+    Desc = "Ascends when you have enough wins.",
     Value = false,
     Callback = function(Value)
         Flags.AutoAscend = Value
@@ -2793,7 +2819,7 @@ ProgressTab:Toggle({
 
 ProgressTab:Toggle({
     Title = "Auto Prestige",
-    Desc = "Prestiges when you have enough Wins.",
+    Desc = "Prestiges when you have enough wins.",
     Value = false,
     Callback = function(Value)
         Flags.AutoPrestige = Value
@@ -2807,7 +2833,7 @@ RewardsTab:Section({
 
 RewardsTab:Toggle({
     Title = "Auto Claim Daily",
-    Desc = "Claims the daily reward when it becomes available.",
+    Desc = "Collects your daily reward as soon as it is ready.",
     Value = false,
     Callback = function(Value)
         Flags.AutoDaily = Value
@@ -2817,7 +2843,7 @@ RewardsTab:Toggle({
 
 RewardsTab:Toggle({
     Title = "Auto Claim Playtime Rewards",
-    Desc = "Checks each reward's required session time before claiming.",
+    Desc = "Collects each playtime reward once its timer is complete.",
     Value = false,
     Callback = function(Value)
         Flags.AutoPlaytime = Value
@@ -2826,12 +2852,12 @@ RewardsTab:Toggle({
 })
 
 WinsTab:Section({
-    Title = "Wins Automation"
+    Title = "Stage Rewards"
 })
 
 WinsTab:Toggle({
     Title = "Auto Collect Wins",
-    Desc = "Teleports through eligible stages and uses a free return pad.",
+    Desc = "Visits eligible stages and returns to collect your available wins.",
     Value = false,
     Callback = function(Value)
         Flags.AutoCollectWins = Value
@@ -2843,12 +2869,12 @@ WinsTab:Toggle({
 })
 
 BasketballTab:Section({
-    Title = "Automatic Basketball"
+    Title = "On-Court Automation"
 })
 
 BasketballTab:Toggle({
     Title = "Auto Play Basketball",
-    Desc = "Uses NPC-style offense, direct opponent tracking, timed blocks, and rebound recovery.",
+    Desc = "Attacks, defends, drives for dunks, takes open shots, steals, blocks, and chases loose balls.",
     Value = false,
     Callback = function(Value)
         Flags.AutoPlayBasketball = Value
@@ -2859,4 +2885,4 @@ BasketballTab:Toggle({
     end
 })
 
-Notify("Loaded", "Automation is ready.")
+Notify("Ready", "Your settings and automation features are loaded.")
