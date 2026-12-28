@@ -4912,6 +4912,8 @@ local DecompilerStarterPack = game:GetService("StarterPack")
 local DecompilerPlayerSnapshot = {}
 
 local DecompilerSettings = {
+    -- true: exports are named after the game, e.g. DecompiledPullASeed.txt (replaces the three names below).
+    nameFilesAfterGame = true,
     outputFile = "Decompiled_GameScripts_V35.txt",
     sourceOutputFile = "Decompiled_GameScripts_V35_Source.txt",
     exportCombinedSource = true,
@@ -5936,7 +5938,7 @@ local function buildTextView(view, connect, showView)
         mode = newMode or mode
         if mode == "report" then
             full = DecompilerState.lastOutput or "No report is available yet. Start a scan to generate the output."
-            title.Text = "Saved as " .. DecompilerSettings.outputFile
+            title.Text = DecompilerState.lastOutput and ("Saved as " .. DecompilerSettings.outputFile) or "Report"
         else
             full = buildRemoteListing()
             title.Text = "Read only. Also listed in the combined source export."
@@ -6920,6 +6922,49 @@ local function resetDecompilerStats()
     DecompilerState.total = 0
 end
 
+-- "[UPD 3] Pull a Seed!" -> "PullASeed". Only English letters and digits are kept, so any file system accepts it.
+local function compactGameName(rawName)
+    local function compact(text)
+        local words = {}
+        text = text:gsub("'", ""):gsub("\226\128\153", "")
+        for word in text:gmatch("[A-Za-z0-9]+") do
+            words[#words + 1] = word:sub(1, 1):upper() .. word:sub(2)
+        end
+        return table.concat(words):sub(1, 40)
+    end
+    local name = tostring(rawName or "")
+    local untagged = name:gsub("%b[]", " "):gsub("%b()", " ")
+    local result = compact(untagged)
+    if result ~= "" then
+        return result
+    end
+    return compact(name)
+end
+
+-- Roblox may yield while it looks the name up, so this is called from the scan worker only.
+local function applyGameExportNames()
+    if not DecompilerSettings.nameFilesAfterGame then
+        return
+    end
+    local name = ""
+    local ok, info = pcall(function()
+        return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+    end)
+    if ok and type(info) == "table" then
+        name = compactGameName(info.Name)
+    end
+    if name == "" then
+        local idOk, placeId = pcall(function() return game.PlaceId end)
+        if idOk and type(placeId) == "number" and placeId > 0 then
+            name = "Place" .. string.format("%.0f", placeId)
+        end
+    end
+    local base = "Decompiled" .. name
+    DecompilerSettings.outputFile = base .. ".txt"
+    DecompilerSettings.sourceOutputFile = base .. "_Source.txt"
+    DecompilerSettings.artifactFolder = base .. "_Artifacts"
+end
+
 local RUN_SETTINGS = {
     "backendMode", "exportCombinedSource", "exportIndividualSources", "exportRawBytecode",
     "exportDisassembly", "includeSourceInReport", "enablePostScanRecovery", "enableAlternateRecovery",
@@ -6997,6 +7042,7 @@ local function startAutoDecompile()
         local records = workerArtifacts.records
         DecompilerState.records = records
         local prototypeSections = {}
+        applyGameExportNames()
         local artifactFolderAvailable = false
         if type(isfolder) == "function" then
             local folderOk, exists = pcall(isfolder, DecompilerSettings.artifactFolder)
@@ -7015,6 +7061,17 @@ local function startAutoDecompile()
             return safe
         end
 
+        local function flatArtifactPath(fileName)
+            if not DecompilerSettings.nameFilesAfterGame then
+                return "VeloxDecompiler_V35_" .. fileName
+            end
+            local prefix = DecompilerSettings.outputFile:gsub("%.txt$", "") .. "_"
+            if fileName:sub(1, #prefix) == prefix then
+                return fileName
+            end
+            return prefix .. fileName
+        end
+
         local function saveArtifact(fileName, payload)
             if type(writefile) ~= "function" then
                 return false, "writefile() unavailable"
@@ -7023,11 +7080,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V35_" .. fileName
+                path = flatArtifactPath(fileName)
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V35_" .. fileName
+                local fallbackPath = flatArtifactPath(fileName)
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
