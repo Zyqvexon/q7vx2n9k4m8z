@@ -1,12 +1,4 @@
 --!nocheck
---[[
-	Graphite UI 0.0.1 - monochrome interface library for Roblox (client side)
-
-	local Library = require(game:GetService("ReplicatedStorage").Graphite)
-
-	Design rule: state is shown by inversion (solid accent with inverted text), not by hue.
-	Modules: Util, Maid, Anim, Theme, Icons, Responsive, Input, Overlay, Base, Components, Window, Library.
-]]
 
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
@@ -14,7 +6,7 @@ local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local Library = { Version = "0.0.1", Windows = {} }
+local Library = { Version = "0.0.2", Windows = {} }
 local Util, Maid, Anim, Theme = {}, {}, {}, {}
 local Icons, Responsive, Input, Overlay = {}, {}, {}, {}
 local Base, Components, Window = {}, {}, {}
@@ -23,7 +15,6 @@ Base.__index = Base
 Components.__index = Components
 Window.__index = Window
 
----------------------------------------------------------------- Utility
 function Util.create(class, props)
 	local inst = Instance.new(class)
 	if inst:IsA("GuiObject") then
@@ -96,7 +87,6 @@ function Util.pad(parent, top, right, bottom, left)
 	})
 end
 
--- returns the label and a restyle function
 function Util.text(parent, text, opts)
 	opts = opts or {}
 	local label = Util.create("TextLabel", {
@@ -115,7 +105,6 @@ function Util.text(parent, text, opts)
 	return label, restyle
 end
 
--- every user callback runs isolated so one error cannot break the interface
 function Util.call(fn, ...)
 	if type(fn) ~= "function" then
 		return
@@ -157,6 +146,9 @@ end
 
 function Util.snap(value, min, max, step)
 	value = math.clamp(value, min, max)
+	if value >= max then
+		return max
+	end
 	if step and step > 0 then
 		value = min + math.floor((value - min) / step + 0.5) * step
 		value = math.floor(value * 10000 + 0.5) / 10000
@@ -178,7 +170,6 @@ function Util.matches(query, ...)
 	return false
 end
 
----------------------------------------------------------------- Cleanup
 function Maid.new()
 	return setmetatable({ items = {} }, Maid)
 end
@@ -204,7 +195,6 @@ function Maid:Clean()
 	end
 end
 
----------------------------------------------------------------- Animation
 Anim.Enabled = true
 Anim.Speed = 1
 Anim.active = setmetatable({}, { __mode = "k" })
@@ -264,7 +254,6 @@ function Anim.after(tween, fn)
 	end)
 end
 
----------------------------------------------------------------- Theme
 local function pickFont(name, fallback)
 	local ok, value = pcall(function()
 		return Enum.Font[name]
@@ -314,7 +303,6 @@ function Theme.watch(owner, fn)
 	fn(Theme.Current)
 end
 
--- binds properties to theme tokens; the returned function swaps tokens (state changes)
 function Theme.bind(inst, map)
 	local current = {}
 	for prop, token in pairs(map) do
@@ -360,15 +348,15 @@ function Theme.stroke(parent, token)
 end
 
 function Theme.refresh()
-	local snapshot = {}
-	for _, fn in pairs(Theme.binds) do
-		table.insert(snapshot, fn)
+	local ids = {}
+	for id in pairs(Theme.binds) do
+		table.insert(ids, id)
 	end
-	-- one failing control must not leave the rest of the interface half themed
-	for _, fn in ipairs(snapshot) do
-		local ok, err = pcall(fn, Theme.Current)
-		if not ok then
-			warn("[Graphite] theme update error: " .. tostring(err))
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local fn = Theme.binds[id]
+		if fn then
+			fn(Theme.Current)
 		end
 	end
 end
@@ -411,9 +399,6 @@ function Theme.update(changes)
 	Theme.refresh()
 end
 
----------------------------------------------------------------- Icons
--- Drawn from primitives on a 24x24 grid, so no uploaded assets are needed.
--- p = polyline, c = circle, r = rounded rect, d = dot, a = arc (degrees, clockwise from 3 o'clock)
 Icons.shapes = {
 	["home"] = { { "p", 3, 10, 12, 3, 21, 10 }, { "p", 5, 9, 5, 21, 19, 21, 19, 9 }, { "p", 9, 21, 9, 14, 15, 14, 15, 21 } },
 	["settings"] = { { "p", 3, 6, 10, 6 }, { "p", 16, 6, 21, 6 }, { "c", 13, 6, 3 }, { "p", 3, 17, 6, 17 }, { "p", 12, 17, 21, 17 }, { "c", 9, 17, 3 } },
@@ -484,7 +469,7 @@ local function resolveIcon(name)
 	if string.match(name, "^rbx") or string.match(name, "^http") then
 		return name
 	end
-	local shape = Icons.shapes[Icons.aliases[name] or name]
+	local shape = Icons.shapes[name] or Icons.shapes[Icons.aliases[name]]
 	if not shape then
 		if not Icons.warned[name] then
 			Icons.warned[name] = true
@@ -517,7 +502,7 @@ function Icons.make(parent, name, size, token, order)
 	local icon = { Token = token or "Icon" }
 	local painted = {}
 	local image = type(shape) == "string"
-	-- rotated frames escape ClipsDescendants, so diagonal glyphs are flattened in a CanvasGroup
+
 	local class = image and "ImageLabel" or (hasDiagonal(shape) and "CanvasGroup" or "Frame")
 	local holder = Util.create(class, {
 		Name = "Icon_" .. name,
@@ -612,7 +597,12 @@ function Icons.make(parent, name, size, token, order)
 	return icon
 end
 
----------------------------------------------------------------- Responsive layout
+local function centered(icon)
+	icon.Frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	icon.Frame.Position = UDim2.fromScale(0.5, 0.5)
+	return icon
+end
+
 function Responsive.touch()
 	return UserInputService.TouchEnabled and not UserInputService.MouseEnabled
 end
@@ -656,7 +646,6 @@ function Responsive.metrics(mode, compact)
 	return m
 end
 
----------------------------------------------------------------- Input (one set of global listeners)
 Input.users = 0
 Input.binds = {}
 Input.overlays = {}
@@ -767,11 +756,11 @@ function Input.stop()
 		end
 		Input.connections = nil
 		Input.capture = nil
+		Input.cancelCapture = nil
 		Input.endDrag()
 	end
 end
 
--- returns a function that removes the bind
 function Input.bind(bind)
 	table.insert(Input.binds, bind)
 	return function()
@@ -782,7 +771,6 @@ function Input.bind(bind)
 	end
 end
 
--- drag inside a control without also scrolling the page behind it
 function Input.dragArea(area, enabled, move, done)
 	area.InputBegan:Connect(function(input)
 		if not Util.isPointer(input) or not enabled() then
@@ -804,7 +792,6 @@ function Input.dragArea(area, enabled, move, done)
 	end)
 end
 
--- touch replacement for right click and hover
 function Input.longPress(target, onBegin, onHold)
 	target.InputBegan:Connect(function(input)
 		if input.UserInputType ~= Enum.UserInputType.Touch then
@@ -825,7 +812,6 @@ function Input.longPress(target, onBegin, onHold)
 	end)
 end
 
----------------------------------------------------------------- Overlays: modal layer, menus, tooltips
 local function popIn(target)
 	if Anim.on() then
 		local scale = Util.create("UIScale", { Scale = 0.95, Parent = target })
@@ -836,6 +822,9 @@ end
 
 function Overlay.push(window, options)
 	options = options or {}
+	if not next(window.overlays) then
+		window.z = 20
+	end
 	window.z = window.z + 10
 	local scrim = Util.button(window.layer, {
 		Name = "Overlay", Size = UDim2.fromScale(1, 1), ZIndex = window.z,
@@ -870,12 +859,13 @@ function Overlay.push(window, options)
 			overlay.close()
 		end
 	end)
-	table.insert(Input.overlays, overlay)
-	window.overlays[overlay] = true
+	if not window.destroyed then
+		table.insert(Input.overlays, overlay)
+		window.overlays[overlay] = true
+	end
 	return overlay
 end
 
--- a card is a button so that clicks on it never reach the scrim behind
 function Overlay.card(overlay, props)
 	props.Selectable = false
 	props.BackgroundTransparency = 0
@@ -921,7 +911,7 @@ function Overlay.tooltip(window, target, text, when)
 		token = token + 1
 		local mine = token
 		task.delay(0.4, function()
-			if token == mine and target.Parent then
+			if token == mine and target.Parent and window.visible then
 				show()
 			end
 		end)
@@ -975,7 +965,7 @@ function Overlay.menu(window, items, at)
 				button.BackgroundTransparency = 1
 			end)
 			button.Activated:Connect(function()
-				if not item.Disabled then
+				if not item.Disabled and not overlay.closed then
 					overlay.close()
 					Util.call(item.Callback)
 				end
@@ -985,7 +975,6 @@ function Overlay.menu(window, items, at)
 	return overlay
 end
 
----------------------------------------------------------------- Overlays: notifications and toasts
 local NOTICE_ICONS = { Info = "info", Success = "success", Warning = "warning", Error = "error", Custom = "bell" }
 
 local function textButton(parent, window, label, solid, order, fn)
@@ -1048,9 +1037,7 @@ function Overlay.notify(window, config)
 		local badge = Util.frame(row, { Size = UDim2.fromOffset(32, 32), BackgroundTransparency = 0, LayoutOrder = 1 })
 		Theme.bind(badge, { BackgroundColor3 = strong and "Accent" or "Hover" })
 		Theme.corner(badge, 0.75)
-		local icon = Icons.make(badge, record.icon, 18, strong and "AccentText" or "Text")
-		icon.Frame.AnchorPoint = Vector2.new(0.5, 0.5)
-		icon.Frame.Position = UDim2.fromScale(0.5, 0.5)
+		centered(Icons.make(badge, record.icon, 18, strong and "AccentText" or "Text"))
 		local column = Util.frame(row, { Size = UDim2.new(1, -76, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 })
 		Util.list(column, 2)
 		Util.text(column, record.title, { weight = "FontBold", size = 14, order = 1 })
@@ -1058,15 +1045,16 @@ function Overlay.notify(window, config)
 			Util.text(column, record.body, { color = "SubText", size = 13, order = 2 })
 		end
 		local close = Util.button(row, { Size = UDim2.fromOffset(24, 24), LayoutOrder = 3 })
-		local x = Icons.make(close, "x", 14, "SubText")
-		x.Frame.AnchorPoint = Vector2.new(0.5, 0.5)
-		x.Frame.Position = UDim2.fromScale(0.5, 0.5)
+		centered(Icons.make(close, "x", 14, "SubText"))
 		close.Activated:Connect(handle.Close)
 		if config.Actions then
 			local actions = Util.frame(body, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 })
 			Util.list(actions, 8, true, { Wraps = true })
 			for index, action in ipairs(config.Actions) do
 				textButton(actions, window, action.Name or "OK", index == 1, index, function()
+					if handle.closed then
+						return
+					end
 					handle.Close()
 					Util.call(action.Callback)
 				end)
@@ -1131,7 +1119,6 @@ function Overlay.toast(window, text, duration)
 	end)
 end
 
----------------------------------------------------------------- Overlays: dialogs
 function Overlay.dialog(window, config)
 	config = Util.check(config, "Dialog", {
 		Title = "string", Content = "string", Type = "string", Icon = "string", ConfirmText = "string",
@@ -1141,6 +1128,9 @@ function Overlay.dialog(window, config)
 	local done = false
 	local overlay
 	local function confirm()
+		if overlay.closed then
+			return
+		end
 		done = true
 		overlay.close()
 		Util.call(config.OnConfirm)
@@ -1214,18 +1204,21 @@ function Overlay.dialog(window, config)
 	}
 end
 
----------------------------------------------------------------- Overlays: command palette and notification center
 function Overlay.palette(window)
 	if window.palette then
 		return window.palette
 	end
 	local m, screen = window.metrics, window:Screen()
 	local entries, shown, rows, selected = window:Entries(), {}, {}, 1
-	local overlay
+	local height = math.floor(math.min(300, screen.Y * 0.5))
+	local overlay, list
 	local function highlight()
 		for index, row in ipairs(rows) do
 			row.paint(index == selected)
 		end
+		local top = (selected - 1) * (m.Row + 2)
+		local lowest = math.min(top, math.max(0, top + m.Row - height))
+		list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y, lowest, top))
 	end
 	overlay = Overlay.push(window, {
 		dim = true,
@@ -1243,7 +1236,6 @@ function Overlay.palette(window)
 		end,
 	})
 	window.palette = overlay
-	local height = math.floor(math.min(300, screen.Y * 0.5))
 	local card = Overlay.card(overlay, {
 		Name = "Palette", AnchorPoint = Vector2.new(0.5, 0),
 		Position = UDim2.new(0.5, 0, 0, math.max(10, math.floor(screen.Y * 0.12))),
@@ -1263,11 +1255,11 @@ function Overlay.palette(window)
 		TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 2, Parent = field,
 	})
 	Theme.bind(box, { TextColor3 = "Text", PlaceholderColor3 = "SubText", Font = "Font" })
-	local list = Util.scroller(card, { Size = UDim2.new(1, 0, 0, height), LayoutOrder = 2 })
+	list = Util.scroller(card, { Size = UDim2.new(1, 0, 0, height), LayoutOrder = 2 })
 	Util.list(list, 2)
 
 	local function run(entry)
-		if entry then
+		if entry and not overlay.closed then
 			overlay.close()
 			Util.call(entry.run)
 		end
@@ -1376,18 +1368,11 @@ function Overlay.history(window)
 	return overlay
 end
 
----------------------------------------------------------------- Component base
 local COMMON = {
 	Name = "string", Description = "string", Icon = "string", Visible = "boolean", Disabled = "boolean",
 	Callback = "function", LayoutOrder = "number", Tooltip = "string", ContextMenu = "table",
 }
 local AUTO_Y = Enum.AutomaticSize.Y
-
-local function centered(icon)
-	icon.Frame.AnchorPoint = Vector2.new(0.5, 0.5)
-	icon.Frame.Position = UDim2.fromScale(0.5, 0.5)
-	return icon
-end
 
 local function block(parent, order, props)
 	props = props or {}
@@ -1442,6 +1427,7 @@ function Base.new(container, kind, config, opts)
 		local head = make(stack, { Size = UDim2.new(1, 0, 0, m.Row), AutomaticSize = AUTO_Y, LayoutOrder = 2 })
 		self.head = head
 		local restyleHead = Theme.bind(head, { BackgroundColor3 = "Hover" })
+		self.restyleHead = restyleHead
 		Theme.corner(head, 0.75)
 		Util.pad(head, 5, 8)
 		Util.list(head, m.Gap, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
@@ -1529,7 +1515,7 @@ function Base.new(container, kind, config, opts)
 	end)
 	if config.Disabled then
 		task.defer(function()
-			if not self.dead then
+			if not self.dead and self.disabled then
 				self:SetDisabled(true)
 			end
 		end)
@@ -1597,7 +1583,7 @@ end
 function Base:SetDescription(text)
 	self.Description = tostring(text)
 	if not self.desc and self.column then
-		self.desc, self.restyleDesc = Util.text(self.column, "", { color = "SubText", order = 2, size = self.Window.metrics.Small })
+		self.desc, self.restyleDesc = Util.text(self.column, "", { color = self.descColor or "SubText", order = 2, size = self.Window.metrics.Small })
 		self.Window:Watch(self.desc, function(metrics)
 			self.desc.TextSize = metrics.Small
 		end)
@@ -1637,15 +1623,15 @@ function Base:SetDisabled(disabled)
 	end
 end
 
----------------------------------------------------------------- Controls: button, toggle, checkbox, radio
 function Components:CreateButton(config)
 	local item = Base.new(self, "Button", config, { clickable = true, control = 18, controlHeight = 18, spec = { Variant = "string" } })
 	local variant = item.config.Variant or "Default"
 	local primary = variant == "Primary"
 	local arrow = centered(Icons.make(item.control, "arrow-right", 16, primary and "AccentText" or "SubText"))
 	if primary then
-		local restyle = Theme.bind(item.head, { BackgroundColor3 = "Accent" })
+		local restyle = item.restyleHead
 		restyle({ BackgroundColor3 = "Accent" })
+		item.descColor = "AccentText"
 		item.head.BackgroundTransparency = 0
 		item.restyleTitle({ TextColor3 = "AccentText" })
 		if item.desc then
@@ -1808,7 +1794,6 @@ function Components:CreateRadio(config)
 	return item
 end
 
----------------------------------------------------------------- Controls: slider, stepper, progress
 local function makeBar(parent, height)
 	local track = Util.frame(parent, { Size = UDim2.new(1, 0, 0, height), BackgroundTransparency = 0 })
 	Theme.bind(track, { BackgroundColor3 = "Border" })
@@ -1820,11 +1805,10 @@ local function makeBar(parent, height)
 end
 
 local function readout(item)
-	local label = Util.text(item.control, "", {
+	return (Util.text(item.control, "", {
 		align = Enum.TextXAlignment.Right, color = "SubText", box = UDim2.fromScale(1, 1),
 		auto = Enum.AutomaticSize.None, wrap = false,
-	})
-	return label
+	}))
 end
 
 local function range(config, kind)
@@ -2058,7 +2042,6 @@ function Components:CreateProgressControl(config)
 	return item
 end
 
----------------------------------------------------------------- Controls: dropdown
 function Components:CreateDropdown(config)
 	local item = Base.new(self, "Dropdown", config, {
 		spec = { Options = "table", MultiSelect = "boolean", Searchable = "boolean", Placeholder = "string" },
@@ -2302,7 +2285,6 @@ function Components:CreateMultiDropdown(config)
 	return self:CreateDropdown(copy)
 end
 
----------------------------------------------------------------- Controls: keybind
 local function parseKey(value)
 	if value == nil or value == "None" then
 		return nil
@@ -2380,6 +2362,10 @@ function Components:CreateKeybind(config)
 				end
 			end
 		end
+		if bind.held then
+			bind.held = false
+			bind.up()
+		end
 		self.Key = key
 		bind.key = key
 		paint()
@@ -2399,14 +2385,14 @@ function Components:CreateKeybind(config)
 			bind.up()
 			return
 		end
-		if window.cancelCapture then
-			window.cancelCapture()
+		if Input.cancelCapture then
+			Input.cancelCapture()
 		end
 		label.Text = "Press a key"
 		restyleStroke({ Color = "Accent" })
-		window.cancelCapture = paint
+		Input.cancelCapture = paint
 		Input.capture = function(key)
-			window.cancelCapture = nil
+			Input.cancelCapture = nil
 			if key == Enum.KeyCode.Escape then
 				paint()
 			elseif key == Enum.KeyCode.Backspace then
@@ -2419,8 +2405,8 @@ function Components:CreateKeybind(config)
 	local unbind = Input.bind(bind)
 	item.maid:Add(function()
 		unbind()
-		if window.cancelCapture == paint then
-			window.cancelCapture = nil
+		if Input.cancelCapture == paint then
+			Input.cancelCapture = nil
 			Input.capture = nil
 		end
 	end)
@@ -2428,7 +2414,6 @@ function Components:CreateKeybind(config)
 	return item
 end
 
----------------------------------------------------------------- Controls: text entry
 local function makeField(window, parent, opts)
 	local m = window.metrics
 	local frame = Util.frame(parent, {
@@ -2454,6 +2439,12 @@ local function makeField(window, parent, opts)
 	return frame, box
 end
 
+local function lockWhenDisabled(item, box)
+	item.onDisabled = function(disabled)
+		box.TextEditable = not disabled
+	end
+end
+
 local TEXT_SPEC = {
 	Placeholder = "string", Default = "string", MaxLength = "number", ClearOnFocus = "boolean",
 	Validate = "function", Height = "number",
@@ -2474,7 +2465,6 @@ local function textEntry(container, kind, config, multiline)
 		box.Position = UDim2.fromOffset(0, 8)
 		box.Size = UDim2.new(1, 0, 1, -16)
 	end
-	item.Value = cfg.Default or ""
 	local problem
 	local function showProblem(message)
 		if message and not problem then
@@ -2494,6 +2484,8 @@ local function textEntry(container, kind, config, multiline)
 		end
 		return text
 	end
+	item.Value = limit(cfg.Default or "")
+	box.Text = item.Value
 	local function commit(text, enter, silent)
 		if cfg.Validate then
 			local ok, valid, message = pcall(cfg.Validate, text)
@@ -2533,9 +2525,7 @@ local function textEntry(container, kind, config, multiline)
 	function item:Get()
 		return self.Value
 	end
-	item.onDisabled = function(disabled)
-		box.TextEditable = not disabled
-	end
+	lockWhenDisabled(item, box)
 	item.box = box
 	return item
 end
@@ -2589,9 +2579,7 @@ function Components:CreateInput(config)
 		return box.Text
 	end
 	item.Submit = submit
-	item.onDisabled = function(disabled)
-		box.TextEditable = not disabled
-	end
+	lockWhenDisabled(item, box)
 	return item
 end
 
@@ -2647,9 +2635,7 @@ function Components:CreateNumberInput(config)
 			box.Text = Util.format(item.Value)
 		end
 	end)
-	item.onDisabled = function(disabled)
-		box.TextEditable = not disabled
-	end
+	lockWhenDisabled(item, box)
 	return item
 end
 
@@ -2666,16 +2652,16 @@ function Components:CreateSearchbox(config)
 	centered(Icons.make(clear, "x", 14, "SubText"))
 	clear.Visible = box.Text ~= ""
 	item.Value = box.Text
-	-- compare with the last reported text: signals may be deferred, so a "quiet" flag would not work
-	local token, last = 0, box.Text
+	local token, muted = 0, nil
 	box:GetPropertyChangedSignal("Text"):Connect(function()
 		item.Value = box.Text
 		clear.Visible = box.Text ~= ""
-		if box.Text == last then
+		token = token + 1
+		local skip = muted == box.Text
+		muted = nil
+		if skip then
 			return
 		end
-		last = box.Text
-		token = token + 1
 		if cfg.Debounce and cfg.Debounce > 0 then
 			local mine = token
 			task.delay(cfg.Debounce, function()
@@ -2694,19 +2680,14 @@ function Components:CreateSearchbox(config)
 	end)
 	function item:Set(text, silent)
 		text = tostring(text)
-		if silent then
-			last = text
-			token = token + 1
-		end
-		box.Text = text
+		muted = silent and text or nil
 		self.Value = text
+		box.Text = text
 	end
 	function item:Get()
 		return self.Value
 	end
-	item.onDisabled = function(disabled)
-		box.TextEditable = not disabled
-	end
+	lockWhenDisabled(item, box)
 	return item
 end
 
@@ -2786,14 +2767,11 @@ function Components:CreateEditor(config)
 		item:Commit()
 	end)
 	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(update)
-	item.onDisabled = function(disabled)
-		box.TextEditable = not disabled
-	end
+	lockWhenDisabled(item, box)
 	update()
 	return item
 end
 
----------------------------------------------------------------- Controls: color picker
 function Components:CreateColorPicker(config)
 	local item = Base.new(self, "ColorPicker", config, { clickable = true, control = 44, controlHeight = 22, spec = { Default = "Color3" } })
 	local window = item.Window
@@ -2825,7 +2803,7 @@ function Components:CreateColorPicker(config)
 	local function ratio(position, size, value)
 		return math.clamp((value - position) / math.max(1, size), 0, 1)
 	end
-	-- built on first open so that closed pickers stay cheap
+
 	local function build()
 		panel = block(item:Body(), 1, { Visible = false })
 		Util.list(panel, 10)
@@ -2875,7 +2853,7 @@ function Components:CreateColorPicker(config)
 		if typeof(color) ~= "Color3" then
 			error("[Graphite] ColorPicker:Set expects a Color3", 2)
 		end
-		-- equal colors are skipped so that dragging through grays does not lose the hue
+
 		if color == self.Value then
 			return
 		end
@@ -2918,7 +2896,6 @@ function Components:CreateColorPicker(config)
 	return item
 end
 
----------------------------------------------------------------- Display components
 local function textConfig(config, key)
 	if type(config) ~= "table" then
 		return { Name = config ~= nil and tostring(config) or nil }
@@ -3038,7 +3015,6 @@ function Components:CreateBadge(config)
 	return item
 end
 
--- status is carried by shape and text, so it reads without color
 local STATUS = {
 	Online = { fill = "Accent", stroke = "Accent", width = 1 },
 	Busy = { fill = "Accent", stroke = "SubText", width = 3 },
@@ -3178,14 +3154,14 @@ function Components:CreateEmptyState(config)
 end
 
 local function initials(name)
-	local result = ""
+	local letters = {}
 	for word in string.gmatch(name, "%S+") do
-		result = result .. string.upper(string.sub(word, 1, 1))
-		if #result >= 2 then
+		table.insert(letters, string.upper(string.match(word, utf8.charpattern) or ""))
+		if #letters == 2 then
 			break
 		end
 	end
-	return result
+	return table.concat(letters)
 end
 
 function Components:CreateAvatar(config)
@@ -3199,13 +3175,22 @@ function Components:CreateAvatar(config)
 	})
 	local image = Util.create("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Parent = circle })
 	Theme.round(image)
+	local request = 0
+	function item:SetName(name)
+		Base.SetName(self, name)
+		letters.Text = initials(self.Name)
+	end
 	function item:Set(source)
+		request = request + 1
+		local mine = request
+		letters.Visible = true
 		if type(source) == "number" then
+			image.Image = ""
 			task.spawn(function()
 				local ok, url = pcall(function()
 					return Players:GetUserThumbnailAsync(source, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
 				end)
-				if ok and not self.dead then
+				if ok and not self.dead and mine == request then
 					image.Image = url
 					letters.Visible = false
 				end
@@ -3256,7 +3241,6 @@ function Components:CreateNavigationMenu(config)
 	return item
 end
 
----------------------------------------------------------------- Data table (renders one page at a time)
 function Components:CreateDataTable(config)
 	local item = Base.new(self, "DataTable", config, { spec = { Columns = "table", Rows = "table", PageSize = "number" } })
 	local cfg, window, m = item.config, item.Window, item.Window.metrics
@@ -3285,6 +3269,16 @@ function Components:CreateDataTable(config)
 			})
 			Util.pad(cell, 0, 8)
 		end
+	end
+	local function precedes(x, y)
+		local nx, ny = tonumber(x), tonumber(y)
+		if nx and ny then
+			return nx < ny
+		end
+		if nx or ny then
+			return nx ~= nil
+		end
+		return string.lower(tostring(x)) < string.lower(tostring(y))
 	end
 	local headings = {}
 	local function render()
@@ -3315,7 +3309,7 @@ function Components:CreateDataTable(config)
 			table.insert(drawn, row)
 		end
 		if #order == 0 then
-			table.insert(drawn, (Util.text(rowsHolder, "No rows to show", { color = "SubText", align = Enum.TextXAlignment.Center })))
+			table.insert(drawn, Util.text(rowsHolder, "No rows to show", { color = "SubText", align = Enum.TextXAlignment.Center }))
 		end
 		status.Text = string.format("Page %d of %d, %d rows", page, pages, #order)
 		for index, heading in ipairs(headings) do
@@ -3334,17 +3328,13 @@ function Components:CreateDataTable(config)
 		if sortColumn then
 			table.sort(order, function(a, b)
 				local x, y = data[a][sortColumn], data[b][sortColumn]
-				local nx, ny = tonumber(x), tonumber(y)
-				if not (nx and ny) then
-					nx, ny = string.lower(tostring(x)), string.lower(tostring(y))
+				if precedes(x, y) then
+					return not descending
 				end
-				if nx == ny then
-					return a < b
+				if precedes(y, x) then
+					return descending
 				end
-				if descending then
-					return nx > ny
-				end
-				return nx < ny
+				return a < b
 			end)
 		end
 		render()
@@ -3400,7 +3390,6 @@ function Components:CreateDataTable(config)
 	return item
 end
 
----------------------------------------------------------------- Component container (columns)
 function Components:CreateContainer(config)
 	local item = Base.new(self, "Container", config, { noHead = true, noLine = true, spec = { Columns = "number" } })
 	local window = item.Window
@@ -3443,7 +3432,6 @@ function Components:CreateContainer(config)
 	return inner
 end
 
----------------------------------------------------------------- Color theme editor
 local THEME_KEYS = {
 	{ "Background", "Primary background" }, { "Secondary", "Secondary background" }, { "Component", "Component background" },
 	{ "Text", "Primary text" }, { "SubText", "Secondary text" }, { "Border", "Border" }, { "Accent", "Accent" },
@@ -3470,16 +3458,13 @@ function Components:CreateThemeEditor()
 		table.insert(made, item)
 		return item
 	end
-	local function themeNames()
-		local names = {}
-		for name in pairs(Theme.Themes) do
-			table.insert(names, name)
-		end
-		table.sort(names)
-		return names
+	local names = {}
+	for name in pairs(Theme.Themes) do
+		table.insert(names, name)
 	end
+	table.sort(names)
 	local base = keep(self:CreateDropdown({
-		Name = "Base theme", Options = themeNames(), Default = Theme.Themes[Theme.Name] and Theme.Name or nil,
+		Name = "Base theme", Options = names, Default = Theme.Themes[Theme.Name] and Theme.Name or nil,
 		Callback = function(name)
 			if name then
 				Theme.set(name)
@@ -3487,7 +3472,7 @@ function Components:CreateThemeEditor()
 		end,
 	}))
 	local pending, scheduled = {}, false
-	-- dragging a picker repaints the whole interface, so updates are coalesced
+
 	local function queue(key, value)
 		pending[key] = value
 		if scheduled then
@@ -3541,9 +3526,9 @@ function Components:CreateThemeEditor()
 		end
 		radius:Set(theme.Radius, true)
 		transparency:Set(theme.Transparency, true)
-		-- themes registered after the editor was built must appear in the list too
-		base:SetOptions(themeNames())
-		base:Set(Theme.Themes[Theme.Name] and Theme.Name or nil, true)
+		if Theme.Themes[Theme.Name] then
+			base:Set(Theme.Name, true)
+		end
 	end)
 	editor.Export = exportTheme
 	function editor:Destroy()
@@ -3554,7 +3539,6 @@ function Components:CreateThemeEditor()
 	return editor
 end
 
----------------------------------------------------------------- Searchable icon collection
 function Components:CreateIconGallery(config)
 	local item = Base.new(self, "IconGallery", config or { Name = "Icons" }, {})
 	local window = item.Window
@@ -3595,7 +3579,6 @@ function Components:CreateIconGallery(config)
 	return item
 end
 
----------------------------------------------------------------- Pages, sections, tabs
 local function createPage(window, name)
 	local frame = Util.scroller(window.pages, { Name = "Page_" .. name, Size = UDim2.fromScale(1, 1), Visible = false })
 	Util.pad(frame, 2, 10, 14, 10)
@@ -3699,7 +3682,7 @@ local function createSection(window, tab, sub, page, config)
 			open(instant)
 		end
 	end
-	-- search temporarily reveals collapsed content without changing the saved state
+
 	function section:forceOpen(state)
 		if state == self.forced then
 			return
@@ -3794,7 +3777,7 @@ function TabMethods:CreateSubTab(config)
 		config = { Name = config }
 	end
 	config = Util.check(config, "CreateSubTab", { Name = "string", Icon = "string" })
-	-- sections created before the first sub-tab move into an "Overview" page
+
 	if #self.subs == 0 and #self.page.sections > 0 then
 		local overview = addSub(self, { Name = "Overview" }, self.page)
 		for _, section in ipairs(self.page.sections) do
@@ -3842,7 +3825,7 @@ function Window:CreateTab(config)
 	local label, restyleLabel = Util.text(button, tab.Name, {
 		order = 2, box = UDim2.new(1, -(m.Icon + 10), 0, 0), wrap = false, weight = "FontMedium", size = m.Text,
 	})
-	-- the selected tab is inverted
+
 	tab.paint = function(active)
 		tab.selected = active
 		button.BackgroundTransparency = active and 0 or 1
@@ -3986,7 +3969,6 @@ function Window:Filter(query)
 	page.empty.Text = "No controls match “" .. query .. "”"
 end
 
--- jumps to a control: selects its page, expands its section, scrolls and outlines it
 function Window:Reveal(item)
 	local section = item.section
 	if not section or item.dead then
@@ -4012,7 +3994,6 @@ function Window:Reveal(item)
 	end)
 end
 
----------------------------------------------------------------- Window
 local WINDOW_SPEC = {
 	Title = "string", Subtitle = "string", Icon = "string", Width = "number", Height = "number",
 	MinSize = "Vector2", MaxSize = "Vector2", CornerRadius = "number", Transparency = "number",
@@ -4352,7 +4333,7 @@ function Window:BuildExtras(config)
 	Util.pad(open, 0, 16)
 	Util.list(open, 8, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 	Icons.make(open, config.Icon or "grid", 16, "AccentText", 1)
-	Util.text(open, self.title, { order = 2, auto = Enum.AutomaticSize.X, box = UDim2.fromScale(0, 1), wrap = false, color = "AccentText", weight = "FontBold" })
+	self.openLabel = Util.text(open, self.title, { order = 2, auto = Enum.AutomaticSize.X, box = UDim2.fromScale(0, 1), wrap = false, color = "AccentText", weight = "FontBold" })
 	open.Activated:Connect(function()
 		self:SetVisible(true)
 	end)
@@ -4377,7 +4358,9 @@ function Window:BuildExtras(config)
 	self:AddCommand({
 		Name = "Switch between dark and light", Icon = "moon",
 		Callback = function()
+			local radius, transparency = Theme.Current.Radius, Theme.Current.Transparency
 			Theme.set(Theme.Name == "Light" and "Dark" or "Light")
+			Theme.update({ Radius = radius, Transparency = transparency })
 		end,
 	})
 	self:AddCommand({
@@ -4400,7 +4383,6 @@ function Window:BuildExtras(config)
 	})
 end
 
----------------------------------------------------------------- Window geometry and state
 function Window:Clamp(position, size)
 	local screen = self:Screen()
 	return Vector2.new(
@@ -4444,6 +4426,8 @@ function Window:Geometry()
 	local position
 	if self.position and not self.maximized then
 		position = self:Clamp(self.position, size)
+	elseif self.maximized then
+		position = Vector2.new(margin, margin)
 	else
 		position = Vector2.new(math.floor((screen.X - size.X) / 2), math.floor((screen.Y - size.Y) / 2))
 	end
@@ -4545,7 +4529,7 @@ function Window:SetMinimized(minimized)
 	if minimized == self.minimized or self.destroyed then
 		return
 	end
-	-- keep the title bar where it is while the body folds away
+
 	self.position = Vector2.new(self.main.Position.X.Offset, self.main.Position.Y.Offset)
 	self.minimized = minimized
 	if not minimized then
@@ -4593,6 +4577,11 @@ function Window:SetVisible(visible)
 	if not visible then
 		self:CloseOverlays()
 		Input.endDrag()
+		for _, child in ipairs(self.layer:GetChildren()) do
+			if child.Name == "Tooltip" then
+				child:Destroy()
+			end
+		end
 	end
 	self.fadeToken = self.fadeToken + 1
 	local token = self.fadeToken
@@ -4612,7 +4601,7 @@ function Window:SetVisible(visible)
 		settle()
 		return
 	end
-	-- the window only lives inside a CanvasGroup while fading, which keeps text sharp the rest of the time
+
 	if not self.fader then
 		self.fader = Util.create("CanvasGroup", {
 			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), GroupTransparency = visible and 1 or 0, Parent = self.gui,
@@ -4630,6 +4619,7 @@ end
 
 function Window:SetTitle(title)
 	self.titleLabel.Text = tostring(title)
+	self.openLabel.Text = tostring(title)
 end
 
 function Window:SetSubtitle(subtitle)
@@ -4647,51 +4637,30 @@ function Window:SetUnread(count)
 end
 
 function Window:Notify(config)
-	if self.destroyed then
-		return { Close = function() end }
-	end
 	return Overlay.notify(self, config)
 end
 
 function Window:Toast(text, duration)
-	if self.destroyed then
-		return
-	end
 	Overlay.toast(self, text, duration)
 end
 
 function Window:Dialog(config)
-	if self.destroyed then
-		return
-	end
 	return Overlay.dialog(self, config)
 end
 
 function Window:Confirm(title, content, onConfirm, onCancel)
-	if self.destroyed then
-		return
-	end
 	return Overlay.dialog(self, { Title = title, Content = content, OnConfirm = onConfirm, OnCancel = onCancel })
 end
 
 function Window:ContextMenu(items, position)
-	if self.destroyed then
-		return
-	end
 	return Overlay.menu(self, items, position)
 end
 
 function Window:OpenPalette()
-	if self.destroyed then
-		return
-	end
 	return Overlay.palette(self)
 end
 
 function Window:OpenNotifications()
-	if self.destroyed then
-		return
-	end
 	return Overlay.history(self)
 end
 
@@ -4840,7 +4809,6 @@ function Window:Destroy()
 	end
 end
 
----------------------------------------------------------------- Public API
 Library.Icons = { Register = Icons.Register, Search = Icons.Search }
 
 function Library:CreateWindow(config)
@@ -4932,7 +4900,6 @@ function Library:Destroy()
 	end
 end
 
--- internals exposed for testing and advanced extension
 Library._internal = { Input = Input, Theme = Theme, Anim = Anim, Icons = Icons }
 
 return Library
