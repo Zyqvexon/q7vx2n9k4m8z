@@ -6,7 +6,7 @@ local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local Library = { Version = "0.0.2", Windows = {} }
+local Library = { Version = "0.0.4", Windows = {} }
 local Util, Maid, Anim, Theme = {}, {}, {}, {}
 local Icons, Responsive, Input, Overlay = {}, {}, {}, {}
 local Base, Components, Window = {}, {}, {}
@@ -266,7 +266,7 @@ end
 
 local function palette(colors)
 	local theme = {
-		Radius = 8,
+		Radius = 10,
 		Transparency = 0,
 		Font = pickFont("BuilderSans", "Gotham"),
 		FontMedium = pickFont("BuilderSansMedium", "GothamMedium"),
@@ -280,11 +280,11 @@ end
 
 Theme.Themes = {
 	Dark = palette({
-		Background = 12, Secondary = 18, Component = 24, Hover = 38, Border = 48,
+		Background = 14, Secondary = 20, Component = 26, Hover = 40, Border = 46,
 		Text = 244, SubText = 152, Accent = 255, AccentText = 12, Icon = 214, Disabled = 12,
 	}),
 	Light = palette({
-		Background = 255, Secondary = 244, Component = 250, Hover = 234, Border = 218,
+		Background = 242, Secondary = 236, Component = 255, Hover = 230, Border = 220,
 		Text = 17, SubText = 98, Accent = 17, AccentText = 255, Icon = 45, Disabled = 255,
 	}),
 }
@@ -629,13 +629,13 @@ function Responsive.metrics(mode, compact)
 	local m = {
 		Mode = mode,
 		Touch = touch,
-		Row = touch and 50 or 42,
-		Gap = touch and 10 or 8,
-		Text = touch and 15 or 14,
-		Small = touch and 13 or 12,
-		Icon = touch and 18 or 16,
-		Title = touch and 52 or 48,
-		Control = touch and 36 or 30,
+		Row = 40,
+		Gap = 8,
+		Text = 14,
+		Small = 12,
+		Icon = 16,
+		Title = touch and 44 or 48,
+		Control = touch and 32 or 30,
 	}
 	if compact then
 		m.Row = m.Row - 8
@@ -830,9 +830,6 @@ function Overlay.push(window, options)
 		Name = "Overlay", Size = UDim2.fromScale(1, 1), ZIndex = window.z,
 		BackgroundColor3 = Color3.new(0, 0, 0), Selectable = false,
 	})
-	if options.dim then
-		Anim.play(scrim, { BackgroundTransparency = 0.45 }, 0.2)
-	end
 	local overlay = { frame = scrim, key = options.key, locked = options.dismissable == false }
 	function overlay.close()
 		if overlay.closed then
@@ -871,8 +868,9 @@ function Overlay.card(overlay, props)
 	props.BackgroundTransparency = 0
 	local card = Util.button(overlay.frame, props)
 	Theme.bind(card, { BackgroundColor3 = "Component" })
-	Theme.corner(card, 1.25)
-	Theme.stroke(card)
+	Theme.corner(card, 1.4)
+	local edge = Theme.stroke(card, "SubText")
+	edge.Transparency = 0.5
 	overlay.scale = popIn(card)
 	return card
 end
@@ -1136,7 +1134,6 @@ function Overlay.dialog(window, config)
 		Util.call(config.OnConfirm)
 	end
 	overlay = Overlay.push(window, {
-		dim = true,
 		dismissable = config.Dismissable,
 		onClose = function()
 			if not done then
@@ -1167,6 +1164,7 @@ function Overlay.dialog(window, config)
 	local body = Util.scroller(card, { Size = UDim2.new(1, 0, 0, 20), LayoutOrder = 2, AutomaticCanvasSize = Enum.AutomaticSize.None })
 	local inner = Util.frame(body, { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
 	Util.list(inner, 8)
+	Util.pad(inner, 1, 1)
 	if config.Content then
 		Util.text(inner, config.Content, { color = "SubText", order = 0 })
 	end
@@ -1214,14 +1212,13 @@ function Overlay.palette(window)
 	local overlay, list
 	local function highlight()
 		for index, row in ipairs(rows) do
-			row.paint(index == selected)
+			row.paint(index == selected and not Responsive.touch())
 		end
 		local top = (selected - 1) * (m.Row + 2)
 		local lowest = math.min(top, math.max(0, top + m.Row - height))
 		list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y, lowest, top))
 	end
 	overlay = Overlay.push(window, {
-		dim = true,
 		onClose = function()
 			window.palette = nil
 		end,
@@ -1239,7 +1236,7 @@ function Overlay.palette(window)
 	local card = Overlay.card(overlay, {
 		Name = "Palette", AnchorPoint = Vector2.new(0.5, 0),
 		Position = UDim2.new(0.5, 0, 0, math.max(10, math.floor(screen.Y * 0.12))),
-		Size = UDim2.fromOffset(math.min(460, screen.X - 24), height + m.Control + 28),
+		Size = UDim2.fromOffset(math.min(460, screen.X - 24), 0), AutomaticSize = Enum.AutomaticSize.Y,
 	})
 	Util.pad(card, 10, 10)
 	Util.list(card, 8)
@@ -1302,6 +1299,7 @@ function Overlay.palette(window)
 				end)
 			end
 		end
+		list.Size = UDim2.new(1, 0, 0, math.min(height, math.max(1, #shown) * (m.Row + 2)))
 		highlight()
 	end
 	box:GetPropertyChangedSignal("Text"):Connect(function()
@@ -1324,7 +1322,7 @@ function Overlay.palette(window)
 end
 
 function Overlay.history(window)
-	local overlay = Overlay.push(window, { dim = true })
+	local overlay = Overlay.push(window, {})
 	local screen = window:Screen()
 	local panel = Overlay.card(overlay, {
 		Name = "NotificationCenter", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8),
@@ -1414,11 +1412,14 @@ function Base.new(container, kind, config, opts)
 	})
 	local stack = block(row, 0)
 	Util.list(stack, 0)
-	Util.pad(stack, 0, 4)
+	Util.pad(stack, 4, 4)
 	self.row, self.stack = row, stack
-	if not opts.noLine then
-		local line = Util.frame(stack, { Size = UDim2.new(1, 0, 0, 1), BackgroundTransparency = 0, LayoutOrder = 1 })
-		Theme.bind(line, { BackgroundColor3 = "Border" })
+	if not (opts.noLine or opts.bare) then
+		stack.BackgroundTransparency = 0
+		Theme.bind(stack, { BackgroundColor3 = "Component" })
+		Theme.corner(stack)
+		local _, restyleEdge = Theme.stroke(stack)
+		self.restyleEdge = restyleEdge
 	end
 
 	if not opts.noHead then
@@ -1458,6 +1459,9 @@ function Base.new(container, kind, config, opts)
 			head.SelectionImageObject = window.focusRing
 			self.paintHead = function(state)
 				restyleHead({ BackgroundColor3 = state == "press" and "Border" or "Hover" })
+				if self.restyleEdge then
+					self.restyleEdge({ Color = state == "rest" and "Border" or "SubText" }, 0.12)
+				end
 				Anim.play(head, { BackgroundTransparency = state == "rest" and 1 or 0 }, 0.12)
 			end
 			head.MouseEnter:Connect(function()
@@ -1608,6 +1612,7 @@ function Base:SetDisabled(disabled)
 	if self.disabled and not self.blocker then
 		local blocker = Util.button(self.row, { Name = "Blocker", ZIndex = 20, BackgroundTransparency = 0.45, Selectable = false })
 		Theme.bind(blocker, { BackgroundColor3 = "Disabled" })
+		Theme.corner(blocker)
 		local function fit()
 			blocker.Size = UDim2.new(1, 0, 0, self.stack.AbsoluteSize.Y)
 		end
@@ -2925,7 +2930,7 @@ function Components:CreateLabel(config)
 end
 
 function Components:CreateHeading(config)
-	local item = Base.new(self, "Heading", textConfig(config, "Text"), { spec = { Text = "string" }, titleSize = 19 })
+	local item = Base.new(self, "Heading", textConfig(config, "Text"), { spec = { Text = "string" }, titleSize = 19, bare = true })
 	item.restyleTitle({ Font = "FontBold" })
 	return textMethods(item)
 end
@@ -2944,7 +2949,7 @@ function Components:CreateParagraph(config)
 end
 
 function Components:CreateDescription(config)
-	local item = Base.new(self, "Description", textConfig(config, "Text"), { spec = { Text = "string" }, titleSize = self.window.metrics.Small })
+	local item = Base.new(self, "Description", textConfig(config, "Text"), { spec = { Text = "string" }, titleSize = self.window.metrics.Small, bare = true })
 	item.restyleTitle({ TextColor3 = "SubText", Font = "Font" })
 	return textMethods(item)
 end
@@ -2969,7 +2974,7 @@ function Components:CreateSeparator(config)
 			Text = text, TextSize = 12, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18),
 			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = holder,
 		})
-		Theme.bind(label, { BackgroundColor3 = "Component", TextColor3 = "SubText", Font = "FontMedium" })
+		Theme.bind(label, { BackgroundColor3 = "Background", TextColor3 = "SubText", Font = "FontMedium" })
 		Util.pad(label, 0, 10)
 	end
 	return item
@@ -3395,7 +3400,7 @@ function Components:CreateContainer(config)
 	local window = item.Window
 	local wanted = math.clamp(math.floor(item.config.Columns or 2), 1, 4)
 	local holder = block(item.stack, 2)
-	Util.list(holder, 0, true)
+	Util.list(holder, 6, true)
 	local inner = Components.container(window, holder)
 	inner.section, inner.handle = item.section, item
 	item.children = inner
@@ -3410,8 +3415,8 @@ function Components:CreateContainer(config)
 		local old = columns
 		columns = {}
 		for index = 1, count do
-			columns[index] = block(holder, index, { Size = UDim2.new(1 / count, 0, 0, 0) })
-			Util.list(columns[index], 0)
+			columns[index] = block(holder, index, { Size = UDim2.new(1 / count, -math.ceil(6 * (count - 1) / count), 0, 0) })
+			Util.list(columns[index], 6)
 		end
 		for index, child in ipairs(inner.items) do
 			child.row.Parent = columns[(index - 1) % count + 1]
@@ -3597,16 +3602,13 @@ local function createSection(window, tab, sub, page, config)
 	local m = window.metrics
 	local frame = Util.frame(page.frame, {
 		Name = "Section", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-		BackgroundTransparency = 0, LayoutOrder = page.count,
+		LayoutOrder = page.count,
 	})
-	Theme.bind(frame, { BackgroundColor3 = "Component" })
-	Theme.corner(frame, 1.25)
-	Theme.stroke(frame)
-	Util.list(frame, 0)
+	Util.list(frame, 2)
 	local wrap = Util.frame(frame, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, ClipsDescendants = true, LayoutOrder = 2 })
 	local body = block(wrap, 1)
-	Util.list(body, 0)
-	Util.pad(body, 0, 0, 4, 0)
+	Util.list(body, 6)
+	Util.pad(body, 1, 1, 1, 1)
 
 	local section = Components.container(window, body)
 	section.section = section
@@ -3616,14 +3618,14 @@ local function createSection(window, tab, sub, page, config)
 	local chevronDown, chevronUp, title
 	if config.Name then
 		local collapsible = config.Collapsible == true or config.Collapsed == true
-		local header = Util.button(frame, { Size = UDim2.new(1, 0, 0, m.Row - 2), LayoutOrder = 1, Active = collapsible })
-		Util.pad(header, 0, 12)
+		local header = Util.button(frame, { Size = UDim2.new(1, 0, 0, m.Control), LayoutOrder = 1, Active = collapsible })
+		Util.pad(header, 0, 6)
 		Util.list(header, 8, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 		if config.Icon then
 			Icons.make(header, config.Icon, m.Icon, "Icon", 1)
 		end
 		local used = (config.Icon and m.Icon + 8 or 0) + (collapsible and 24 or 0)
-		title = Util.text(header, config.Name, { order = 2, box = UDim2.new(1, -used, 0, 0), weight = "FontBold", wrap = false, size = m.Text })
+		title = Util.text(header, config.Name, { order = 2, box = UDim2.new(1, -used, 0, 0), weight = "FontBold", wrap = false, size = m.Small, color = "SubText" })
 		if collapsible then
 			header.SelectionImageObject = window.focusRing
 			chevronDown = Icons.make(header, "chevron-down", 16, "SubText", 3)
@@ -3978,7 +3980,7 @@ function Window:Reveal(item)
 	self:SetMinimized(false)
 	self:Select(section.tab, section.sub)
 	section:SetCollapsed(false, true)
-	local target = item.head or item.stack
+	local target = item.head or item.row
 	task.defer(function()
 		if item.dead or self.destroyed then
 			return
@@ -4061,7 +4063,7 @@ function Window.new(config)
 		title = title, z = 20, overlays = {}, history = {}, unread = 0, live = 0, noteOrder = 0, queue = {},
 		items = {}, tabs = {}, tabCount = 0, watchers = {}, watchId = 0, maid = Maid.new(), commands = {},
 		compact = config.Compact == true, query = "", fadeToken = 0, labelsShown = true,
-		width = config.Width or 680, height = config.Height or 460,
+		width = config.Width, height = config.Height,
 		minSize = config.MinSize or Vector2.new(460, 300), maxSize = config.MaxSize or Vector2.new(1100, 760),
 		sidebarWidth = config.SidebarWidth or 172, confirmClose = config.ConfirmClose ~= false,
 		visible = true, minimized = false, maximized = false, drawerOpen = false,
@@ -4102,6 +4104,9 @@ function Window.new(config)
 	end)
 	gui.Parent = parent
 	self.gui = gui
+	local view = self:Screen()
+	self.width = self.width or math.clamp(math.floor(view.X * 0.45), 640, 780)
+	self.height = self.height or math.clamp(math.floor(view.Y * 0.6), 420, 540)
 	self.metrics = Responsive.metrics(Responsive.mode(self:Screen(), Responsive.touch()), self.compact)
 	self.appliedCompact = self.compact
 	local m = self.metrics
@@ -4116,7 +4121,7 @@ function Window.new(config)
 	self.stack = Util.frame(self.layer, {
 		Name = "Notifications", AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -12, 1, -12), ZIndex = 700,
 	})
-	Util.list(self.stack, 8, false, { VerticalAlignment = Enum.VerticalAlignment.Bottom })
+	self.stackLayout = Util.list(self.stack, 8, false, { VerticalAlignment = Enum.VerticalAlignment.Bottom })
 
 	local main = Util.frame(gui, { Name = "Window", BackgroundTransparency = 0, ClipsDescendants = true, Active = true, ZIndex = 1 })
 	self.main = main
@@ -4232,12 +4237,13 @@ function Window:BuildBody()
 	local sidebar = Util.frame(body, { Name = "Sidebar", ZIndex = 6 })
 	self.sidebar = sidebar
 	Theme.bind(sidebar, { BackgroundColor3 = "Secondary" })
+	Theme.corner(sidebar)
 	self.sidebarList = Util.scroller(sidebar, { Size = UDim2.fromScale(1, 1), ScrollBarThickness = 0 })
-	Util.pad(self.sidebarList, 8, 8)
+	Util.pad(self.sidebarList, 6, 6)
 	Util.list(self.sidebarList, 4)
 	self.divider = Util.frame(body, { Size = UDim2.new(0, 1, 1, 0), BackgroundTransparency = 0, ZIndex = 7 })
 	Theme.bind(self.divider, { BackgroundColor3 = "Border" })
-	self.scrim = Util.button(body, { Size = UDim2.fromScale(1, 1), ZIndex = 5, Visible = false, BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 0.45, Selectable = false })
+	self.scrim = Util.button(body, { Size = UDim2.fromScale(1, 1), ZIndex = 5, Visible = false, BackgroundColor3 = Color3.new(0, 0, 0), Selectable = false })
 	self.scrim.Activated:Connect(function()
 		self.drawerOpen = false
 		self:LayoutSidebar()
@@ -4334,8 +4340,29 @@ function Window:BuildExtras(config)
 	Util.list(open, 8, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 	Icons.make(open, config.Icon or "grid", 16, "AccentText", 1)
 	self.openLabel = Util.text(open, self.title, { order = 2, auto = Enum.AutomaticSize.X, box = UDim2.fromScale(0, 1), wrap = false, color = "AccentText", weight = "FontBold" })
+	local dragged = false
+	open.InputBegan:Connect(function(input)
+		if not Util.isPointer(input) then
+			return
+		end
+		dragged = false
+		local start, origin = input.Position, open.Position
+		Input.beginDrag(input, function(position)
+			local delta = position - start
+			dragged = dragged or delta.X * delta.X + delta.Y * delta.Y > 36
+			if dragged then
+				local screen = self:Screen()
+				local half = math.max(0, screen.X / 2 - 60)
+				open.Position = UDim2.new(0.5, math.clamp(origin.X.Offset + delta.X, -half, half),
+					0, math.clamp(origin.Y.Offset + delta.Y, 0, math.max(0, screen.Y - 40)))
+			end
+		end)
+	end)
 	open.Activated:Connect(function()
-		self:SetVisible(true)
+		if not dragged then
+			self:SetVisible(true)
+		end
+		dragged = false
 	end)
 
 	if self.toggleKey then
@@ -4411,7 +4438,9 @@ function Window:Geometry()
 	if self.maximized then
 		width, height = roomX, roomY
 	elseif mode == "Phone" then
-		width, height = math.min(roomX, 640), roomY
+		local wide = screen.X > screen.Y
+		width = math.min(roomX, 600, wide and math.max(480, screen.X * 0.7) or 420)
+		height = math.min(roomY, screen.Y * (wide and 0.9 or 0.72))
 	else
 		width = math.min(math.clamp(self.width, self.minSize.X, self.maxSize.X), roomX)
 		height = math.min(math.clamp(self.height, self.minSize.Y, self.maxSize.Y), roomY)
@@ -4450,7 +4479,11 @@ function Window:Apply(animate)
 	self:LayoutSidebar()
 	self:LayoutTitle()
 	local screen = self:Screen()
-	self.stack.Size = UDim2.new(0, math.min(310, screen.X - 24), 1, -24)
+	local touch = self.metrics.Touch
+	self.stack.Size = UDim2.new(0, math.min(touch and 270 or 310, screen.X - 24), 1, -24)
+	self.stack.AnchorPoint = Vector2.new(1, touch and 0 or 1)
+	self.stack.Position = UDim2.new(1, -12, touch and 0 or 1, touch and 12 or -12)
+	self.stackLayout.VerticalAlignment = touch and Enum.VerticalAlignment.Top or Enum.VerticalAlignment.Bottom
 	self.grip.Visible = self.resizable and self.metrics.Mode ~= "Phone" and not self.minimized and not self.maximized
 	return tween
 end
@@ -4486,20 +4519,21 @@ function Window:LayoutSidebar()
 		return
 	end
 	local m, width = self.metrics, self.size.X
-	local phone = m.Mode == "Phone"
+	local drawer = width < 480
 	local collapsed = self:IsSidebarCollapsed()
 	local rail = m.Control + 18
-	local sidebarWidth = phone and math.min(220, width - 56) or (collapsed and rail or self.sidebarWidth)
-	local offset = phone and 0 or sidebarWidth
-	self.sidebar.Size = UDim2.new(0, sidebarWidth, 1, 0)
-	self.sidebar.Visible = not phone or self.drawerOpen
-	self.sidebar.BackgroundTransparency = phone and 0 or 1
-	self.scrim.Visible = phone and self.drawerOpen
+	local sidebarWidth = drawer and math.min(220, width - 56) or (collapsed and rail + 6 or math.min(self.sidebarWidth, math.floor(width * 0.28)))
+	local offset = drawer and 0 or sidebarWidth
+	self.sidebar.Position = UDim2.fromOffset(6, 6)
+	self.sidebar.Size = UDim2.new(0, sidebarWidth - 6, 1, -12)
+	self.sidebar.Visible = not drawer or self.drawerOpen
+	self.sidebar.BackgroundTransparency = 0
+	self.scrim.Visible = drawer and self.drawerOpen
 	self.divider.Position = UDim2.fromOffset(sidebarWidth, 0)
-	self.divider.Visible = self.sidebar.Visible
+	self.divider.Visible = false
 	self.content.Position = UDim2.fromOffset(offset, 0)
 	self.content.Size = UDim2.new(1, -offset, 1, 0)
-	self.labelsShown = phone or not collapsed
+	self.labelsShown = drawer or not collapsed
 	for _, tab in ipairs(self.tabs) do
 		tab.setLabels(self.labelsShown)
 	end
@@ -4516,7 +4550,7 @@ function Window:LayoutSidebar()
 end
 
 function Window:ToggleSidebar()
-	if self.metrics.Mode == "Phone" then
+	if self.size.X < 480 then
 		self.drawerOpen = not self.drawerOpen
 	else
 		self.collapsed = not self:IsSidebarCollapsed()
@@ -4606,8 +4640,12 @@ function Window:SetVisible(visible)
 		self.fader = Util.create("CanvasGroup", {
 			BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), GroupTransparency = visible and 1 or 0, Parent = self.gui,
 		})
+		self.fader.AnchorPoint = Vector2.new(0.5, 0.5)
+		self.fader.Position = UDim2.fromScale(0.5, 0.5)
+		self.zoom = Util.create("UIScale", { Scale = visible and 0.96 or 1, Parent = self.fader })
 		main.Parent = self.fader
 	end
+	Anim.play(self.zoom, { Scale = visible and 1 or 0.96 }, 0.2)
 	main.Visible = true
 	Anim.after(Anim.play(self.fader, { GroupTransparency = visible and 0 or 1 }, 0.2), settle)
 end
