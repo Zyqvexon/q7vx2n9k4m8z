@@ -622,7 +622,6 @@ local function setupEquipment()
 
     buildPotionOptions()
 
-    local uiOk, uiError = pcall(function()
         local tab = Window:CreateTab({name = "Equipment"})
 
         tab:CreateToggle({
@@ -659,8 +658,6 @@ local function setupEquipment()
                 end
             end
         })
-    end)
-
     local function cleanup()
         State.Alive = false
         State.AutoEquipBestTraits = false
@@ -673,12 +670,6 @@ local function setupEquipment()
     end
 
     Env.FightChickensEquipmentCleanup = cleanup
-
-    if not uiOk then
-        cleanup()
-        warn("[Equipment] UI setup failed:", uiError)
-        return
-    end
 
     connectChanged("Equipped", watchMelee)
     connectChanged("EquippedTraits", watchTraits)
@@ -708,10 +699,7 @@ local function setupEquipment()
     print("[Equipment] Ready")
 end
 
-local EquipmentOk, EquipmentError = xpcall(setupEquipment, debug.traceback)
-if not EquipmentOk then
-    warn("[GODS] Equipment setup failed:", EquipmentError)
-end
+setupEquipment()
 
 local function setupQuest()
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -820,7 +808,6 @@ local function setupQuest()
         end)
     end
 
-    local uiOk, uiError = pcall(function()
         local tab = Window:CreateTab({name = "Auto Quest"})
 
         tab:CreateSlider({
@@ -847,14 +834,6 @@ local function setupQuest()
                 end
             end
         })
-    end)
-
-    if not uiOk then
-        stop()
-        warn("[Auto Quest] UI setup failed:", uiError)
-        return
-    end
-
     local function cleanup()
         stop()
 
@@ -869,10 +848,7 @@ local function setupQuest()
     notify("Ready", "Enable Auto Claim Quest to claim completed quests automatically.", 5)
 end
 
-local QuestOk, QuestError = xpcall(setupQuest, debug.traceback)
-if not QuestOk then
-    warn("[GODS] Quest setup failed:", QuestError)
-end
+setupQuest()
 
 local function setupUpgrade()
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1246,10 +1222,7 @@ local function setupUpgrade()
     notify("Ready", string.format("Found %d Coin and Skill Point upgrades.", #UpgradeList), 5)
 end
 
-local UpgradeOk, UpgradeError = xpcall(setupUpgrade, debug.traceback)
-if not UpgradeOk then
-    warn("[GODS] Upgrade setup failed:", UpgradeError)
-end
+setupUpgrade()
 
 local function setupFarming()
     local Players = game:GetService("Players")
@@ -2700,10 +2673,7 @@ local function setupFarming()
     notify("Ready", "Choose a farming area, then enable Auto Farm.", 5)
 end
 
-local FarmingOk, FarmingError = xpcall(setupFarming, debug.traceback)
-if not FarmingOk then
-    warn("[GODS] Farming setup failed:", FarmingError)
-end
+setupFarming()
 
 local function setupRewards()
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -3253,7 +3223,6 @@ local function setupRewards()
     buildAreaOptions()
     buildIndexVariants()
 
-    local uiOk, uiError = pcall(function()
         local tab = Window:CreateTab({name = "Rewards & Teleport"})
 
         tab:CreateToggle({
@@ -3316,14 +3285,6 @@ local function setupRewards()
             name = "Teleport to Selected Area",
             callback = teleportToSelectedArea
         })
-    end)
-
-    if not uiOk then
-        State.Alive = false
-        warn("[Rewards] UI setup failed:", uiError)
-        return
-    end
-
     local function cleanup()
         State.Alive = false
         for key in pairs(State.Generations) do
@@ -3348,10 +3309,7 @@ local function setupRewards()
     notify("Ready", "Enable the reward controls or select an area to teleport.", 4)
 end
 
-local RewardsOk, RewardsError = xpcall(setupRewards, debug.traceback)
-if not RewardsOk then
-    warn("[GODS] Rewards setup failed:", RewardsError)
-end
+setupRewards()
 
 print("[GODS] [GODS👑] Fight Chickens!!! loaded by Ovei")
 if not MainClosed then
