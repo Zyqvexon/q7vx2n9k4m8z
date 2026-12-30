@@ -118,6 +118,14 @@ if not windowOk or not createdWindow then
 end
 MainWindow = createdWindow
 
+local MainTabs = {
+    Equipment = MainWindow:CreateTab({name = "Equipment"}),
+    Quest = MainWindow:CreateTab({name = "Auto Quest"}),
+    Upgrade = MainWindow:CreateTab({name = "Auto Upgrade"}),
+    Farming = MainWindow:CreateTab({name = "Farming"}),
+    Rewards = MainWindow:CreateTab({name = "Rewards & Teleport"})
+}
+
 local function setupEquipment()
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local Env = (type(getgenv) == "function" and getgenv()) or _G
@@ -622,7 +630,7 @@ local function setupEquipment()
 
     buildPotionOptions()
 
-        local tab = Window:CreateTab({name = "Equipment"})
+        local tab = MainTabs.Equipment
 
         tab:CreateToggle({
             name = "Auto Equip Best Traits",
@@ -808,7 +816,7 @@ local function setupQuest()
         end)
     end
 
-        local tab = Window:CreateTab({name = "Auto Quest"})
+        local tab = MainTabs.Quest
 
         tab:CreateSlider({
             name = "Quest Check Interval",
@@ -1184,7 +1192,7 @@ local function setupUpgrade()
         end)
     end
 
-    local Tab = Window:CreateTab({name = "Auto Upgrade"})
+    local Tab = MainTabs.Upgrade
 
     Tab:CreateSlider({
         name = "Upgrade Interval",
@@ -2425,7 +2433,7 @@ local function setupFarming()
     end
     Env.FightChickensEnemyKilledConnection = connectEnemyKilledSignal()
 
-    local FarmingTab = Window:CreateTab({name = "Farming"})
+    local FarmingTab = MainTabs.Farming
 
     FarmingTab:CreateSection({name = "Farming Setup"})
     FarmingTab:CreateDropdown({
@@ -3223,7 +3231,7 @@ local function setupRewards()
     buildAreaOptions()
     buildIndexVariants()
 
-        local tab = Window:CreateTab({name = "Rewards & Teleport"})
+        local tab = MainTabs.Rewards
 
         tab:CreateToggle({
             name = "Auto Daily Wheel Spin",
