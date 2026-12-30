@@ -6,7 +6,7 @@ local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local Library = { Version = "0.0.4", Windows = {} }
+local Library = { Version = "0.0.5", Windows = {} }
 local Util, Maid, Anim, Theme = {}, {}, {}, {}
 local Icons, Responsive, Input, Overlay = {}, {}, {}, {}
 local Base, Components, Window = {}, {}, {}
@@ -629,7 +629,7 @@ function Responsive.metrics(mode, compact)
 	local m = {
 		Mode = mode,
 		Touch = touch,
-		Row = 40,
+		Row = 36,
 		Gap = 8,
 		Text = 14,
 		Small = 12,
@@ -815,7 +815,7 @@ end
 local function popIn(target)
 	if Anim.on() then
 		local scale = Util.create("UIScale", { Scale = 0.95, Parent = target })
-		Anim.play(scale, { Scale = 1 }, 0.22)
+		Anim.play(scale, { Scale = 1 }, 0.25, Enum.EasingStyle.Back)
 		return scale
 	end
 end
@@ -1019,28 +1019,26 @@ function Overlay.notify(window, config)
 		window.noteOrder = window.noteOrder + 1
 		handle.shown = true
 		wrap = Util.frame(window.stack, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = window.noteOrder })
-		card = Util.create("CanvasGroup", {
-			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-			Position = UDim2.fromOffset(48, 0), GroupTransparency = 1, Parent = wrap,
-		})
+		card = Util.frame(wrap, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 0 })
+		local pop = Util.create("UIScale", { Scale = 0.8, Parent = card })
 		Theme.bind(card, { BackgroundColor3 = "Component" })
 		Theme.corner(card)
 		Theme.stroke(card)
 		local body = Util.frame(card, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y })
-		Util.pad(body, 12, 12)
-		Util.list(body, 10)
+		Util.pad(body, 9, 10)
+		Util.list(body, 7)
 		local row = Util.frame(body, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1 })
-		Util.list(row, 10, true)
+		Util.list(row, 8, true)
 		local strong = kind == "Warning" or kind == "Error"
-		local badge = Util.frame(row, { Size = UDim2.fromOffset(32, 32), BackgroundTransparency = 0, LayoutOrder = 1 })
+		local badge = Util.frame(row, { Size = UDim2.fromOffset(26, 26), BackgroundTransparency = 0, LayoutOrder = 1 })
 		Theme.bind(badge, { BackgroundColor3 = strong and "Accent" or "Hover" })
 		Theme.corner(badge, 0.75)
-		centered(Icons.make(badge, record.icon, 18, strong and "AccentText" or "Text"))
-		local column = Util.frame(row, { Size = UDim2.new(1, -76, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 })
+		centered(Icons.make(badge, record.icon, 15, strong and "AccentText" or "Text"))
+		local column = Util.frame(row, { Size = UDim2.new(1, -66, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2 })
 		Util.list(column, 2)
-		Util.text(column, record.title, { weight = "FontBold", size = 14, order = 1 })
+		Util.text(column, record.title, { weight = "FontBold", size = 13, order = 1 })
 		if record.body ~= "" then
-			Util.text(column, record.body, { color = "SubText", size = 13, order = 2 })
+			Util.text(column, record.body, { color = "SubText", size = 12, order = 2 })
 		end
 		local close = Util.button(row, { Size = UDim2.fromOffset(24, 24), LayoutOrder = 3 })
 		centered(Icons.make(close, "x", 14, "SubText"))
@@ -1068,7 +1066,7 @@ function Overlay.notify(window, config)
 			end
 			task.delay(duration, handle.Close)
 		end
-		Anim.play(card, { Position = UDim2.fromOffset(0, 0), GroupTransparency = 0 }, 0.28)
+		Anim.play(pop, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
 	end
 	function handle.Close()
 		if handle.closed then
@@ -1079,8 +1077,11 @@ function Overlay.notify(window, config)
 			return
 		end
 		window.live = window.live - 1
-		local out = Anim.play(card, { Position = UDim2.fromOffset(48, 0), GroupTransparency = 1 }, 0.18)
-		Anim.after(out, function()
+		wrap.Size = UDim2.new(1, 0, 0, wrap.AbsoluteSize.Y)
+		wrap.AutomaticSize = Enum.AutomaticSize.None
+		wrap.ClipsDescendants = true
+		Anim.play(card, { Position = UDim2.new(1, 40, 0, 0) }, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		Anim.after(Anim.play(wrap, { Size = UDim2.new(1, 0, 0, 0) }, 0.24), function()
 			wrap:Destroy()
 		end)
 		while #window.queue > 0 and window.live < 4 do
@@ -1113,7 +1114,9 @@ function Overlay.toast(window, text, duration)
 		if window.toast == toast then
 			window.toast = nil
 		end
-		toast:Destroy()
+		Anim.after(Anim.play(toast, { Position = UDim2.new(0.5, 0, 1, 60) }, 0.2), function()
+			toast:Destroy()
+		end)
 	end)
 end
 
@@ -1149,7 +1152,7 @@ function Overlay.dialog(window, config)
 	local screen = window:Screen()
 	local card = Overlay.card(overlay, {
 		Name = "Dialog", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(math.min(400, screen.X - 24), 0), AutomaticSize = Enum.AutomaticSize.Y,
+		Size = UDim2.fromOffset(math.min(window.metrics.Touch and 320 or 400, screen.X - 24), 0), AutomaticSize = Enum.AutomaticSize.Y,
 	})
 	Util.pad(card, 16, 16)
 	Util.list(card, 12)
@@ -1208,7 +1211,7 @@ function Overlay.palette(window)
 	end
 	local m, screen = window.metrics, window:Screen()
 	local entries, shown, rows, selected = window:Entries(), {}, {}, 1
-	local height = math.floor(math.min(300, screen.Y * 0.5))
+	local height = math.floor(math.min(220, screen.Y * 0.5))
 	local overlay, list
 	local function highlight()
 		for index, row in ipairs(rows) do
@@ -1235,8 +1238,10 @@ function Overlay.palette(window)
 	window.palette = overlay
 	local card = Overlay.card(overlay, {
 		Name = "Palette", AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0, math.max(10, math.floor(screen.Y * 0.12))),
-		Size = UDim2.fromOffset(math.min(460, screen.X - 24), 0), AutomaticSize = Enum.AutomaticSize.Y,
+		Position = UDim2.fromOffset(
+			math.clamp(window.main.Position.X.Offset + window.size.X / 2, math.min(188, screen.X / 2), math.max(screen.X - 188, screen.X / 2)),
+			math.clamp(window.main.Position.Y.Offset + 8, 8, math.max(8, screen.Y - height - m.Control - 36))),
+		Size = UDim2.fromOffset(math.min(360, screen.X - 24), 0), AutomaticSize = Enum.AutomaticSize.Y,
 	})
 	Util.pad(card, 10, 10)
 	Util.list(card, 8)
@@ -1325,8 +1330,10 @@ function Overlay.history(window)
 	local overlay = Overlay.push(window, {})
 	local screen = window:Screen()
 	local panel = Overlay.card(overlay, {
-		Name = "NotificationCenter", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 8),
-		Size = UDim2.new(0, math.min(330, screen.X - 16), 1, -16),
+		Name = "NotificationCenter", AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromOffset(window.main.Position.X.Offset + window.size.X - 6,
+			math.max(8, math.min(window.main.Position.Y.Offset + window.metrics.Title, screen.Y - math.max(200, window.size.Y - window.metrics.Title - 6) - 8))),
+		Size = UDim2.fromOffset(math.min(270, window.size.X - 12), math.min(screen.Y - 16, math.max(200, window.size.Y - window.metrics.Title - 6))),
 	})
 	Util.pad(panel, 12, 12)
 	local header = Util.frame(panel, { Size = UDim2.new(1, 0, 0, window.metrics.Control) })
@@ -1416,7 +1423,7 @@ function Base.new(container, kind, config, opts)
 	self.row, self.stack = row, stack
 	if not (opts.noLine or opts.bare) then
 		stack.BackgroundTransparency = 0
-		Theme.bind(stack, { BackgroundColor3 = "Component" })
+		self.restyleCard = Theme.bind(stack, { BackgroundColor3 = "Component" })
 		Theme.corner(stack)
 		local _, restyleEdge = Theme.stroke(stack)
 		self.restyleEdge = restyleEdge
@@ -1460,7 +1467,7 @@ function Base.new(container, kind, config, opts)
 			self.paintHead = function(state)
 				restyleHead({ BackgroundColor3 = state == "press" and "Border" or "Hover" })
 				if self.restyleEdge then
-					self.restyleEdge({ Color = state == "rest" and "Border" or "SubText" }, 0.12)
+					self.restyleEdge({ Color = state == "rest" and (self.edgeRest or "Border") or "SubText" }, 0.12)
 				end
 				Anim.play(head, { BackgroundTransparency = state == "rest" and 1 or 0 }, 0.12)
 			end
@@ -1634,10 +1641,9 @@ function Components:CreateButton(config)
 	local primary = variant == "Primary"
 	local arrow = centered(Icons.make(item.control, "arrow-right", 16, primary and "AccentText" or "SubText"))
 	if primary then
-		local restyle = item.restyleHead
-		restyle({ BackgroundColor3 = "Accent" })
+		item.restyleCard({ BackgroundColor3 = "Accent" })
+		item.restyleEdge({ Color = "Accent" })
 		item.descColor = "AccentText"
-		item.head.BackgroundTransparency = 0
 		item.restyleTitle({ TextColor3 = "AccentText" })
 		if item.desc then
 			item.restyleDesc({ TextColor3 = "AccentText" })
@@ -1646,11 +1652,11 @@ function Components:CreateButton(config)
 			item.icon:SetToken("AccentText")
 		end
 		item.paintHead = function(state)
-			restyle({ BackgroundColor3 = "Accent" })
-			Anim.play(item.head, { BackgroundTransparency = state == "rest" and 0 or (state == "hover" and 0.12 or 0.28) }, 0.1)
+			Anim.play(item.stack, { BackgroundTransparency = state == "rest" and 0 or (state == "hover" and 0.12 or 0.28) }, 0.1)
 		end
 	elseif variant == "Outline" then
-		Theme.stroke(item.head, "Border")
+		item.edgeRest = "SubText"
+		item.restyleEdge({ Color = "SubText" })
 	end
 	item.arrow = arrow
 	function item:Press()
@@ -1717,8 +1723,13 @@ function Components:CreateCheckbox(config)
 	local restyleBox = Theme.bind(box, { BackgroundColor3 = "Secondary" })
 	local check = centered(Icons.make(box, "check", 16, "AccentText"))
 	item.Value = item.config.Default or false
+	local pop = Util.create("UIScale", { Parent = check.Frame })
 	local function paint(animate)
 		local on = item.Value
+		if on and animate then
+			pop.Scale = 0.3
+			Anim.play(pop, { Scale = 1 }, 0.25, Enum.EasingStyle.Back)
+		end
 		restyleBox({ BackgroundColor3 = on and "Accent" or "Secondary" }, animate and 0.14 or nil)
 		restyleStroke({ Color = on and "Accent" or "SubText" })
 		check.Frame.Visible = on
@@ -1845,8 +1856,8 @@ function Components:CreateSlider(config)
 	item.Value = Util.snap(cfg.Default or low, low, high, step)
 	local function paint()
 		local alpha = (item.Value - low) / (high - low)
-		fill.Size = UDim2.fromScale(alpha, 1)
-		knob.Position = UDim2.fromScale(alpha, 0.5)
+		Anim.play(fill, { Size = UDim2.fromScale(alpha, 1) }, 0.08)
+		Anim.play(knob, { Position = UDim2.fromScale(alpha, 0.5) }, 0.08)
 		label.Text = Util.format(item.Value) .. (cfg.Suffix or "")
 	end
 	function item:Set(value, silent)
@@ -3618,7 +3629,7 @@ local function createSection(window, tab, sub, page, config)
 	local chevronDown, chevronUp, title
 	if config.Name then
 		local collapsible = config.Collapsible == true or config.Collapsed == true
-		local header = Util.button(frame, { Size = UDim2.new(1, 0, 0, m.Control), LayoutOrder = 1, Active = collapsible })
+		local header = Util.button(frame, { Size = UDim2.new(1, 0, 0, 24), LayoutOrder = 1, Active = collapsible })
 		Util.pad(header, 0, 6)
 		Util.list(header, 8, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 		if config.Icon then
@@ -3759,7 +3770,7 @@ local function addSub(tab, config, page)
 		order = 2, auto = Enum.AutomaticSize.X, box = UDim2.fromScale(0, 1), wrap = false, color = "SubText", weight = "FontMedium", size = m.Small,
 	})
 	sub.paint = function(active)
-		button.BackgroundTransparency = active and 0 or 1
+		Anim.play(button, { BackgroundTransparency = active and 0 or 1 }, 0.18)
 		restyle({ BackgroundColor3 = "Accent" })
 		restyleLabel({ TextColor3 = active and "AccentText" or "SubText" })
 		if icon then
@@ -3817,7 +3828,7 @@ function Window:CreateTab(config)
 	local tab = setmetatable({
 		Window = self, Name = config.Name or ("Tab " .. self.tabCount), Icon = config.Icon or "grid", subs = {},
 	}, TabMethods)
-	local button = Util.button(self.sidebarList, { Size = UDim2.new(1, 0, 0, m.Control + 6), LayoutOrder = self.tabCount })
+	local button = Util.button(self.sidebarList, { Size = UDim2.new(1, 0, 0, m.Control + 2), LayoutOrder = self.tabCount })
 	local restyle = Theme.bind(button, { BackgroundColor3 = "Accent" })
 	Theme.corner(button)
 	button.SelectionImageObject = self.focusRing
@@ -3830,7 +3841,7 @@ function Window:CreateTab(config)
 
 	tab.paint = function(active)
 		tab.selected = active
-		button.BackgroundTransparency = active and 0 or 1
+		Anim.play(button, { BackgroundTransparency = active and 0 or 1 }, 0.18)
 		restyle({ BackgroundColor3 = "Accent" })
 		restyleLabel({ TextColor3 = active and "AccentText" or "Text" })
 		icon:SetToken(active and "AccentText" or "Icon")
@@ -3915,6 +3926,22 @@ function Window:Select(tab, sub)
 	if page ~= previousPage then
 		Anim.set(page.frame, { Position = UDim2.fromOffset(0, 10) })
 		Anim.play(page.frame, { Position = UDim2.fromOffset(0, 0) }, 0.22)
+	end
+	if page ~= previousPage and Anim.on() then
+		local index = 0
+		for _, section in ipairs(page.sections) do
+			for _, item in ipairs(section.items) do
+				index = index + 1
+				if index <= 8 then
+					Anim.set(item.stack, { Position = UDim2.fromOffset(28, 0) })
+					task.delay(index * 0.035, function()
+						if not item.dead then
+							Anim.play(item.stack, { Position = UDim2.fromOffset(0, 0) }, 0.28)
+						end
+					end)
+				end
+			end
+		end
 	end
 	self.crumbTab.Text = tab.Name
 	self.crumbSeparator.Visible = sub ~= nil
@@ -4170,6 +4197,7 @@ function Window:BuildTitleBar(config)
 	local bar = Util.frame(self.main, { Name = "TitleBar", Size = UDim2.new(1, 0, 0, m.Title) })
 	self.titleBar = bar
 	local rule = Util.frame(bar, { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundTransparency = 0 })
+	self.titleRule = rule
 	Theme.bind(rule, { BackgroundColor3 = "Border" })
 
 	local menu = iconButton(self, bar, "sidebar", 1, "Toggle sidebar", function()
@@ -4478,11 +4506,12 @@ function Window:Apply(animate)
 	end
 	self:LayoutSidebar()
 	self:LayoutTitle()
+	self.titleRule.Visible = not self.minimized
 	local screen = self:Screen()
 	local touch = self.metrics.Touch
-	self.stack.Size = UDim2.new(0, math.min(touch and 270 or 310, screen.X - 24), 1, -24)
-	self.stack.AnchorPoint = Vector2.new(1, touch and 0 or 1)
-	self.stack.Position = UDim2.new(1, -12, touch and 0 or 1, touch and 12 or -12)
+	self.stack.Size = UDim2.new(0, math.min(touch and 240 or 290, screen.X - 24), 1, -24)
+	self.stack.AnchorPoint = Vector2.new(touch and 0.5 or 1, touch and 0 or 1)
+	self.stack.Position = UDim2.new(touch and 0.5 or 1, touch and 0 or -12, touch and 0 or 1, touch and 4 or -12)
 	self.stackLayout.VerticalAlignment = touch and Enum.VerticalAlignment.Top or Enum.VerticalAlignment.Bottom
 	self.grip.Visible = self.resizable and self.metrics.Mode ~= "Phone" and not self.minimized and not self.maximized
 	return tween
@@ -4537,10 +4566,10 @@ function Window:LayoutSidebar()
 	for _, tab in ipairs(self.tabs) do
 		tab.setLabels(self.labelsShown)
 	end
-	local top = m.Control + 14
-	local searchWidth = math.min(190, math.floor((width - offset) * 0.42))
+	local top = m.Control + 6
+	local searchWidth = math.min(160, math.floor((width - offset) * 0.36))
 	self.topRow.Size = UDim2.new(1, 0, 0, top)
-	self.searchField.Size = UDim2.fromOffset(searchWidth, m.Control)
+	self.searchField.Size = UDim2.fromOffset(searchWidth, m.Control - 4)
 	self.crumbs.Size = UDim2.new(1, -(searchWidth + 34), 1, 0)
 	local sub = (self.current and #self.current.subs > 0) and (m.Control + 6) or 0
 	self.subHolder.Position = UDim2.fromOffset(0, top)
@@ -4555,7 +4584,19 @@ function Window:ToggleSidebar()
 	else
 		self.collapsed = not self:IsSidebarCollapsed()
 	end
+	local parts, before = { self.sidebar, self.content }, {}
+	for index, part in ipairs(parts) do
+		before[index] = { Size = part.Size, Position = part.Position }
+	end
 	self:LayoutSidebar()
+	if self.drawerOpen then
+		before[1] = { Size = self.sidebar.Size, Position = UDim2.fromOffset(-230, 6) }
+	end
+	for index, part in ipairs(parts) do
+		local goal = { Size = part.Size, Position = part.Position }
+		Anim.set(part, before[index])
+		Anim.play(part, goal, 0.24)
+	end
 end
 
 function Window:SetMinimized(minimized)
@@ -4642,10 +4683,10 @@ function Window:SetVisible(visible)
 		})
 		self.fader.AnchorPoint = Vector2.new(0.5, 0.5)
 		self.fader.Position = UDim2.fromScale(0.5, 0.5)
-		self.zoom = Util.create("UIScale", { Scale = visible and 0.96 or 1, Parent = self.fader })
+		self.zoom = Util.create("UIScale", { Scale = visible and 0.9 or 1, Parent = self.fader })
 		main.Parent = self.fader
 	end
-	Anim.play(self.zoom, { Scale = visible and 1 or 0.96 }, 0.2)
+	Anim.play(self.zoom, { Scale = visible and 1 or 0.92 }, 0.25, visible and Enum.EasingStyle.Back or Enum.EasingStyle.Quad)
 	main.Visible = true
 	Anim.after(Anim.play(self.fader, { GroupTransparency = visible and 0 or 1 }, 0.2), settle)
 end
