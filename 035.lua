@@ -1,6 +1,46 @@
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 local MainWindow
 local MainClosed = false
+local UIWorkerAlive = true
+local UIQueue = {}
+
+task.spawn(function()
+    while UIWorkerAlive do
+        local job = table.remove(UIQueue, 1)
+        if job then
+            local ok, result = pcall(job.Action)
+            job.Ok = ok
+            job.Result = result
+            job.Done = true
+        else
+            task.wait()
+        end
+    end
+end)
+
+local function uiInvoke(action)
+    local job = {Action = action, Done = false}
+    table.insert(UIQueue, job)
+    local deadline = os.clock() + 20
+    while not job.Done and UIWorkerAlive and os.clock() < deadline do
+        task.wait()
+    end
+    if not job.Done then
+        error("Rayfield UI worker did not respond.")
+    end
+    if not job.Ok then
+        error(job.Result)
+    end
+    return job.Result
+end
+
+local function uiCreate(target, method, options)
+    return uiInvoke(function()
+        local callback = target and target[method]
+        assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
+        return callback(target, options)
+    end)
+end
 
 local function runCleanup(key)
     local callback = Env[key]
@@ -49,11 +89,13 @@ local function cleanupMain()
         local oldWindow = Env[key]
         if oldWindow and oldWindow ~= MainWindow then
             pcall(function()
-                if type(oldWindow.Unload) == "function" then
-                    oldWindow:Unload()
-                elseif type(oldWindow.Destroy) == "function" then
-                    oldWindow:Destroy()
-                end
+                uiInvoke(function()
+                    if type(oldWindow.Unload) == "function" then
+                        return oldWindow:Unload()
+                    elseif type(oldWindow.Destroy) == "function" then
+                        return oldWindow:Destroy()
+                    end
+                end)
             end)
         end
         Env[key] = nil
@@ -61,10 +103,14 @@ local function cleanupMain()
 
     if MainWindow then
         pcall(function()
-            MainWindow:Unload()
+            uiInvoke(function()
+                return MainWindow:Unload()
+            end)
         end)
         MainWindow = nil
     end
+
+    UIWorkerAlive = false
 
     if Env.FightChickensMainCleanup == cleanupMain then
         Env.FightChickensMainCleanup = nil
@@ -164,8 +210,8 @@ local function setupEquipment()
             return
         end
 
-        pcall(function()
-            Window:Notify({
+        uiInvoke(function()
+            return Window:Notify({
                 title = title,
                 content = content,
                 duration = duration or 3
@@ -632,19 +678,19 @@ local function setupEquipment()
 
         local tab = MainTabs.Equipment
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Traits",
             value = false,
             callback = setAutoEquipBestTraits
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Melee",
             value = State.AutoEquipBestMelee,
             callback = setAutoEquipBestMelee
         })
 
-        tab:CreateDropdown({
+        uiCreate(tab, "CreateDropdown", {
             name = "Select Potion To Use",
             multiSelect = true,
             options = PotionOptions,
@@ -653,7 +699,7 @@ local function setupEquipment()
             callback = updatePotionSelection
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Use Selected Potions",
             value = false,
             callback = function(value)
@@ -730,8 +776,8 @@ local function setupQuest()
             return
         end
 
-        pcall(function()
-            Window:Notify({
+        uiInvoke(function()
+            return Window:Notify({
                 title = title,
                 content = content,
                 duration = duration or 3
@@ -818,7 +864,7 @@ local function setupQuest()
 
         local tab = MainTabs.Quest
 
-        tab:CreateSlider({
+        uiCreate(tab, "CreateSlider", {
             name = "Quest Check Interval",
             increment = 0.5,
             range = {1, 10},
@@ -829,7 +875,7 @@ local function setupQuest()
             end
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Quest",
             value = false,
             callback = function(value)
@@ -1071,8 +1117,8 @@ local function setupUpgrade()
 
     local function notify(title, content, duration)
         if Window then
-            pcall(function()
-                Window:Notify({
+            uiInvoke(function()
+                return Window:Notify({
                     title = title,
                     content = content,
                     duration = duration or 3
@@ -1150,7 +1196,7 @@ local function setupUpgrade()
 
         if updateToggle and AutoUpgradeToggle then
             pcall(function()
-                AutoUpgradeToggle:Set(false)
+                uiInvoke(function() return AutoUpgradeToggle:Set(false) end)
             end)
         end
     end
@@ -1194,7 +1240,7 @@ local function setupUpgrade()
 
     local Tab = MainTabs.Upgrade
 
-    Tab:CreateSlider({
+    uiCreate(Tab, "CreateSlider", {
         name = "Upgrade Interval",
         increment = 0.1,
         range = {MIN_INTERVAL, MAX_INTERVAL},
@@ -1205,7 +1251,7 @@ local function setupUpgrade()
         end
     })
 
-    AutoUpgradeToggle = Tab:CreateToggle({
+    AutoUpgradeToggle = uiCreate(Tab, "CreateToggle", {
         name = "Auto Upgrade All",
         value = false,
         callback = function(value)
@@ -1343,8 +1389,8 @@ local function setupFarming()
 
     local function notify(title, content, duration)
         if Window then
-            pcall(function()
-                Window:Notify({title = title, content = content, duration = duration or 3})
+            uiInvoke(function()
+                return Window:Notify({title = title, content = content, duration = duration or 3})
             end)
         else
             print("[Fight Chickens]", title, content)
@@ -1874,7 +1920,7 @@ local function setupFarming()
             setAutoSwing(false)
             if AutoFarmToggle then
                 pcall(function()
-                    AutoFarmToggle:Set(false)
+                    uiInvoke(function() return AutoFarmToggle:Set(false) end)
                 end)
             end
         end
@@ -2399,7 +2445,7 @@ local function setupFarming()
             if not travelToSelectedArea("farm") then
                 if AutoFarmToggle then
                     pcall(function()
-                        AutoFarmToggle:Set(false)
+                        uiInvoke(function() return AutoFarmToggle:Set(false) end)
                     end)
                 end
                 return false
@@ -2422,7 +2468,7 @@ local function setupFarming()
 
             if AutoFarmToggle then
                 pcall(function()
-                    AutoFarmToggle:Set(false)
+                    uiInvoke(function() return AutoFarmToggle:Set(false) end)
                 end)
             end
 
@@ -2435,8 +2481,8 @@ local function setupFarming()
 
     local FarmingTab = MainTabs.Farming
 
-    FarmingTab:CreateSection({name = "Farming Setup"})
-    FarmingTab:CreateDropdown({
+    uiCreate(FarmingTab, "CreateSection", {name = "Farming Setup"})
+    uiCreate(FarmingTab, "CreateDropdown", {
         name = "Farming Area",
         options = AreaOptions,
         value = State.selectedArea,
@@ -2451,7 +2497,7 @@ local function setupFarming()
             end
         end
     })
-    FarmingTab:CreateButton({
+    uiCreate(FarmingTab, "CreateButton", {
         name = "Check Area Progression",
         callback = function()
             local data = getPlayerData()
@@ -2481,13 +2527,13 @@ local function setupFarming()
             )
         end
     })
-    FarmingTab:CreateButton({
+    uiCreate(FarmingTab, "CreateButton", {
         name = "Teleport to Selected Area",
         callback = function()
             travelToSelectedArea("manual")
         end
     })
-    FarmingTab:CreateToggle({
+    uiCreate(FarmingTab, "CreateToggle", {
         name = "Move Between Chickens",
         value = true,
         callback = function(value)
@@ -2497,22 +2543,22 @@ local function setupFarming()
             notify("Movement", State.tweenToChickens and "Automatic movement enabled." or "Automatic movement disabled.")
         end
     })
-    FarmingTab:CreateSection({name = "Combat and Automation"})
-    FarmingTab:CreateToggle({
+    uiCreate(FarmingTab, "CreateSection", {name = "Combat and Automation"})
+    uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Swing",
         value = false,
         callback = function(value)
             setAutoSwing(value)
         end
     })
-    FarmingTab:CreateToggle({
+    uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Roll",
         value = false,
         callback = function(value)
             setAutoRoll(value)
         end
     })
-    FarmingTab:CreateSlider({
+    uiCreate(FarmingTab, "CreateSlider", {
         name = "Stop After (Minutes, 0 = Never)",
         increment = 1,
         range = {0, 240},
@@ -2522,7 +2568,7 @@ local function setupFarming()
             State.farmLimitMinutes = math.max(0, tonumber(value) or 0)
         end
     })
-    AutoFarmToggle = FarmingTab:CreateToggle({
+    AutoFarmToggle = uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Farm",
         value = false,
         callback = function(value)
@@ -2540,14 +2586,14 @@ local function setupFarming()
                 pcall(setAutoSwing, false)
                 if AutoFarmToggle then
                     pcall(function()
-                        AutoFarmToggle:Set(false)
+                        uiInvoke(function() return AutoFarmToggle:Set(false) end)
                     end)
                 end
                 notify("Auto Farm error", tostring(result), 6)
             end
         end
     })
-    FarmingTab:CreateButton({
+    uiCreate(FarmingTab, "CreateButton", {
         name = "Stop All Automation",
         callback = function()
             setAutoFarm(false)
@@ -2734,8 +2780,8 @@ local function setupRewards()
 
     local function notify(title, content, duration)
         if Window then
-            pcall(function()
-                Window:Notify({
+            uiInvoke(function()
+                return Window:Notify({
                     title = title,
                     content = content,
                     duration = duration or 3
@@ -3233,7 +3279,7 @@ local function setupRewards()
 
         local tab = MainTabs.Rewards
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Daily Wheel Spin",
             value = false,
             callback = function(value)
@@ -3243,7 +3289,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Trait Wheel Spin",
             value = false,
             callback = function(value)
@@ -3253,7 +3299,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Style Wheel",
             value = false,
             callback = function(value)
@@ -3263,7 +3309,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Playtime Rewards",
             value = false,
             callback = function(value)
@@ -3271,7 +3317,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateToggle({
+        uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Index Rewards",
             value = false,
             callback = function(value)
@@ -3279,7 +3325,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateDropdown({
+        uiCreate(tab, "CreateDropdown", {
             name = "Select Area To Teleport",
             options = AreaOptions,
             value = State.SelectedArea,
@@ -3289,7 +3335,7 @@ local function setupRewards()
             end
         })
 
-        tab:CreateButton({
+        uiCreate(tab, "CreateButton", {
             name = "Teleport to Selected Area",
             callback = teleportToSelectedArea
         })
@@ -3321,7 +3367,7 @@ setupRewards()
 
 print("[GODS] [GODS👑] Fight Chickens!!! loaded by Ovei")
 if not MainClosed then
-    pcall(function()
-        MainWindow:Notify({title = "Ready", content = "All feature tabs have been initialized.", duration = 5})
+    uiInvoke(function()
+        return MainWindow:Notify({title = "Ready", content = "All feature tabs have been initialized.", duration = 5})
     end)
 end
