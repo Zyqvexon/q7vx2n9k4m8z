@@ -1,0 +1,3361 @@
+local Env = (type(getgenv) == "function" and getgenv()) or _G
+local MainWindow
+local MainClosed = false
+
+local function runCleanup(key)
+    local callback = Env[key]
+    if type(callback) == "function" then
+        pcall(callback)
+    end
+    Env[key] = nil
+end
+
+local function cleanupMain()
+    if MainClosed then
+        return
+    end
+    MainClosed = true
+
+    for _, key in ipairs({
+        "FightChickensEquipmentCleanup",
+        "FightChickensAutoQuestCleanup",
+        "FightChickensAutoUpgradeCleanup",
+        "FightChickensFarmCleanup",
+        "FightChickensRewardsCleanup"
+    }) do
+        runCleanup(key)
+    end
+
+    for _, key in ipairs({
+        "FightChickensFarmConnection",
+        "FightChickensCharacterConnection",
+        "FightChickensEnemyKilledConnection"
+    }) do
+        local connection = Env[key]
+        if connection then
+            pcall(function()
+                connection:Disconnect()
+            end)
+        end
+        Env[key] = nil
+    end
+
+    for _, key in ipairs({
+        "FightChickensEquipmentWindow",
+        "FightChickensAutoQuestWindow",
+        "FightChickensAutoUpgradeWindow",
+        "FightChickensRewardsWindow"
+    }) do
+        local oldWindow = Env[key]
+        if oldWindow and oldWindow ~= MainWindow then
+            pcall(function()
+                if type(oldWindow.Unload) == "function" then
+                    oldWindow:Unload()
+                elseif type(oldWindow.Destroy) == "function" then
+                    oldWindow:Destroy()
+                end
+            end)
+        end
+        Env[key] = nil
+    end
+
+    if MainWindow then
+        pcall(function()
+            MainWindow:Unload()
+        end)
+        MainWindow = nil
+    end
+
+    if Env.FightChickensMainCleanup == cleanupMain then
+        Env.FightChickensMainCleanup = nil
+    end
+end
+
+local previousMainCleanup = Env.FightChickensMainCleanup
+if type(previousMainCleanup) == "function" then
+    pcall(previousMainCleanup)
+end
+
+for _, key in ipairs({
+    "FightChickensEquipmentCleanup",
+    "FightChickensAutoQuestCleanup",
+    "FightChickensAutoUpgradeCleanup",
+    "FightChickensFarmCleanup",
+    "FightChickensRewardsCleanup"
+}) do
+    runCleanup(key)
+end
+
+Env.FightChickensMainCleanup = cleanupMain
+
+local function createMainWindow()
+    local source = game:HttpGet("https://sirius.menu/gen2")
+    local loader = loadstring(source)
+    assert(type(loader) == "function", "Rayfield Gen2 loader could not be compiled")
+
+    local rayfield = loader()
+    assert(rayfield and type(rayfield.CreateWindow) == "function", "Rayfield Gen2 failed to initialize")
+
+    local window = rayfield:CreateWindow({
+        name = "[GODS👑] Fight Chickens!!!",
+        author = "Ovei",
+        subtitle = "by Ovei",
+        theme = "cobalt",
+        sidebarLayout = true,
+        disableScriptSearch = true
+    })
+    assert(window, "Rayfield Gen2 failed to create the main window")
+    return window
+end
+
+local windowOk, createdWindow = pcall(createMainWindow)
+if not windowOk or not createdWindow then
+    warn("[GODS] Rayfield initialization failed:", createdWindow)
+    if Env.FightChickensMainCleanup == cleanupMain then
+        Env.FightChickensMainCleanup = nil
+    end
+    return
+end
+MainWindow = createdWindow
+
+local function setupEquipment()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Env = (type(getgenv) == "function" and getgenv()) or _G
+
+    local State = {
+        Alive = true,
+        AutoEquipBestTraits = false,
+        AutoEquipBestMelee = false,
+        AutoUseSelectedPotions = false,
+        SelectedPotions = {},
+        PotionBusy = false,
+        PotionLoopRunning = false,
+        NextPotionUseAt = {},
+        TraitQueued = false,
+        MeleeQueued = false,
+        TraitBestCount = 0,
+        MeleeBestCount = 0,
+        NextTraitEquipAt = 0,
+        NextMeleeEquipAt = 0
+    }
+
+    local Window = MainWindow
+    local Networker
+    local PlayerDataModule
+    local Data
+    local ItemConfig
+    local InventoryNetworker
+    local TraitNetworker
+    local PotionOptions = {}
+    local PotionByLabel = {}
+    local PotionByKey = {}
+
+    local function notify(title, content, duration)
+        if not Window then
+            print("[Equipment] " .. tostring(title) .. ": " .. tostring(content))
+            return
+        end
+
+        pcall(function()
+            Window:Notify({
+                title = title,
+                content = content,
+                duration = duration or 3
+            })
+        end)
+    end
+
+    local function safeRequire(module)
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+
+        local ok, result = pcall(require, module)
+        if ok then
+            return result
+        end
+
+        warn("[Equipment] Require failed:", module:GetFullName(), result)
+        return nil
+    end
+
+    local function getModule(parent, name)
+        return parent and parent:FindFirstChild(name)
+    end
+
+    local function createNetworker(name)
+        if not Networker or not Networker.client or type(Networker.client.new) ~= "function" then
+            return nil
+        end
+
+        local ok, result = pcall(function()
+            return Networker.client.new(name, {})
+        end)
+
+        if ok then
+            return result
+        end
+
+        warn("[Equipment] Networker creation failed:", name, result)
+        return nil
+    end
+
+    local function readValue(source, key, fallback)
+        if not source then
+            return fallback
+        end
+
+        local ok, accessor = pcall(function()
+            return source[key]
+        end)
+
+        if not ok or accessor == nil then
+            return fallback
+        end
+
+        local called, result = pcall(function()
+            return accessor()
+        end)
+
+        if called and result ~= nil then
+            return result
+        end
+
+        return accessor
+    end
+
+    local function connectChanged(key, callback)
+        if not Data then
+            return false
+        end
+
+        local ok, container = pcall(function()
+            return Data[key]
+        end)
+
+        if not ok or container == nil then
+            return false
+        end
+
+        local changedOk, changed = pcall(function()
+            return container.Changed
+        end)
+
+        if not changedOk or type(changed) ~= "function" then
+            return false
+        end
+
+        local connected, err = pcall(changed, callback)
+        if not connected then
+            warn("[Equipment] Change listener failed:", key, err)
+        end
+
+        return connected
+    end
+
+    local function sendAction(client, action, argument, hasArgument)
+        if not client or type(client.fire) ~= "function" then
+            return false, "Networker is not ready."
+        end
+
+        local ok, err = pcall(function()
+            if hasArgument then
+                client:fire(action, argument)
+            else
+                client:fire(action)
+            end
+        end)
+
+        if not ok then
+            warn("[Equipment] " .. action .. " failed:", err)
+            return false, err
+        end
+
+        return true
+    end
+
+    local function countEquippedMelee()
+        local equipped = readValue(Data, "Equipped", {})
+        if type(equipped) ~= "table" then
+            return 0
+        end
+
+        local count = 0
+        for _, amount in pairs(equipped) do
+            count = count + math.max(0, tonumber(amount) or 0)
+        end
+        return count
+    end
+
+    local function countEquippedTraits()
+        local equipped = readValue(Data, "EquippedTraits", {})
+        if type(equipped) ~= "table" then
+            return 0
+        end
+
+        local count = 0
+        for _, trait in pairs(equipped) do
+            if trait ~= nil and trait ~= false and trait ~= "" then
+                count = count + 1
+            end
+        end
+        return count
+    end
+
+    local function requestBestMelee()
+        if not State.Alive or not InventoryNetworker then
+            return false
+        end
+
+        local ok = sendAction(InventoryNetworker, "EquipBest", nil, false)
+        if ok then
+            State.NextMeleeEquipAt = os.clock() + 1.25
+            print("[Equipment] Equip Best Melee requested.")
+        end
+        return ok
+    end
+
+    local function requestBestTraits()
+        if not State.Alive or not TraitNetworker then
+            return false
+        end
+
+        local ok = sendAction(TraitNetworker, "EquipBest", nil, false)
+        if ok then
+            State.NextTraitEquipAt = os.clock() + 1.25
+            print("[Equipment] Equip Best Traits requested.")
+        end
+        return ok
+    end
+
+    local function queueBestMelee(force)
+        if not State.Alive or not State.AutoEquipBestMelee or State.MeleeQueued then
+            return
+        end
+
+        State.MeleeQueued = true
+        task.delay(0.35, function()
+            State.MeleeQueued = false
+            if not State.Alive or not State.AutoEquipBestMelee then
+                return
+            end
+
+            local current = countEquippedMelee()
+            if current > State.MeleeBestCount then
+                State.MeleeBestCount = current
+            end
+
+            if (force or current < State.MeleeBestCount) and os.clock() >= State.NextMeleeEquipAt then
+                requestBestMelee()
+            end
+        end)
+    end
+
+    local function queueBestTraits(force)
+        if not State.Alive or not State.AutoEquipBestTraits or State.TraitQueued then
+            return
+        end
+
+        State.TraitQueued = true
+        task.delay(0.35, function()
+            State.TraitQueued = false
+            if not State.Alive or not State.AutoEquipBestTraits then
+                return
+            end
+
+            local current = countEquippedTraits()
+            if current > State.TraitBestCount then
+                State.TraitBestCount = current
+            end
+
+            if (force or current < State.TraitBestCount) and os.clock() >= State.NextTraitEquipAt then
+                requestBestTraits()
+            end
+        end)
+    end
+
+    local function watchMelee()
+        if not State.AutoEquipBestMelee then
+            return
+        end
+
+        local current = countEquippedMelee()
+        if current > State.MeleeBestCount then
+            State.MeleeBestCount = current
+        elseif current < State.MeleeBestCount then
+            queueBestMelee(false)
+        end
+    end
+
+    local function watchTraits()
+        if not State.AutoEquipBestTraits then
+            return
+        end
+
+        local current = countEquippedTraits()
+        if current > State.TraitBestCount then
+            State.TraitBestCount = current
+        elseif current < State.TraitBestCount then
+            queueBestTraits(false)
+        end
+    end
+
+    local function setAutoEquipBestMelee(enabled)
+        enabled = enabled == true
+
+        local ok, err = sendAction(InventoryNetworker, "SetAutoEquip", enabled, true)
+        if not ok then
+            notify("Auto Equip Best Melee failed", tostring(err), 5)
+            return false
+        end
+
+        State.AutoEquipBestMelee = enabled
+        if enabled then
+            State.MeleeBestCount = countEquippedMelee()
+            State.NextMeleeEquipAt = 0
+            queueBestMelee(true)
+            notify("Auto Equip Best Melee", "Enabled.")
+        else
+            notify("Auto Equip Best Melee", "Disabled.")
+        end
+
+        return true
+    end
+
+    local function setAutoEquipBestTraits(enabled)
+        State.AutoEquipBestTraits = enabled == true
+
+        if State.AutoEquipBestTraits then
+            State.TraitBestCount = countEquippedTraits()
+            State.NextTraitEquipAt = 0
+            queueBestTraits(true)
+            notify("Auto Equip Best Traits", "Enabled.")
+        else
+            notify("Auto Equip Best Traits", "Disabled.")
+        end
+    end
+
+    local function buildPotionOptions()
+        local items = ItemConfig and ItemConfig.Items
+        if type(items) ~= "table" then
+            return
+        end
+
+        local definitions = {}
+        for key, item in pairs(items) do
+            if type(key) == "string"
+                and type(item) == "table"
+                and type(item.Use) == "table"
+                and item.Use.Boost ~= nil then
+
+                definitions[#definitions + 1] = {
+                    Key = key,
+                    Name = tostring(item.Name or key),
+                    Order = tonumber(item.Order) or math.huge,
+                    Multiplier = tonumber(item.Use.Multiplier) or 0,
+                    UseSeconds = tonumber(item.Use.Seconds) or 0,
+                    Boost = tostring(item.Use.Boost)
+                }
+            end
+        end
+
+        table.sort(definitions, function(a, b)
+            if a.Order == b.Order then
+                return a.Name < b.Name
+            end
+            return a.Order < b.Order
+        end)
+
+        local nameCounts = {}
+        for _, definition in ipairs(definitions) do
+            nameCounts[definition.Name] = (nameCounts[definition.Name] or 0) + 1
+        end
+
+        for _, definition in ipairs(definitions) do
+            local label = definition.Name
+            if nameCounts[label] > 1 then
+                label = label .. " [" .. definition.Key .. "]"
+            end
+
+            PotionOptions[#PotionOptions + 1] = label
+            PotionByLabel[label] = definition.Key
+            PotionByKey[definition.Key] = definition
+        end
+    end
+
+    local function updatePotionSelection(selection)
+        local selected = {}
+        if type(selection) == "string" then
+            selection = {selection}
+        end
+
+        if type(selection) == "table" then
+            for key, value in pairs(selection) do
+                local label
+                if type(key) == "number" then
+                    label = value
+                elseif value == true then
+                    label = key
+                elseif type(value) == "string" then
+                    label = value
+                end
+
+                local potionKey = type(label) == "string" and PotionByLabel[label]
+                if potionKey then
+                    selected[potionKey] = true
+                end
+            end
+        end
+
+        State.SelectedPotions = selected
+    end
+
+    local function useSelectedPotions()
+        if not State.Alive
+            or not State.AutoUseSelectedPotions
+            or State.PotionBusy
+            or not InventoryNetworker
+            or not ItemConfig
+            or type(ItemConfig.Running) ~= "function" then
+            return
+        end
+
+        local ownedItems = readValue(Data, "Items", {})
+        local timers = readValue(Data, "PotionTimers", {})
+        if type(ownedItems) ~= "table" or type(timers) ~= "table" then
+            return
+        end
+
+        local runningOk, running = pcall(ItemConfig.Running, timers)
+        if not runningOk or type(running) ~= "table" then
+            return
+        end
+
+        local bestByBoost = {}
+        for key in pairs(State.SelectedPotions) do
+            local definition = PotionByKey[key]
+            local owned = tonumber(ownedItems[key]) or 0
+            local ownTimer = tonumber(timers[key]) or 0
+
+            if definition and owned > 0 and ownTimer <= 0 then
+                local activeKey = running[definition.Boost]
+                local activeDefinition = activeKey and PotionByKey[activeKey]
+                local activeMultiplier = activeDefinition and activeDefinition.Multiplier or 0
+
+                if activeMultiplier < definition.Multiplier then
+                    local current = bestByBoost[definition.Boost]
+                    if not current or definition.Multiplier > current.Multiplier then
+                        bestByBoost[definition.Boost] = definition
+                    end
+                end
+            end
+        end
+
+        local candidates = {}
+        for _, definition in pairs(bestByBoost) do
+            candidates[#candidates + 1] = definition
+        end
+
+        table.sort(candidates, function(a, b)
+            return a.Boost < b.Boost
+        end)
+
+        for _, definition in ipairs(candidates) do
+            if not State.Alive or not State.AutoUseSelectedPotions then
+                break
+            end
+
+            local key = definition.Key
+            local boost = definition.Boost
+            local now = os.clock()
+            if now >= (State.NextPotionUseAt[boost] or 0) then
+                State.PotionBusy = true
+                local ok, result = pcall(function()
+                    return InventoryNetworker:fetch("UseItem", key)
+                end)
+                State.PotionBusy = false
+
+                if not ok or result == false or (type(result) == "string" and result ~= "") then
+                    State.NextPotionUseAt[boost] = os.clock() + 5
+                    warn("[Equipment] Potion use failed:", key, result)
+                else
+                    local activeKey = running[boost]
+                    local activeRemaining = activeKey and (tonumber(timers[activeKey]) or 0) or 0
+                    State.NextPotionUseAt[boost] = os.clock() + math.max(5, definition.UseSeconds + activeRemaining)
+                    print("[Equipment] Potion use requested:", key)
+                end
+
+                task.wait(0.3)
+            end
+        end
+    end
+
+    local function startPotionLoop()
+        if State.PotionLoopRunning then
+            return
+        end
+
+        State.PotionLoopRunning = true
+        task.spawn(function()
+            while State.Alive and State.AutoUseSelectedPotions do
+                useSelectedPotions()
+                task.wait(2)
+            end
+            State.PotionLoopRunning = false
+            if State.Alive and State.AutoUseSelectedPotions then
+                startPotionLoop()
+            end
+        end)
+    end
+
+    local Modules = ReplicatedStorage:FindFirstChild("Modules")
+    local PlayerFolder = getModule(Modules, "Player")
+    PlayerDataModule = safeRequire(getModule(PlayerFolder, "PlayerData"))
+    local Packages = ReplicatedStorage:FindFirstChild("Packages")
+    Networker = safeRequire(getModule(Packages, "Networker"))
+    ItemConfig = safeRequire(getModule(getModule(Modules, "Game"), "ItemConfig"))
+    Data = PlayerDataModule and PlayerDataModule.client
+
+    InventoryNetworker = createNetworker("Inventory")
+    TraitNetworker = createNetworker("Trait")
+    State.AutoEquipBestMelee = readValue(Data, "AutoEquip", false) == true
+
+    buildPotionOptions()
+
+    local uiOk, uiError = pcall(function()
+        local tab = Window:CreateTab({name = "Equipment"})
+
+        tab:CreateToggle({
+            name = "Auto Equip Best Traits",
+            value = false,
+            callback = setAutoEquipBestTraits
+        })
+
+        tab:CreateToggle({
+            name = "Auto Equip Best Melee",
+            value = State.AutoEquipBestMelee,
+            callback = setAutoEquipBestMelee
+        })
+
+        tab:CreateDropdown({
+            name = "Select Potion To Use",
+            multiSelect = true,
+            options = PotionOptions,
+            value = {},
+            placeholder = "Select potions",
+            callback = updatePotionSelection
+        })
+
+        tab:CreateToggle({
+            name = "Auto Use Selected Potions",
+            value = false,
+            callback = function(value)
+                State.AutoUseSelectedPotions = value == true
+                if State.AutoUseSelectedPotions then
+                    startPotionLoop()
+                    notify("Auto Use Selected Potions", "Enabled.")
+                else
+                    notify("Auto Use Selected Potions", "Disabled.")
+                end
+            end
+        })
+    end)
+
+    local function cleanup()
+        State.Alive = false
+        State.AutoEquipBestTraits = false
+        State.AutoEquipBestMelee = false
+        State.AutoUseSelectedPotions = false
+
+        if Env.FightChickensEquipmentCleanup == cleanup then
+            Env.FightChickensEquipmentCleanup = nil
+        end
+    end
+
+    Env.FightChickensEquipmentCleanup = cleanup
+
+    if not uiOk then
+        cleanup()
+        warn("[Equipment] UI setup failed:", uiError)
+        return
+    end
+
+    connectChanged("Equipped", watchMelee)
+    connectChanged("EquippedTraits", watchTraits)
+    connectChanged("Weapons", function()
+        queueBestMelee(true)
+    end)
+    connectChanged("Traits", function()
+        queueBestTraits(true)
+    end)
+    connectChanged("TraitBest", function()
+        queueBestTraits(true)
+    end)
+
+    if State.AutoEquipBestMelee then
+        State.MeleeBestCount = countEquippedMelee()
+        queueBestMelee(true)
+    end
+
+    task.spawn(function()
+        while State.Alive do
+            watchMelee()
+            watchTraits()
+            task.wait(0.75)
+        end
+    end)
+
+    print("[Equipment] Ready")
+end
+
+local EquipmentOk, EquipmentError = xpcall(setupEquipment, debug.traceback)
+if not EquipmentOk then
+    warn("[GODS] Equipment setup failed:", EquipmentError)
+end
+
+local function setupQuest()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Env = (type(getgenv) == "function" and getgenv()) or _G
+
+    local State = {
+        Enabled = false,
+        Generation = 0,
+        Interval = 2
+    }
+
+    local Window = MainWindow
+    local QuestClient
+    local QuestClientUnavailableNotified = false
+    local LastClaimError
+
+    local function notify(title, content, duration)
+        if not Window then
+            print("[Auto Quest] " .. tostring(title) .. ": " .. tostring(content))
+            return
+        end
+
+        pcall(function()
+            Window:Notify({
+                title = title,
+                content = content,
+                duration = duration or 3
+            })
+        end)
+    end
+
+    local function getQuestClient()
+        local systems = ReplicatedStorage:FindFirstChild("Systems")
+        local questSystem = systems and systems:FindFirstChild("QuestSystem")
+        local module = questSystem and questSystem:FindFirstChild("QuestClient")
+
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+
+        local ok, client = pcall(require, module)
+        if ok and type(client) == "table" and type(client.ClaimAll) == "function" then
+            return client
+        end
+
+        if not ok and not QuestClientUnavailableNotified then
+            warn("[Auto Quest] QuestClient require failed:", client)
+        end
+
+        return nil
+    end
+
+    local function claimAvailableQuests()
+        if not QuestClient then
+            QuestClient = getQuestClient()
+        end
+
+        if not QuestClient then
+            if not QuestClientUnavailableNotified then
+                QuestClientUnavailableNotified = true
+                notify("Auto Claim Quest unavailable", "The game's quest client is not ready.", 5)
+            end
+            return
+        end
+
+        local ok, result = pcall(function()
+            return QuestClient.ClaimAll()
+        end)
+
+        if not ok then
+            local message = tostring(result)
+            if message ~= LastClaimError then
+                LastClaimError = message
+                warn("[Auto Quest] ClaimAll failed:", message)
+            end
+            return
+        end
+
+        LastClaimError = nil
+
+        local claimed = tonumber(result) or 0
+        if claimed > 0 then
+            print("[Auto Quest] Claimed", claimed, "completed quest(s).")
+        end
+    end
+
+    local function stop()
+        State.Enabled = false
+        State.Generation = State.Generation + 1
+    end
+
+    local function start()
+        if State.Enabled then
+            return
+        end
+
+        State.Enabled = true
+        State.Generation = State.Generation + 1
+
+        local generation = State.Generation
+        task.spawn(function()
+            while State.Enabled and State.Generation == generation do
+                claimAvailableQuests()
+                task.wait(State.Interval)
+            end
+        end)
+    end
+
+    local uiOk, uiError = pcall(function()
+        local tab = Window:CreateTab({name = "Auto Quest"})
+
+        tab:CreateSlider({
+            name = "Quest Check Interval",
+            increment = 0.5,
+            range = {1, 10},
+            value = State.Interval,
+            suffix = " sec",
+            callback = function(value)
+                State.Interval = math.clamp(tonumber(value) or 2, 1, 10)
+            end
+        })
+
+        tab:CreateToggle({
+            name = "Auto Claim Quest",
+            value = false,
+            callback = function(value)
+                if value == true then
+                    start()
+                    notify("Auto Claim Quest enabled", "Checking for completed quests.", 4)
+                else
+                    stop()
+                    notify("Auto Claim Quest stopped", "Automatic quest claiming is disabled.", 3)
+                end
+            end
+        })
+    end)
+
+    if not uiOk then
+        stop()
+        warn("[Auto Quest] UI setup failed:", uiError)
+        return
+    end
+
+    local function cleanup()
+        stop()
+
+        if Env.FightChickensAutoQuestCleanup == cleanup then
+            Env.FightChickensAutoQuestCleanup = nil
+        end
+    end
+
+    Env.FightChickensAutoQuestCleanup = cleanup
+
+    print("[Auto Quest] Ready")
+    notify("Ready", "Enable Auto Claim Quest to claim completed quests automatically.", 5)
+end
+
+local QuestOk, QuestError = xpcall(setupQuest, debug.traceback)
+if not QuestOk then
+    warn("[GODS] Quest setup failed:", QuestError)
+end
+
+local function setupUpgrade()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Env = (getgenv and getgenv()) or _G
+
+    local MIN_INTERVAL = 0.2
+    local MAX_INTERVAL = 5
+
+    local State = {
+        Running = false,
+        Token = 0,
+        Interval = 1,
+        Cooldowns = {}
+    }
+
+    local PlayerData
+    local UpgradeTreePackage
+    local UpgradeTreeUtil
+    local CurrencyClient
+    local BossProgress
+
+    local function requireSafe(module)
+        if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
+            return nil
+        end
+
+        local ok, result = pcall(require, module)
+        if ok then
+            return result
+        end
+
+        warn("[Fight Chickens Auto Upgrade] Module load failed:", module:GetFullName(), result)
+        return nil
+    end
+
+    local function readClientValue(key, fallback)
+        local ok, entry = pcall(function()
+            return PlayerData[key]
+        end)
+
+        if not ok or entry == nil then
+            return fallback
+        end
+
+        if type(entry) == "function" then
+            local valueOk, value = pcall(entry)
+            if valueOk and value ~= nil then
+                return value
+            end
+            return fallback
+        end
+
+        if typeof(entry) == "Instance" and entry:IsA("ValueBase") then
+            return entry.Value
+        end
+
+        return entry
+    end
+
+    local function getSave(saveName)
+        local save = readClientValue(saveName, nil)
+        return type(save) == "table" and save or {}
+    end
+
+    local function getLevel(save, key)
+        local ok, level = pcall(UpgradeTreePackage.Level, save, key)
+        if not ok then
+            return 0
+        end
+        return math.max(0, tonumber(level) or 0)
+    end
+
+    local function getMaximum(node)
+        if node.Infinite then
+            return math.huge
+        end
+
+        local ok, maximum = pcall(UpgradeTreePackage.MaxLevel, node)
+        if ok then
+            maximum = tonumber(maximum)
+            if maximum and maximum > 0 then
+                return maximum
+            end
+        end
+
+        return 1
+    end
+
+    local function isTreeOpen(tree)
+        local ok, isOpen = pcall(UpgradeTreeUtil.IsOpen, tree, getSave)
+        return ok and isOpen == true
+    end
+
+    local function hasRequirements(tree, key, node, save)
+        local levelRequired = UpgradeTreeUtil.LevelNeeded(tree, key)
+        if levelRequired then
+            local playerLevel = tonumber(readClientValue("Level", 1)) or 1
+            local highestLevel = tonumber(readClientValue("HighestLevel", 0)) or 0
+            if math.max(playerLevel, highestLevel) < levelRequired then
+                return false
+            end
+        end
+
+        local bossRequired = UpgradeTreeUtil.BossNeeded(tree, key)
+        if bossRequired then
+            if not BossProgress then
+                return false
+            end
+
+            local ok, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
+            if not ok or not beaten then
+                return false
+            end
+        end
+
+        if type(node.Requires) == "table" then
+            for _, requiredKey in ipairs(node.Requires) do
+                if getLevel(save, requiredKey) < 1 then
+                    return false
+                end
+            end
+        end
+
+        if node.ShowsWith then
+            local ok, shut = pcall(UpgradeTreeUtil.DoorShut, node, getSave)
+            if not ok or shut then
+                return false
+            end
+        end
+
+        return true
+    end
+
+    local function buildUpgradeList()
+        local list = {}
+
+        for _, treeName in ipairs({"Main", "Player"}) do
+            local tree = UpgradeTreeUtil.Trees[treeName]
+            if tree and type(tree.Nodes) == "table" then
+                for key, node in pairs(tree.Nodes) do
+                    if type(node) == "table"
+                        and not node.Opens
+                        and not node.PassNode
+                        and not node.Premium
+                        and not node.Soul
+                        and node.BossGift == nil
+                        and node.CurrencyGift == nil then
+                        local currencyOk, currency = pcall(UpgradeTreeUtil.Currency, tree, key)
+                        if currencyOk and (currency == "Coins" or currency == "SkillPoints") then
+                            table.insert(list, {
+                                Tree = tree,
+                                Key = key,
+                                Node = node,
+                                Currency = currency
+                            })
+                        end
+                    end
+                end
+            end
+        end
+
+        table.sort(list, function(a, b)
+            if a.Tree.Name ~= b.Tree.Name then
+                return a.Tree.Name < b.Tree.Name
+            end
+            return tostring(a.Key) < tostring(b.Key)
+        end)
+
+        return list
+    end
+
+    local Modules = ReplicatedStorage:WaitForChild("Modules")
+    local Packages = ReplicatedStorage:WaitForChild("Packages")
+    local Systems = ReplicatedStorage:WaitForChild("Systems")
+
+    local PlayerDataModule = requireSafe(Modules:WaitForChild("Player"):WaitForChild("PlayerData"))
+    local NetworkerModule = requireSafe(Packages:WaitForChild("Networker"))
+    UpgradeTreePackage = requireSafe(Packages:WaitForChild("UpgradeTree"))
+    UpgradeTreeUtil = requireSafe(Systems:WaitForChild("UpgradeTreeSystem"):WaitForChild("UpgradeTreeUtil"))
+    CurrencyClient = requireSafe(Systems:WaitForChild("CurrencySystem"):WaitForChild("CurrencyClient"))
+    BossProgress = requireSafe(Systems:WaitForChild("BossSystem"):WaitForChild("BossUtil"):WaitForChild("Progress"))
+
+    PlayerData = PlayerDataModule and PlayerDataModule.client
+
+    local function createNetworker()
+        if not NetworkerModule or not NetworkerModule.client or type(NetworkerModule.client.new) ~= "function" then
+            return nil
+        end
+
+        local ok, result = pcall(function()
+            return NetworkerModule.client.new("UpgradeTree", {})
+        end)
+
+        return ok and result or nil
+    end
+
+    local UpgradeNetworker = createNetworker()
+
+    if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil or not CurrencyClient or not UpgradeNetworker then
+        warn("[Fight Chickens Auto Upgrade] Required game modules are unavailable. Script stopped.")
+        return
+    end
+
+    local UpgradeList = buildUpgradeList()
+    if #UpgradeList == 0 then
+        warn("[Fight Chickens Auto Upgrade] No Coin or Skill Point upgrades were found.")
+        return
+    end
+
+    local Window = MainWindow
+    local AutoUpgradeToggle
+
+    local function notify(title, content, duration)
+        if Window then
+            pcall(function()
+                Window:Notify({
+                    title = title,
+                    content = content,
+                    duration = duration or 3
+                })
+            end)
+        end
+    end
+
+    local function getEntryCooldownKey(entry)
+        return tostring(entry.Tree.Name) .. ":" .. tostring(entry.Key)
+    end
+
+    local function attemptPurchase(entry)
+        local key = entry.Key
+        local tree = entry.Tree
+        local node = entry.Node
+        local cooldownKey = getEntryCooldownKey(entry)
+        local now = os.clock()
+
+        if now < (State.Cooldowns[cooldownKey] or 0) then
+            return false, false
+        end
+
+        if not isTreeOpen(tree) then
+            return false, false
+        end
+
+        local save = getSave(tree.Save)
+        local currentLevel = getLevel(save, key)
+        if currentLevel >= getMaximum(node) then
+            return false, false
+        end
+
+        if not hasRequirements(tree, key, node, save) then
+            return false, false
+        end
+
+        local priceOk, price = pcall(UpgradeTreeUtil.Price, tree, key, save)
+        if not priceOk or price == nil then
+            State.Cooldowns[cooldownKey] = now + 2
+            return false, false
+        end
+
+        local affordableOk, affordable = pcall(CurrencyClient.Has, entry.Currency, price)
+        if not affordableOk or not affordable then
+            return false, false
+        end
+
+        State.Cooldowns[cooldownKey] = now + 2
+        local requestOk, accepted = pcall(function()
+            return UpgradeNetworker:fetch("Buy", tree.Name, key)
+        end)
+
+        if not requestOk or not accepted then
+            State.Cooldowns[cooldownKey] = os.clock() + 3
+            return false, true
+        end
+
+        local deadline = os.clock() + 1.5
+        repeat
+            task.wait(0.1)
+            if getLevel(getSave(tree.Save), key) > currentLevel then
+                State.Cooldowns[cooldownKey] = os.clock() + 0.25
+                return true, true
+            end
+        until os.clock() >= deadline
+
+        State.Cooldowns[cooldownKey] = os.clock() + 3
+        return false, true
+    end
+
+    local function stopAutoUpgrade(updateToggle)
+        State.Running = false
+        State.Token = State.Token + 1
+
+        if updateToggle and AutoUpgradeToggle then
+            pcall(function()
+                AutoUpgradeToggle:Set(false)
+            end)
+        end
+    end
+
+    local function startAutoUpgrade()
+        if State.Running then
+            return
+        end
+
+        State.Running = true
+        State.Token = State.Token + 1
+        local token = State.Token
+
+        task.spawn(function()
+            while State.Running and State.Token == token do
+                local madePurchase = false
+
+                for _, entry in ipairs(UpgradeList) do
+                    if not State.Running or State.Token ~= token then
+                        break
+                    end
+
+                    local ok, purchased, attempted = pcall(attemptPurchase, entry)
+                    if not ok then
+                        warn("[Fight Chickens Auto Upgrade] Purchase check failed:", entry.Tree.Name, entry.Key, purchased)
+                        State.Cooldowns[getEntryCooldownKey(entry)] = os.clock() + 3
+                    elseif purchased then
+                        madePurchase = true
+                        task.wait(State.Interval)
+                    elseif attempted then
+                        task.wait(math.min(State.Interval, 0.5))
+                    end
+                end
+
+                if not madePurchase then
+                    task.wait(State.Interval)
+                end
+            end
+        end)
+    end
+
+    local Tab = Window:CreateTab({name = "Auto Upgrade"})
+
+    Tab:CreateSlider({
+        name = "Upgrade Interval",
+        increment = 0.1,
+        range = {MIN_INTERVAL, MAX_INTERVAL},
+        value = State.Interval,
+        suffix = " sec",
+        callback = function(value)
+            State.Interval = math.clamp(tonumber(value) or 1, MIN_INTERVAL, MAX_INTERVAL)
+        end
+    })
+
+    AutoUpgradeToggle = Tab:CreateToggle({
+        name = "Auto Upgrade All",
+        value = false,
+        callback = function(value)
+            if value then
+                startAutoUpgrade()
+                notify("Auto Upgrade enabled", "Automatically buying available Coin and Skill Point upgrades.", 4)
+            else
+                stopAutoUpgrade(false)
+                notify("Auto Upgrade stopped", "No further upgrade purchases will be sent.", 3)
+            end
+        end
+    })
+
+    local function cleanupAutoUpgrade()
+        stopAutoUpgrade(false)
+        if Env.FightChickensAutoUpgradeCleanup == cleanupAutoUpgrade then
+            Env.FightChickensAutoUpgradeCleanup = nil
+        end
+    end
+    Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
+
+    notify("Ready", string.format("Found %d Coin and Skill Point upgrades.", #UpgradeList), 5)
+end
+
+local UpgradeOk, UpgradeError = xpcall(setupUpgrade, debug.traceback)
+if not UpgradeOk then
+    warn("[GODS] Upgrade setup failed:", UpgradeError)
+end
+
+local function setupFarming()
+    local Players = game:GetService("Players")
+    local CollectionService = game:GetService("CollectionService")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
+    local TweenService = game:GetService("TweenService")
+    local Workspace = game:GetService("Workspace")
+
+    local AREA_BOUNDARY_CHECK_INTERVAL = 0.4
+    local AREA_RETURN_INTERVAL = 10
+
+    local LocalPlayer = Players.LocalPlayer
+    local Env = (getgenv and getgenv()) or _G
+
+    local function requireSafe(module)
+        if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
+            return nil
+        end
+
+        local ok, result = pcall(require, module)
+        if ok then
+            return result
+        end
+
+        warn("[Fight Chickens] Module load failed:", module:GetFullName(), result)
+        return nil
+    end
+
+    local Modules = ReplicatedStorage:WaitForChild("Modules")
+    local Packages = ReplicatedStorage:WaitForChild("Packages")
+    local Systems = ReplicatedStorage:WaitForChild("Systems")
+
+    local PlayerDataModule = requireSafe(Modules.Player.PlayerData)
+    local ClientSignals = requireSafe(Modules.Signals.ClientSignals)
+    local ZoneConfig = requireSafe(Modules.Game.ZoneConfig)
+    local AreaConfig = requireSafe(Modules.Game.AreaConfig)
+    local AreaUtil = requireSafe(Systems:WaitForChild("ZoneSystem"):WaitForChild("ZoneUtil"):WaitForChild("Areas"))
+    local Networker = requireSafe(Packages.Networker)
+    local TeleportClient = requireSafe(Systems:WaitForChild("TeleportSystem"):WaitForChild("TeleportClient"))
+
+    local Data = PlayerDataModule and PlayerDataModule.client
+    local Zones = ZoneConfig and ZoneConfig.Zones or {}
+    local ZoneTag = ZoneConfig and ZoneConfig.Tag or "Zone"
+
+    local function getPlayerData()
+        local latest = PlayerDataModule and PlayerDataModule.client
+        if latest then
+            Data = latest
+        end
+        return Data
+    end
+    local SlashSignal = ClientSignals and ClientSignals.SlashPressed
+    local Window = MainWindow
+    local AutoFarmToggle
+
+    local function readValue(container, key, fallback)
+        if container == nil then
+            return fallback
+        end
+
+        local ok, value = pcall(function()
+            return container[key]
+        end)
+        if not ok or value == nil then
+            return fallback
+        end
+
+        if type(value) == "function" then
+            local success, result = pcall(value)
+            if success and result ~= nil then
+                return result
+            end
+            return fallback
+        end
+
+        if typeof(value) == "Instance" and value:IsA("ValueBase") then
+            return value.Value
+        end
+
+        return value
+    end
+
+    local function createNetworker(name, context)
+        if not Networker or not Networker.client or type(Networker.client.new) ~= "function" then
+            return nil
+        end
+
+        local ok, result = pcall(function()
+            return Networker.client.new(name, context or {})
+        end)
+        if ok then
+            return result
+        end
+
+        warn("[Fight Chickens] Networker failed:", name, result)
+        return nil
+    end
+
+    local TeleportContext = {}
+    if TeleportClient and type(TeleportClient.Init) == "function" then
+        local initOk, initError = pcall(TeleportClient.Init, TeleportContext)
+        if not initOk then
+            warn("[Fight Chickens] Teleport client initialization failed:", initError)
+        end
+    end
+
+    local TeleportNetworker = TeleportContext.networker or createNetworker("Teleport", TeleportContext)
+    local RollNetworker = createNetworker("Roll")
+
+    local function notify(title, content, duration)
+        if Window then
+            pcall(function()
+                Window:Notify({title = title, content = content, duration = duration or 3})
+            end)
+        else
+            print("[Fight Chickens]", title, content)
+        end
+    end
+
+    local function readPlayerDataNumber(data, key)
+        if not data then
+            return nil
+        end
+
+        local ok, member = pcall(function()
+            return data[key]
+        end)
+        if not ok or member == nil then
+            return nil
+        end
+
+        if typeof(member) == "Instance" and member:IsA("ValueBase") then
+            return tonumber(member.Value)
+        end
+
+        if type(member) == "function" or type(member) == "table" then
+            local called, result = pcall(function()
+                return member()
+            end)
+            if called and result ~= nil then
+                return tonumber(result)
+            end
+        end
+
+        return tonumber(member)
+    end
+
+    local function hasFarmableArea(zoneId)
+        local list = AreaConfig and AreaConfig.Zones and AreaConfig.Zones[zoneId]
+        if type(list) ~= "table" then
+            return false
+        end
+
+        for _, entry in ipairs(list) do
+            if type(entry) == "table" and entry.Enemy and not entry.Boss then
+                return true
+            end
+        end
+
+        return false
+    end
+
+    local zoneIds = {}
+    local farmableZoneIds = {}
+    for zoneId, zone in pairs(Zones) do
+        if type(zoneId) == "number" and zoneId % 1 == 0 and type(zone) == "table" then
+            table.insert(zoneIds, zoneId)
+            if hasFarmableArea(zoneId) then
+                table.insert(farmableZoneIds, zoneId)
+            end
+        end
+    end
+    table.sort(zoneIds)
+    table.sort(farmableZoneIds)
+
+    local function getUnlockedZone()
+        local data = getPlayerData()
+        local maximumFarmZone = farmableZoneIds[#farmableZoneIds] or 1
+        local detectedOpenZone = 0
+
+        if data and AreaUtil and type(AreaUtil.Open) == "function" then
+            for _, zoneId in ipairs(farmableZoneIds) do
+                local ok, openArea = pcall(AreaUtil.Open, data, zoneId)
+                if ok and (tonumber(openArea) or 0) > 0 then
+                    detectedOpenZone = math.max(detectedOpenZone, zoneId)
+                end
+            end
+        end
+
+        if detectedOpenZone > 0 then
+            return detectedOpenZone
+        end
+
+        local unlocked = readPlayerDataNumber(data, "UnlockedZone")
+        if unlocked and unlocked >= 1 then
+            return math.floor(math.clamp(unlocked, 1, maximumFarmZone))
+        end
+
+        local highest = readPlayerDataNumber(data, "HighestZone")
+        if highest and highest >= 1 then
+            return math.floor(math.clamp(highest, 1, maximumFarmZone))
+        end
+
+        return 1
+    end
+
+    local function getZoneLabel(zoneId)
+        local zone = Zones[zoneId]
+        if zone and zone.Name then
+            return string.format("%d - %s", zoneId, zone.Name)
+        end
+        return tostring(zoneId)
+    end
+
+    local AreaLists = AreaConfig and AreaConfig.Zones or {}
+    local AreaTargets = {}
+    local AreaOptions = {"Highest Unlocked Area"}
+
+    local function getAreaEntry(zoneId, areaId)
+        local list = AreaLists[zoneId]
+        return type(list) == "table" and list[areaId] or nil
+    end
+
+    local function getAreaLabel(zoneId, areaId)
+        local entry = getAreaEntry(zoneId, areaId)
+        if entry and entry.Name then
+            return entry.Name
+        end
+        return string.format("%s Area %d", getZoneLabel(zoneId), areaId)
+    end
+
+    for _, zoneId in ipairs(zoneIds) do
+        local areaList = AreaLists[zoneId]
+        if type(areaList) == "table" then
+            for areaId, area in ipairs(areaList) do
+                if type(area) == "table" and area.Enemy and not area.Boss then
+                    local label = area.Name or string.format("%s Area %d", getZoneLabel(zoneId), areaId)
+                    if AreaTargets[label] then
+                        label = string.format("%s (%d-%d)", label, zoneId, areaId)
+                    end
+                    AreaTargets[label] = {zoneId = zoneId, areaId = areaId}
+                    table.insert(AreaOptions, label)
+                end
+            end
+        end
+    end
+
+    local State = {
+        autoFarm = false,
+        autoSwing = false,
+        tweenToChickens = true,
+        selectedArea = "Highest Unlocked Area",
+        returnToSelectedArea = false,
+        areaReady = false,
+        traveling = false,
+        travelToken = 0,
+        farmLimitMinutes = 0,
+        farmStartedAt = 0,
+        nextSwing = 0,
+        nextChickenCheck = 0,
+        lastChickenTarget = nil,
+        chickenTween = nil,
+        chickenTweenTarget = nil,
+        chickenTweenRoot = nil,
+        chickenTweenTargetPosition = nil,
+        chickenTweenToken = 0,
+        activeAreaParts = nil,
+        nextAreaCheck = 0,
+        nextAreaReturn = 0,
+        nextSessionCheck = 0
+    }
+
+    local cancelChickenTween
+
+    local function getUnlockedArea(zoneId)
+        if AreaUtil and type(AreaUtil.Open) == "function" then
+            local ok, areaId = pcall(AreaUtil.Open, getPlayerData(), zoneId)
+            areaId = ok and tonumber(areaId) or nil
+            if areaId and areaId > 0 then
+                return math.max(1, math.floor(areaId))
+            end
+        end
+
+        local areas = readValue(getPlayerData(), "Areas", {})
+        local value = readValue(areas, tostring(zoneId), nil)
+        if value == nil then
+            value = readValue(areas, zoneId, nil)
+        end
+
+        local savedArea = tonumber(value)
+        if savedArea and savedArea > 0 then
+            return math.max(1, math.floor(savedArea))
+        end
+
+        return 1
+    end
+
+    local function getHighestUnlockedFarmArea(zoneId)
+        local areaList = AreaLists[zoneId]
+        if type(areaList) ~= "table" then
+            return 1
+        end
+
+        local highestOpen = math.min(getUnlockedArea(zoneId), #areaList)
+        while highestOpen > 1 do
+            local entry = areaList[highestOpen]
+            if entry and entry.Enemy and not entry.Boss then
+                break
+            end
+            highestOpen = highestOpen - 1
+        end
+        return math.max(1, highestOpen)
+    end
+
+    local function resolveSelectedArea()
+        if State.selectedArea == "Highest Unlocked Area" then
+            local zoneId = getUnlockedZone()
+            local areaId = getHighestUnlockedFarmArea(zoneId)
+            return zoneId, areaId, getAreaLabel(zoneId, areaId)
+        end
+
+        local target = AreaTargets[State.selectedArea]
+        if not target then
+            return nil, nil, nil, "The selected area is no longer available."
+        end
+
+        return target.zoneId, target.areaId, State.selectedArea
+    end
+
+    local function validateAreaTarget(zoneId, areaId)
+        if not zoneId or not areaId or not Zones[zoneId] or not getAreaEntry(zoneId, areaId) then
+            return false, "That area does not exist in the game configuration."
+        end
+
+        local unlockedZone = getUnlockedZone()
+        if zoneId > unlockedZone then
+            return false, string.format("%s is locked. Your highest unlocked world is %s.", getZoneLabel(zoneId), getZoneLabel(unlockedZone))
+        end
+
+        local openArea = getUnlockedArea(zoneId)
+        if areaId > openArea then
+            return false, string.format("%s is locked. Unlock it in-game before selecting it.", getAreaLabel(zoneId, areaId))
+        end
+
+        local entry = getAreaEntry(zoneId, areaId)
+        if not entry or not entry.Enemy or entry.Boss then
+            return false, "This script farms regular chickens, not boss rooms."
+        end
+
+        return true
+    end
+
+    local function teleportToZone(zoneId)
+        local numericZone = tonumber(zoneId)
+        if not numericZone or numericZone % 1 ~= 0 or not Zones[numericZone] then
+            notify("Teleport failed", "That world ID is invalid.")
+            return false
+        end
+
+        local highestUnlockedZone = getUnlockedZone()
+        if numericZone > highestUnlockedZone then
+            notify("Zone locked", string.format("You have only unlocked up to %s.", getZoneLabel(highestUnlockedZone)))
+            return false
+        end
+
+        if not TeleportNetworker or type(TeleportNetworker.fire) ~= "function" then
+            notify("Teleport unavailable", "The game's Teleport client could not be initialized.")
+            return false
+        end
+
+        local ok, err = pcall(function()
+            TeleportNetworker:fire("Teleport", numericZone)
+        end)
+        if not ok then
+            notify("Teleport failed", tostring(err))
+            return false
+        end
+
+        return true
+    end
+
+    local function setAutoSwing(enabled)
+        local desired = enabled == true
+        local fireMethod
+        if SlashSignal then
+            pcall(function()
+                fireMethod = SlashSignal.Fire
+            end)
+        end
+
+        if desired and type(fireMethod) ~= "function" then
+            State.autoSwing = false
+            notify("Auto Swing unavailable", "SlashPressed or its Fire method was not found.")
+            return false
+        end
+
+        State.autoSwing = desired
+        State.nextSwing = 0
+        return true
+    end
+
+    local function setAutoRoll(enabled)
+        local desired = enabled == true
+        if not RollNetworker or type(RollNetworker.fetch) ~= "function" then
+            if desired then
+                notify("Auto Roll unavailable", "The game's Roll client could not be initialized.")
+            end
+            return false
+        end
+
+        local ok, result = pcall(function()
+            return RollNetworker:fetch("SetAuto", desired)
+        end)
+        if not ok or result == false then
+            if desired then
+                notify("Auto Roll not enabled", tostring(result or "The game rejected the request. Check the in-game unlock."))
+            end
+            return false
+        end
+
+        return true
+    end
+
+    local function getCharacterRoot()
+        local character = LocalPlayer.Character
+        if not character then
+            return nil, nil, nil
+        end
+
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        local root = character:FindFirstChild("HumanoidRootPart")
+        if not humanoid or humanoid.Health <= 0 or not root or not root:IsA("BasePart") then
+            return nil, nil, nil
+        end
+
+        return character, root, humanoid
+    end
+
+    local function getTaggedAreaParts(zoneId, areaId)
+        local matching = {}
+
+        for _, part in ipairs(CollectionService:GetTagged(ZoneTag)) do
+            if part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
+                local level = tonumber(part:GetAttribute("Level"))
+                local area = tonumber(part:GetAttribute("Area")) or 1
+                if level == zoneId and area == areaId then
+                    table.insert(matching, part)
+                end
+            end
+        end
+
+        return matching
+    end
+
+    local function getPartBounds(part)
+        local half = part.Size * 0.5
+        local cf = part.CFrame
+        local right = cf.RightVector
+        local up = cf.UpVector
+        local look = cf.LookVector
+        local extent = Vector3.new(
+            math.abs(right.X) * half.X + math.abs(up.X) * half.Y + math.abs(look.X) * half.Z,
+            math.abs(right.Y) * half.X + math.abs(up.Y) * half.Y + math.abs(look.Y) * half.Z,
+            math.abs(right.Z) * half.X + math.abs(up.Z) * half.Y + math.abs(look.Z) * half.Z
+        )
+
+        return part.Position - extent, part.Position + extent
+    end
+
+    local function isInsideAreaPart(part, rootPosition, rootSize)
+        local localPoint = part.CFrame:PointToObjectSpace(rootPosition)
+        local half = part.Size * 0.5
+        local rootHalf = rootSize * 0.5
+        local safeX = math.max(0, half.X - rootHalf.X - 1)
+        local safeZ = math.max(0, half.Z - rootHalf.Z - 1)
+        return math.abs(localPoint.X) <= safeX
+            and math.abs(localPoint.Y) <= half.Y + rootHalf.Y
+            and math.abs(localPoint.Z) <= safeZ
+    end
+
+    local function findAreaSpawnCFrame(zoneId, areaId, character, root, humanoid, cachedParts)
+        local parts = cachedParts or getTaggedAreaParts(zoneId, areaId)
+        if #parts == 0 then
+            return nil
+        end
+
+        local minBound = Vector3.new(math.huge, math.huge, math.huge)
+        local maxBound = Vector3.new(-math.huge, -math.huge, -math.huge)
+        local candidates = {}
+
+        for _, part in ipairs(parts) do
+            local partMin, partMax = getPartBounds(part)
+            minBound = Vector3.new(
+                math.min(minBound.X, partMin.X),
+                math.min(minBound.Y, partMin.Y),
+                math.min(minBound.Z, partMin.Z)
+            )
+            maxBound = Vector3.new(
+                math.max(maxBound.X, partMax.X),
+                math.max(maxBound.Y, partMax.Y),
+                math.max(maxBound.Z, partMax.Z)
+            )
+            table.insert(candidates, Vector2.new(part.Position.X, part.Position.Z))
+        end
+
+        local centerX = (minBound.X + maxBound.X) * 0.5
+        local centerZ = (minBound.Z + maxBound.Z) * 0.5
+        table.insert(candidates, 1, Vector2.new(centerX, centerZ))
+
+        local xInset = math.min(6, math.max(0, (maxBound.X - minBound.X) * 0.08))
+        local zInset = math.min(6, math.max(0, (maxBound.Z - minBound.Z) * 0.08))
+        for _, xScale in ipairs({0.25, 0.5, 0.75}) do
+            for _, zScale in ipairs({0.25, 0.5, 0.75}) do
+                local x = minBound.X + xInset + (maxBound.X - minBound.X - xInset * 2) * xScale
+                local z = minBound.Z + zInset + (maxBound.Z - minBound.Z - zInset * 2) * zScale
+                table.insert(candidates, Vector2.new(x, z))
+            end
+        end
+
+        local filter = {character}
+        local horde = Workspace:FindFirstChild("Horde")
+        if horde then
+            table.insert(filter, horde)
+        end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = filter
+        params.IgnoreWater = true
+        params.RespectCanCollide = true
+
+        local tried = {}
+        for _, candidate in ipairs(candidates) do
+            local key = string.format("%.1f:%.1f", candidate.X, candidate.Y)
+            if not tried[key] then
+                tried[key] = true
+                local rayOrigin = Vector3.new(candidate.X, maxBound.Y + 150, candidate.Y)
+                local hit = Workspace:Raycast(rayOrigin, Vector3.new(0, -1000, 0), params)
+                if hit then
+                    local floorY = hit.Position.Y + humanoid.HipHeight + root.Size.Y * 0.5 + 0.15
+                    local position = Vector3.new(candidate.X, floorY, candidate.Y)
+                    for _, part in ipairs(parts) do
+                        if isInsideAreaPart(part, position, root.Size) then
+                            return CFrame.new(position) * root.CFrame.Rotation
+                        end
+                    end
+                end
+            end
+        end
+
+        return nil
+    end
+
+    local function isPositionInsideAreaParts(position, parts, padding)
+        padding = padding or Vector3.zero
+
+        for _, part in ipairs(parts or {}) do
+            if part and part:IsA("BasePart") and part:IsDescendantOf(Workspace) then
+                local localPosition = part.CFrame:PointToObjectSpace(position)
+                local half = part.Size * 0.5
+                local allowed = Vector3.new(
+                    math.max(0, half.X - padding.X),
+                    math.max(0, half.Y - padding.Y),
+                    math.max(0, half.Z - padding.Z)
+                )
+
+                if math.abs(localPosition.X) <= allowed.X
+                    and math.abs(localPosition.Y) <= allowed.Y
+                    and math.abs(localPosition.Z) <= allowed.Z then
+                    return true
+                end
+            end
+        end
+
+        return false
+    end
+
+    local function isCharacterInsideArea(root, zoneId, areaId, cachedParts)
+        if not root or not root.Parent then
+            return false
+        end
+
+        local parts = cachedParts or getTaggedAreaParts(zoneId, areaId)
+        if #parts == 0 then
+            return false
+        end
+
+        local params = OverlapParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {root.Parent}
+
+        local ok, overlapping = pcall(function()
+            return Workspace:GetPartsInPart(root, params)
+        end)
+        if ok then
+            for _, part in ipairs(overlapping) do
+                if CollectionService:HasTag(part, ZoneTag) then
+                    local level = tonumber(part:GetAttribute("Level"))
+                    local area = tonumber(part:GetAttribute("Area")) or 1
+                    if level == zoneId and area == areaId then
+                        return true
+                    end
+                end
+            end
+        end
+
+        local padding = Vector3.new(root.Size.X * 0.2, root.Size.Y * 0.2, root.Size.Z * 0.2)
+        return isPositionInsideAreaParts(root.Position, parts, padding)
+    end
+
+    local function waitForCharacterRoot(token, timeout)
+        local deadline = os.clock() + timeout
+        repeat
+            if token ~= State.travelToken then
+                return nil, nil, nil
+            end
+            local character, root, humanoid = getCharacterRoot()
+            if character and root and humanoid then
+                return character, root, humanoid
+            end
+            task.wait(0.2)
+        until os.clock() >= deadline
+
+        return nil, nil, nil
+    end
+
+    local function failAreaTravel(token, title, message)
+        if token ~= State.travelToken then
+            return
+        end
+
+        State.traveling = false
+        State.areaReady = false
+        State.activeAreaParts = nil
+        State.lastChickenTarget = nil
+        cancelChickenTween()
+
+        if State.autoFarm then
+            State.autoFarm = false
+            State.farmStartedAt = 0
+            setAutoSwing(false)
+            if AutoFarmToggle then
+                pcall(function()
+                    AutoFarmToggle:Set(false)
+                end)
+            end
+        end
+
+        notify(title, message, 6)
+    end
+
+    local function travelToSelectedArea(reason)
+        State.travelToken = State.travelToken + 1
+        local token = State.travelToken
+        State.traveling = false
+        State.areaReady = false
+        State.activeAreaParts = nil
+        State.lastChickenTarget = nil
+        State.nextChickenCheck = os.clock() + 1
+        cancelChickenTween()
+
+        local zoneId, areaId, label, resolveError = resolveSelectedArea()
+        if not zoneId or not areaId then
+            notify("Area selection failed", tostring(resolveError or "No target area was selected."))
+            return false
+        end
+
+        local valid, validationError = validateAreaTarget(zoneId, areaId)
+        if not valid then
+            notify("Area unavailable", validationError)
+            return false
+        end
+
+        State.traveling = true
+
+        if not teleportToZone(zoneId) then
+            State.traveling = false
+            return false
+        end
+
+        State.returnToSelectedArea = true
+
+        if reason ~= "respawn" and reason ~= "periodic" then
+            notify("Traveling", "Moving to " .. label .. ".", 3)
+        end
+
+        task.spawn(function()
+            local ok, travelError = pcall(function()
+                local character, root, humanoid = waitForCharacterRoot(token, 18)
+                if not character or not root or not humanoid then
+                    failAreaTravel(token, "Area travel timed out", "Your character did not become ready after the teleport.")
+                    return
+                end
+
+                task.wait(1.1)
+                if token ~= State.travelToken then
+                    return
+                end
+
+                local deadline = os.clock() + 18
+                local destination
+                local areaParts
+                repeat
+                    if token ~= State.travelToken then
+                        return
+                    end
+
+                    character, root, humanoid = getCharacterRoot()
+                    if not areaParts then
+                        local foundParts = getTaggedAreaParts(zoneId, areaId)
+                        if #foundParts > 0 then
+                            areaParts = foundParts
+                        end
+                    end
+                    if character and root and humanoid and areaParts then
+                        destination = findAreaSpawnCFrame(zoneId, areaId, character, root, humanoid, areaParts)
+                    end
+
+                    if not destination then
+                        task.wait(0.35)
+                    end
+                until destination or os.clock() >= deadline
+
+                if token ~= State.travelToken then
+                    return
+                end
+
+                if not destination then
+                    failAreaTravel(token, "Area not found", "The game did not load a safe position for " .. label .. ". Farming was stopped to prevent farming the wrong area.")
+                    return
+                end
+
+                local currentCharacter, currentRoot = getCharacterRoot()
+                if not currentCharacter or not currentRoot then
+                    failAreaTravel(token, "Area travel interrupted", "Your character was not ready when the area position was found.")
+                    return
+                end
+
+                currentRoot.AssemblyLinearVelocity = Vector3.zero
+                currentRoot.AssemblyAngularVelocity = Vector3.zero
+                currentRoot.CFrame = destination
+
+                task.wait(0.6)
+                if token ~= State.travelToken then
+                    return
+                end
+
+                local _, verifyRoot = getCharacterRoot()
+                if not verifyRoot or not isCharacterInsideArea(verifyRoot, zoneId, areaId, areaParts) then
+                    failAreaTravel(token, "Area check failed", "The game has not registered " .. label .. " as your current area. Farming was stopped.")
+                    return
+                end
+
+                State.traveling = false
+                State.areaReady = true
+                State.activeAreaParts = areaParts or getTaggedAreaParts(zoneId, areaId)
+                State.lastChickenTarget = nil
+                State.nextChickenCheck = os.clock() + 0.75
+                State.nextAreaCheck = os.clock() + AREA_BOUNDARY_CHECK_INTERVAL
+                State.nextAreaReturn = os.clock() + AREA_RETURN_INTERVAL
+
+                if reason == "respawn" then
+                    notify("Returned after respawn", "Back at " .. label .. ".", 4)
+                elseif reason ~= "periodic" then
+                    notify("Area ready", "Now at " .. label .. ".", 3)
+                end
+            end)
+
+            if not ok then
+                failAreaTravel(token, "Area travel error", tostring(travelError))
+                warn("[Fight Chickens] Area travel failed:", travelError)
+            end
+        end)
+
+        return true
+    end
+
+    local function horizontalDistance(a, b)
+        local delta = Vector3.new(a.X - b.X, 0, a.Z - b.Z)
+        return delta.Magnitude
+    end
+
+    local function getChickenPrimaryPart(model, hordeFolder)
+        if not model or not model:IsA("Model") or model.Parent ~= hordeFolder then
+            return nil
+        end
+
+        local primary = model.PrimaryPart
+        if not primary or not primary:IsA("BasePart") or not primary:IsDescendantOf(model) then
+            return nil
+        end
+
+        return primary
+    end
+
+    local function isChickenAlive(model, hordeFolder)
+        local primary = getChickenPrimaryPart(model, hordeFolder)
+        if not primary then
+            return false, nil
+        end
+
+        local humanoid = model:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid.Health <= 0 then
+            return false, nil
+        end
+
+        for _, key in ipairs({"Health", "CurrentHealth", "HP"}) do
+            local attribute = model:GetAttribute(key)
+            if typeof(attribute) == "number" and attribute <= 0 then
+                return false, nil
+            end
+
+            local valueObject = model:FindFirstChild(key)
+            if valueObject and valueObject:IsA("ValueBase") then
+                local value = tonumber(valueObject.Value)
+                if value and value <= 0 then
+                    return false, nil
+                end
+            end
+        end
+
+        local healthBar = model:FindFirstChild("EnemyHealthBar", true)
+        if healthBar then
+            local amount = healthBar:FindFirstChild("Amount", true)
+            if amount and amount:IsA("TextLabel") then
+                local currentHealth = tonumber(amount.Text:match("^%s*([%d%.]+)"))
+                if currentHealth and currentHealth <= 0 then
+                    return false, nil
+                end
+            end
+
+            local fill = healthBar:FindFirstChild("Fill", true)
+            if fill and fill:IsA("GuiObject") then
+                local width = fill.Size.X
+                if width.Scale <= 0 and width.Offset <= 0 then
+                    return false, nil
+                end
+            end
+        end
+
+        return true, primary
+    end
+    local function isPositionInSelectedArea(position, padding)
+        local parts = State.activeAreaParts
+        if type(parts) ~= "table" or #parts == 0 then
+            return false
+        end
+
+        return isPositionInsideAreaParts(position, parts, padding or Vector3.zero)
+    end
+
+    local function isRootSafelyInsideSelectedArea(root)
+        if not root or not root.Parent then
+            return false
+        end
+
+        local padding = Vector3.new(
+            root.Size.X * 0.5 + 0.65,
+            root.Size.Y * 0.25,
+            root.Size.Z * 0.5 + 0.65
+        )
+        return isPositionInSelectedArea(root.Position, padding)
+    end
+
+    local function getNearestChicken(playerPosition)
+        local hordeFolder = Workspace:FindFirstChild("Horde")
+        if not hordeFolder then
+            return nil, nil, nil
+        end
+
+        local previousTarget = State.lastChickenTarget
+        local previousAlive, previousPart = isChickenAlive(previousTarget, hordeFolder)
+        if previousAlive and previousPart and isPositionInSelectedArea(previousPart.Position) then
+            local previousPosition = previousPart.Position
+            if horizontalDistance(previousPosition, playerPosition) <= 75 then
+                return previousTarget, previousPosition
+            end
+        else
+            State.lastChickenTarget = nil
+        end
+
+        local nearestModel
+        local nearestPosition
+        local nearestDistance = math.huge
+
+        for _, model in ipairs(hordeFolder:GetChildren()) do
+            if model:IsA("Model") then
+                local alive, primary = isChickenAlive(model, hordeFolder)
+                if alive and primary and isPositionInSelectedArea(primary.Position) then
+                    local position = primary.Position
+                    local distance = horizontalDistance(position, playerPosition)
+                    if distance < nearestDistance and distance <= 2000 then
+                        nearestDistance = distance
+                        nearestModel = model
+                        nearestPosition = position
+                    end
+                end
+            end
+        end
+
+        return nearestModel, nearestPosition
+    end
+
+    cancelChickenTween = function()
+        State.chickenTweenToken = State.chickenTweenToken + 1
+
+        local tween = State.chickenTween
+        State.chickenTween = nil
+        State.chickenTweenTarget = nil
+        State.chickenTweenRoot = nil
+        State.chickenTweenTargetPosition = nil
+
+        if tween then
+            pcall(function()
+                tween:Cancel()
+            end)
+        end
+    end
+
+    local function connectEnemyKilledSignal()
+        local signal = ClientSignals and ClientSignals.EnemyKilled
+        if not signal or type(signal.Connect) ~= "function" then
+            return nil
+        end
+
+        local ok, connection = pcall(function()
+            return signal:Connect(function(position)
+                if not State.autoFarm or typeof(position) ~= "Vector3" then
+                    return
+                end
+
+                local target = State.chickenTweenTarget or State.lastChickenTarget
+                local folder = Workspace:FindFirstChild("Horde")
+                local part = folder and getChickenPrimaryPart(target, folder)
+                if part and (part.Position - position).Magnitude <= 25 then
+                    State.lastChickenTarget = nil
+                    if State.chickenTweenTarget == target then
+                        cancelChickenTween()
+                    end
+                    State.nextChickenCheck = 0
+                end
+            end)
+        end)
+
+        if ok then
+            return connection
+        end
+
+        warn("[Fight Chickens] Could not connect EnemyKilled signal:", connection)
+        return nil
+    end
+
+    local function getChickenApproachCFrame(root, humanoid, chickenPosition)
+        local current = root.Position
+        local away = Vector3.new(current.X - chickenPosition.X, 0, current.Z - chickenPosition.Z)
+
+        if away.Magnitude < 0.25 then
+            local look = root.CFrame.LookVector
+            away = Vector3.new(-look.X, 0, -look.Z)
+        end
+
+        if away.Magnitude < 0.25 then
+            away = Vector3.new(0, 0, 1)
+        else
+            away = away.Unit
+        end
+
+        local destination = Vector3.new(chickenPosition.X, current.Y, chickenPosition.Z) + away * 5.5
+        local filter = {}
+
+        if LocalPlayer.Character then
+            table.insert(filter, LocalPlayer.Character)
+        end
+
+        local hordeFolder = Workspace:FindFirstChild("Horde")
+        if hordeFolder then
+            table.insert(filter, hordeFolder)
+        end
+
+        local raycastParams = RaycastParams.new()
+        raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+        raycastParams.FilterDescendantsInstances = filter
+        raycastParams.IgnoreWater = true
+        raycastParams.RespectCanCollide = true
+
+        local rayOrigin = Vector3.new(destination.X, current.Y + 80, destination.Z)
+        local ground = Workspace:Raycast(rayOrigin, Vector3.new(0, -300, 0), raycastParams)
+        if not ground then
+            return nil
+        end
+
+        local floorY = ground.Position.Y + humanoid.HipHeight + (root.Size.Y * 0.5)
+        if math.abs(floorY - current.Y) > 22 then
+            return nil
+        end
+
+        destination = Vector3.new(destination.X, floorY, destination.Z)
+        local safePadding = Vector3.new(root.Size.X * 0.5 + 0.65, root.Size.Y * 0.25, root.Size.Z * 0.5 + 0.65)
+        if not isPositionInSelectedArea(destination, safePadding) then
+            return nil
+        end
+
+        return CFrame.lookAt(destination, Vector3.new(chickenPosition.X, destination.Y, chickenPosition.Z))
+    end
+
+    local function startChickenTween(root, humanoid, target, chickenPosition)
+        if not root or not humanoid or not target or not chickenPosition then
+            return false
+        end
+
+        cancelChickenTween()
+
+        local goalOk, goalCFrame = pcall(getChickenApproachCFrame, root, humanoid, chickenPosition)
+        if not goalOk or not goalCFrame then
+            if not goalOk then
+                warn("[Fight Chickens] Could not calculate chicken approach position:", goalCFrame)
+            end
+            State.nextChickenCheck = os.clock() + 1
+            return false
+        end
+
+        local distance = (goalCFrame.Position - root.Position).Magnitude
+        if distance < 1 then
+            State.lastChickenTarget = target
+            return true
+        end
+
+        local duration = math.clamp(distance / 34, 0.3, 4.5)
+        local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local ok, tween = pcall(function()
+            return TweenService:Create(root, tweenInfo, {CFrame = goalCFrame})
+        end)
+
+        if not ok or not tween then
+            warn("[Fight Chickens] Could not create chicken movement tween:", tween)
+            State.nextChickenCheck = os.clock() + 1
+            return false
+        end
+
+        State.chickenTweenToken = State.chickenTweenToken + 1
+        local token = State.chickenTweenToken
+        State.chickenTween = tween
+        State.chickenTweenTarget = target
+        State.chickenTweenRoot = root
+        State.chickenTweenTargetPosition = chickenPosition
+
+        tween.Completed:Connect(function(playbackState)
+            if token ~= State.chickenTweenToken or State.chickenTween ~= tween then
+                return
+            end
+
+            State.chickenTween = nil
+            State.chickenTweenTarget = nil
+            State.chickenTweenRoot = nil
+            State.chickenTweenTargetPosition = nil
+
+            if playbackState == Enum.PlaybackState.Completed then
+                local folder = Workspace:FindFirstChild("Horde")
+                local alive = folder and isChickenAlive(target, folder)
+                State.lastChickenTarget = alive and target or nil
+            end
+        end)
+
+        local playOk, playError = pcall(function()
+            tween:Play()
+        end)
+        if not playOk then
+            cancelChickenTween()
+            warn("[Fight Chickens] Chicken movement tween failed:", playError)
+            State.nextChickenCheck = os.clock() + 1
+            return false
+        end
+
+        return true
+    end
+
+    local function keepPlayerInsideSelectedArea(now)
+        if not State.autoFarm or not State.areaReady or State.traveling or now < State.nextAreaCheck then
+            return
+        end
+
+        State.nextAreaCheck = now + AREA_BOUNDARY_CHECK_INTERVAL
+
+        local _, root = getCharacterRoot()
+        if not root or isRootSafelyInsideSelectedArea(root) then
+            return
+        end
+
+        notify("Returning to farming area", "You left the selected area. Moving you back inside.", 3)
+        if not travelToSelectedArea("boundary") then
+            State.nextAreaCheck = now + 2
+        end
+    end
+
+    local function forcePeriodicAreaReturn(now)
+        if not State.autoFarm or not State.areaReady or State.traveling or now < State.nextAreaReturn then
+            return
+        end
+
+        State.nextAreaReturn = now + AREA_RETURN_INTERVAL
+        if not travelToSelectedArea("periodic") then
+            State.nextAreaReturn = now + 2
+        end
+    end
+
+    local function updateChickenTween(now)
+        if not State.autoFarm or not State.tweenToChickens then
+            if State.chickenTween then
+                cancelChickenTween()
+            end
+            return
+        end
+
+        if State.traveling or not State.areaReady then
+            return
+        end
+
+        if now < State.nextChickenCheck then
+            return
+        end
+        State.nextChickenCheck = now + 0.35
+
+        local _, root, humanoid = getCharacterRoot()
+        if not root then
+            cancelChickenTween()
+            State.lastChickenTarget = nil
+            return
+        end
+
+        local target, targetPosition = getNearestChicken(root.Position)
+        if not target or not targetPosition then
+            cancelChickenTween()
+            State.lastChickenTarget = nil
+            return
+        end
+
+        if State.chickenTween then
+            local sameTarget = State.chickenTweenTarget == target and State.chickenTweenRoot == root
+            local targetMoved = State.chickenTweenTargetPosition and (State.chickenTweenTargetPosition - targetPosition).Magnitude > 6
+            if sameTarget and not targetMoved then
+                return
+            end
+            cancelChickenTween()
+        end
+
+        local distance = horizontalDistance(root.Position, targetPosition)
+        if distance <= 8.5 then
+            State.lastChickenTarget = target
+            return
+        end
+
+        State.lastChickenTarget = target
+        startChickenTween(root, humanoid, target, targetPosition)
+    end
+
+    local function setAutoFarm(enabled)
+        local desired = enabled == true
+        if State.autoFarm == desired then
+            if not desired then
+                cancelChickenTween()
+            end
+            return true
+        end
+
+        if desired then
+            if not travelToSelectedArea("farm") then
+                if AutoFarmToggle then
+                    pcall(function()
+                        AutoFarmToggle:Set(false)
+                    end)
+                end
+                return false
+            end
+
+            State.autoFarm = true
+            State.farmStartedAt = os.clock()
+            State.nextChickenCheck = State.farmStartedAt + 2
+            State.nextAreaReturn = State.farmStartedAt + AREA_RETURN_INTERVAL
+            setAutoSwing(true)
+
+            local _, _, areaLabel = resolveSelectedArea()
+            notify("Auto Farm enabled", "Target: " .. tostring(areaLabel or State.selectedArea) .. ".", 4)
+        else
+            State.autoFarm = false
+            State.farmStartedAt = 0
+            State.lastChickenTarget = nil
+            cancelChickenTween()
+            setAutoSwing(false)
+
+            if AutoFarmToggle then
+                pcall(function()
+                    AutoFarmToggle:Set(false)
+                end)
+            end
+
+            notify("Auto Farm disabled", "Farming and chicken targeting stopped.")
+        end
+
+        return true
+    end
+    Env.FightChickensEnemyKilledConnection = connectEnemyKilledSignal()
+
+    local FarmingTab = Window:CreateTab({name = "Farming"})
+
+    FarmingTab:CreateSection({name = "Farming Setup"})
+    FarmingTab:CreateDropdown({
+        name = "Farming Area",
+        options = AreaOptions,
+        value = State.selectedArea,
+        callback = function(value)
+            if not AreaTargets[value] and value ~= "Highest Unlocked Area" then
+                return
+            end
+
+            State.selectedArea = value
+            if not travelToSelectedArea("selection") and State.autoFarm then
+                setAutoFarm(false)
+            end
+        end
+    })
+    FarmingTab:CreateButton({
+        name = "Check Area Progression",
+        callback = function()
+            local data = getPlayerData()
+            local unlocked = readPlayerDataNumber(data, "UnlockedZone")
+            local highest = readPlayerDataNumber(data, "HighestZone")
+            local muddyOpen = 0
+            if data and AreaUtil and type(AreaUtil.Open) == "function" then
+                local ok, value = pcall(AreaUtil.Open, data, 2)
+                if ok then
+                    muddyOpen = tonumber(value) or 0
+                end
+            end
+
+            local zoneId = getUnlockedZone()
+            local areaId = getHighestUnlockedFarmArea(zoneId)
+            local targetLabel = getAreaLabel(zoneId, areaId)
+            notify(
+                "Area Progression",
+                string.format(
+                    "UnlockedZone: %s | HighestZone: %s | Muddy Open: %s | Auto Target: %s",
+                    tostring(unlocked or "unavailable"),
+                    tostring(highest or "unavailable"),
+                    tostring(muddyOpen),
+                    targetLabel
+                ),
+                8
+            )
+        end
+    })
+    FarmingTab:CreateButton({
+        name = "Teleport to Selected Area",
+        callback = function()
+            travelToSelectedArea("manual")
+        end
+    })
+    FarmingTab:CreateToggle({
+        name = "Move Between Chickens",
+        value = true,
+        callback = function(value)
+            State.tweenToChickens = value == true
+            State.lastChickenTarget = nil
+            cancelChickenTween()
+            notify("Movement", State.tweenToChickens and "Automatic movement enabled." or "Automatic movement disabled.")
+        end
+    })
+    FarmingTab:CreateSection({name = "Combat and Automation"})
+    FarmingTab:CreateToggle({
+        name = "Auto Swing",
+        value = false,
+        callback = function(value)
+            setAutoSwing(value)
+        end
+    })
+    FarmingTab:CreateToggle({
+        name = "Auto Roll",
+        value = false,
+        callback = function(value)
+            setAutoRoll(value)
+        end
+    })
+    FarmingTab:CreateSlider({
+        name = "Stop After (Minutes, 0 = Never)",
+        increment = 1,
+        range = {0, 240},
+        value = 0,
+        suffix = " min",
+        callback = function(value)
+            State.farmLimitMinutes = math.max(0, tonumber(value) or 0)
+        end
+    })
+    AutoFarmToggle = FarmingTab:CreateToggle({
+        name = "Auto Farm",
+        value = false,
+        callback = function(value)
+            local ok, result = pcall(setAutoFarm, value)
+            if not ok then
+                warn("[Fight Chickens] Auto Farm callback failed:", result)
+                State.autoFarm = false
+                State.farmStartedAt = 0
+                State.travelToken = State.travelToken + 1
+                State.traveling = false
+                State.areaReady = false
+                State.activeAreaParts = nil
+                State.lastChickenTarget = nil
+                pcall(cancelChickenTween)
+                pcall(setAutoSwing, false)
+                if AutoFarmToggle then
+                    pcall(function()
+                        AutoFarmToggle:Set(false)
+                    end)
+                end
+                notify("Auto Farm error", tostring(result), 6)
+            end
+        end
+    })
+    FarmingTab:CreateButton({
+        name = "Stop All Automation",
+        callback = function()
+            setAutoFarm(false)
+            State.returnToSelectedArea = false
+            State.travelToken = State.travelToken + 1
+            State.traveling = false
+            State.areaReady = false
+            State.activeAreaParts = nil
+            State.lastChickenTarget = nil
+            cancelChickenTween()
+            setAutoRoll(false)
+            setAutoSwing(false)
+        end
+    })
+
+    Env.FightChickensFarmConnection = RunService.Heartbeat:Connect(function()
+        local now = os.clock()
+
+        if State.autoSwing and now >= State.nextSwing then
+            State.nextSwing = now + 0.05
+            local _, root = getCharacterRoot()
+            if root then
+                local ok, err = pcall(function()
+                    SlashSignal:Fire(false, true)
+                end)
+                if not ok then
+                    State.autoSwing = false
+                    warn("[Fight Chickens] Manual Auto Swing stopped:", err)
+                    notify("Auto Swing stopped", tostring(err))
+                end
+            end
+        end
+
+        if State.autoFarm and State.areaReady and not State.traveling then
+            local boundaryOk, boundaryError = pcall(keepPlayerInsideSelectedArea, now)
+            if not boundaryOk then
+                warn("[Fight Chickens] Area boundary check failed:", boundaryError)
+                State.nextAreaCheck = now + 1.5
+            end
+        end
+
+        if State.autoFarm and State.areaReady and not State.traveling
+            and now >= State.nextAreaReturn then
+            local refreshOk, refreshError = pcall(forcePeriodicAreaReturn, now)
+            if not refreshOk then
+                warn("[Fight Chickens] Periodic area return failed:", refreshError)
+                State.nextAreaReturn = now + 2
+            end
+        end
+
+        if State.autoFarm and State.tweenToChickens and State.areaReady
+            and not State.traveling and now >= State.nextChickenCheck then
+            local movementOk, movementError = pcall(updateChickenTween, now)
+            if not movementOk then
+                cancelChickenTween()
+                State.nextChickenCheck = now + 1
+                warn("[Fight Chickens] Chicken movement update failed:", movementError)
+            end
+        end
+
+        if State.autoFarm and State.farmLimitMinutes > 0 and State.farmStartedAt > 0
+            and now >= State.nextSessionCheck then
+            State.nextSessionCheck = now + 1
+            if now - State.farmStartedAt >= State.farmLimitMinutes * 60 then
+                setAutoFarm(false)
+                notify("Farm Session", "Session time limit reached.")
+            end
+        end
+    end)
+
+    Env.FightChickensCharacterConnection = LocalPlayer.CharacterAdded:Connect(function()
+        State.travelToken = State.travelToken + 1
+        cancelChickenTween()
+        State.lastChickenTarget = nil
+        State.areaReady = false
+        State.activeAreaParts = nil
+        State.traveling = false
+        State.nextChickenCheck = os.clock() + 2
+
+        if State.returnToSelectedArea then
+            task.delay(1.25, function()
+                if State.returnToSelectedArea then
+                    travelToSelectedArea("respawn")
+                end
+            end)
+        end
+    end)
+
+    Env.FightChickensFarmCleanup = function()
+        State.autoFarm = false
+        State.autoSwing = false
+        State.returnToSelectedArea = false
+        State.areaReady = false
+        State.activeAreaParts = nil
+        State.traveling = false
+        State.travelToken = State.travelToken + 1
+        State.farmStartedAt = 0
+        cancelChickenTween()
+
+        if Env.FightChickensFarmConnection then
+            pcall(function()
+                Env.FightChickensFarmConnection:Disconnect()
+            end)
+            Env.FightChickensFarmConnection = nil
+        end
+
+        if Env.FightChickensCharacterConnection then
+            pcall(function()
+                Env.FightChickensCharacterConnection:Disconnect()
+            end)
+            Env.FightChickensCharacterConnection = nil
+        end
+
+        if Env.FightChickensEnemyKilledConnection then
+            pcall(function()
+                Env.FightChickensEnemyKilledConnection:Disconnect()
+            end)
+            Env.FightChickensEnemyKilledConnection = nil
+        end
+
+        if RollNetworker and type(RollNetworker.fetch) == "function" then
+            pcall(function()
+                RollNetworker:fetch("SetAuto", false)
+            end)
+        end
+        if Env.FightChickensFarmCleanup then
+            Env.FightChickensFarmCleanup = nil
+        end
+    end
+
+    notify("Ready", "Choose a farming area, then enable Auto Farm.", 5)
+end
+
+local FarmingOk, FarmingError = xpcall(setupFarming, debug.traceback)
+if not FarmingOk then
+    warn("[GODS] Farming setup failed:", FarmingError)
+end
+
+local function setupRewards()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Players = game:GetService("Players")
+    local Env = (type(getgenv) == "function" and getgenv()) or _G
+    local LocalPlayer = Players.LocalPlayer
+
+    local State = {
+        Alive = true,
+        AutoDailyWheel = false,
+        AutoTraitWheel = false,
+        AutoStyleWheel = false,
+        AutoPlaytime = false,
+        AutoIndex = false,
+        SpinBusy = false,
+        PlaytimeBusy = false,
+        IndexBusy = false,
+        NextSpinAt = 0,
+        NextIndexAt = 0,
+        IndexPending = {},
+        SelectedArea = nil,
+        Generations = {}
+    }
+
+    local Window = MainWindow
+    local Data
+    local Stats
+    local Networker
+    local ApeiroNum
+    local ZoneConfig
+    local WheelConfig
+    local PremiumConfig
+    local PremiumUtil
+    local PlaytimeConfig
+    local PlaytimeUtil
+    local IndexUtil
+    local VariantConfig
+    local UpgradeTreeUtil
+    local IndexVariants = {}
+    local WheelRemoteFunction
+    local PlaytimeNetworker
+    local IndexRemoteEvent
+    local TeleportNetworker
+    local AreaOptions = {}
+    local AreaIds = {}
+
+    local function log(message, ...)
+        print("[Rewards] " .. string.format(tostring(message), ...))
+    end
+
+    local function notify(title, content, duration)
+        if Window then
+            pcall(function()
+                Window:Notify({
+                    title = title,
+                    content = content,
+                    duration = duration or 3
+                })
+            end)
+        else
+            log("%s: %s", title, content)
+        end
+    end
+
+    local function findChild(parent, name)
+        return parent and parent:FindFirstChild(name)
+    end
+
+    local function safeRequire(module)
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+        local ok, result = pcall(require, module)
+        if ok then
+            return result
+        end
+        warn("[Rewards] Require failed:", module:GetFullName(), result)
+        return nil
+    end
+
+    local function makeNetworker(name, clientObject)
+        if not Networker or not Networker.client or type(Networker.client.new) ~= "function" then
+            return nil
+        end
+        local ok, result = pcall(Networker.client.new, name, clientObject or {})
+        if ok then
+            return result
+        end
+        warn("[Rewards] Networker creation failed:", name, result)
+        return nil
+    end
+
+    local function readValue(container, key)
+        if not container then
+            return nil
+        end
+        local ok, value = pcall(function()
+            return container[key]
+        end)
+        if not ok or value == nil then
+            return nil
+        end
+        local success, result = pcall(function()
+            return value()
+        end)
+        if success then
+            return result
+        end
+        return value
+    end
+
+    local function toNumber(value)
+        local direct = tonumber(value)
+        if direct then
+            return direct
+        end
+        if ApeiroNum and type(ApeiroNum.TryNew) == "function" then
+            local ok, parsed = pcall(ApeiroNum.TryNew, value)
+            if ok and parsed and type(parsed.ToNumber) == "function" then
+                local success, result = pcall(function()
+                    return parsed:ToNumber()
+                end)
+                if success then
+                    return tonumber(result) or 0
+                end
+            end
+        end
+        return 0
+    end
+
+    local function wheelIsUnlocked(wheelData)
+        local bossTickets = readValue(wheelData, "BossTickets")
+        local unlockZone = 1
+        if WheelConfig and WheelConfig.Tickets then
+            unlockZone = tonumber(WheelConfig.Tickets.UnlockZone) or unlockZone
+        end
+        return readValue(bossTickets, tostring(unlockZone)) == true
+    end
+
+    local function goldenTickets()
+        return toNumber(readValue(Data, "GoldenTickets"))
+    end
+
+    local function runWheel(kind)
+        if not State.Alive or State.SpinBusy or os.clock() < State.NextSpinAt or not WheelRemoteFunction then
+            return false
+        end
+
+        local wheelData = readValue(Data, "SpinWheel")
+        if not wheelIsUnlocked(wheelData) then
+            return false
+        end
+
+        if kind == "Normal" then
+            local freeSpins = math.floor(toNumber(readValue(wheelData, "Free")))
+            if freeSpins < 1 then
+                return false
+            end
+        elseif kind == "Trait" then
+            local cost = tonumber(PremiumConfig and PremiumConfig.Trait and PremiumConfig.Trait.Cost) or 60
+            local traitChance = readValue(Stats, "TraitChance")
+            local traits = readValue(Data, "Traits")
+            local open = false
+            if PremiumUtil and type(PremiumUtil.TraitsOpen) == "function" then
+                local ok, result = pcall(PremiumUtil.TraitsOpen, traitChance, traits)
+                open = ok and result == true
+            end
+            if not open or goldenTickets() < cost then
+                return false
+            end
+        elseif kind == "Style" then
+            local cost = tonumber(PremiumConfig and PremiumConfig.Style and PremiumConfig.Style.Cost) or 50
+            local openStyles = 0
+            if PremiumUtil and type(PremiumUtil.OpenStyles) == "function" then
+                local soulOk, soul = pcall(PremiumUtil.OpenStyles, Data, "Soul")
+                local legendOk, legend = pcall(PremiumUtil.OpenStyles, Data, "Legend")
+                if soulOk and type(soul) == "table" then
+                    openStyles = openStyles + #soul
+                end
+                if legendOk and type(legend) == "table" then
+                    openStyles = openStyles + #legend
+                end
+            end
+            if openStyles <= 0 or goldenTickets() < cost then
+                return false
+            end
+        else
+            return false
+        end
+
+        State.SpinBusy = true
+        local ok, result = pcall(function()
+            if kind == "Normal" then
+                return WheelRemoteFunction:InvokeServer("Spin")
+            end
+            return WheelRemoteFunction:InvokeServer("Spin", kind)
+        end)
+        State.SpinBusy = false
+
+        if not ok then
+            State.NextSpinAt = os.clock() + 3
+            warn("[Rewards] " .. kind .. " wheel request failed:", result)
+            return false
+        end
+
+        if type(result) == "table" then
+            local spinSeconds = tonumber(WheelConfig and WheelConfig.SpinSeconds) or 5.5
+            if kind ~= "Normal" then
+                spinSeconds = tonumber(PremiumConfig and PremiumConfig.SpinSeconds) or spinSeconds
+            end
+            State.NextSpinAt = os.clock() + spinSeconds + 0.75
+            log("%s wheel spin accepted.", kind)
+            return true
+        end
+
+        State.NextSpinAt = os.clock() + 3
+        if type(result) == "string" and result ~= "" then
+            log("%s wheel skipped: %s", kind, result)
+        else
+            log("%s wheel returned no prize; retrying after cooldown.", kind)
+        end
+        return false
+    end
+
+    local function getPlaytimeData()
+        local daily = readValue(Data, "DailyRewards")
+        local claimed = readValue(daily, "Claimed")
+        if type(claimed) ~= "table" then
+            claimed = {}
+        end
+        local startTime = LocalPlayer:GetAttribute("PlaytimeStart")
+        local elapsed = 0
+        if type(startTime) == "number" and PlaytimeUtil and type(PlaytimeUtil.Played) == "function" then
+            local ok, result = pcall(PlaytimeUtil.Played, startTime)
+            if ok then
+                elapsed = tonumber(result) or 0
+            end
+        end
+        return claimed, elapsed
+    end
+
+    local function claimPlaytimeRewards()
+        if not State.Alive or State.PlaytimeBusy or not PlaytimeNetworker
+            or type(PlaytimeConfig) ~= "table" or type(PlaytimeConfig.Rewards) ~= "table"
+            or not PlaytimeUtil or type(PlaytimeUtil.Page) ~= "function"
+            or type(PlaytimeUtil.PageOpen) ~= "function" then
+            return
+        end
+
+        State.PlaytimeBusy = true
+        local ok, err = xpcall(function()
+            local claimed, elapsed = getPlaytimeData()
+            local newlyClaimed = 0
+
+            for index, reward in ipairs(PlaytimeConfig.Rewards) do
+                if not State.Alive or not State.AutoPlaytime then
+                    break
+                end
+                if type(reward) ~= "table" or claimed[index] == true then
+                    continue
+                end
+
+                local requiredSeconds = (tonumber(reward.Minutes) or math.huge) * 60
+                if elapsed < requiredSeconds then
+                    continue
+                end
+
+                local pageOk, page = pcall(PlaytimeUtil.Page, index)
+                if not pageOk then
+                    continue
+                end
+                local openOk, pageOpen = pcall(PlaytimeUtil.PageOpen, page, claimed)
+                if not openOk or pageOpen ~= true then
+                    continue
+                end
+
+                local claimOk, result = pcall(function()
+                    return PlaytimeNetworker:fetch("Claim", index)
+                end)
+                if claimOk and result then
+                    claimed[index] = true
+                    newlyClaimed = newlyClaimed + 1
+                    log("Playtime reward %d claimed.", index)
+                    task.wait(0.2)
+                elseif not claimOk then
+                    warn("[Rewards] Playtime claim failed:", index, result)
+                end
+            end
+
+            if newlyClaimed > 0 then
+                notify("Playtime Rewards", "Claimed: " .. tostring(newlyClaimed), 3)
+            end
+        end, debug.traceback)
+        State.PlaytimeBusy = false
+        if not ok then
+            warn("[Rewards] Playtime loop error:", err)
+        end
+    end
+
+    local function buildIndexVariants()
+        table.clear(IndexVariants)
+        if type(VariantConfig) ~= "table" then
+            return
+        end
+
+        local ordered = {}
+        for name, config in pairs(VariantConfig) do
+            if type(name) == "string" and type(config) == "table" then
+                ordered[#ordered + 1] = {
+                    Name = name,
+                    Order = tonumber(config.Order) or math.huge
+                }
+            end
+        end
+
+        table.sort(ordered, function(a, b)
+            if a.Order == b.Order then
+                return a.Name < b.Name
+            end
+            return a.Order < b.Order
+        end)
+
+        for _, entry in ipairs(ordered) do
+            IndexVariants[#IndexVariants + 1] = entry.Name
+        end
+    end
+
+    local function hasIndexUnlock(upgrades, unlockName)
+        if not UpgradeTreeUtil or type(UpgradeTreeUtil.HasUnlock) ~= "function" then
+            return true
+        end
+        local ok, unlocked = pcall(UpgradeTreeUtil.HasUnlock, upgrades, unlockName)
+        return not ok or unlocked == true
+    end
+
+    local function claimIndexRewards()
+        if not State.Alive or not State.AutoIndex or State.IndexBusy
+            or not IndexRemoteEvent or not IndexUtil or type(IndexUtil.Claimable) ~= "function"
+            or #IndexVariants == 0 then
+            return
+        end
+
+        if os.clock() < State.NextIndexAt then
+            return
+        end
+
+        local statistics = readValue(Data, "Statistics")
+        local rolls = readValue(statistics, "WeaponRolls")
+        local weapons = readValue(Data, "Weapons")
+        local milestones = readValue(Data, "IndexMilestones")
+        local upgrades = readValue(Data, "Upgrades")
+        if type(rolls) ~= "table" or type(weapons) ~= "table"
+            or type(milestones) ~= "table" or type(upgrades) ~= "table" then
+            return
+        end
+
+        if not hasIndexUnlock(upgrades, "Index") then
+            return
+        end
+
+        State.IndexBusy = true
+        local sentCount = 0
+        local ok, err = xpcall(function()
+            for _, variant in ipairs(IndexVariants) do
+                if not State.Alive or not State.AutoIndex then
+                    break
+                end
+
+                local config = VariantConfig[variant]
+                if type(config) ~= "table" or config.ComingSoon == true
+                    or not hasIndexUnlock(upgrades, config.Unlock or variant) then
+                    continue
+                end
+
+                local claimed = toNumber(readValue(milestones, variant))
+                local pending = State.IndexPending[variant]
+                if pending and claimed > pending.Claimed then
+                    State.IndexPending[variant] = nil
+                    pending = nil
+                end
+
+                local checkOk, claimable = pcall(IndexUtil.Claimable, variant, rolls, weapons, claimed)
+                if not checkOk then
+                    warn("[Rewards] " .. variant .. " index eligibility check failed:", claimable)
+                    continue
+                end
+
+                if (tonumber(claimable) or 0) <= 0 then
+                    if pending and os.clock() - pending.At >= 20 then
+                        State.IndexPending[variant] = nil
+                    end
+                    continue
+                end
+
+                if pending and os.clock() - pending.At < 15 then
+                    continue
+                end
+
+                local sendOk, sendError = pcall(function()
+                    IndexRemoteEvent:FireServer("Claim", variant)
+                end)
+                if sendOk then
+                    State.IndexPending[variant] = {
+                        Claimed = claimed,
+                        At = os.clock()
+                    }
+                    sentCount = sentCount + 1
+                    log("%s index reward claim sent (%d ready).", variant, tonumber(claimable) or 0)
+                    task.wait(0.2)
+                else
+                    warn("[Rewards] " .. variant .. " index claim failed:", sendError)
+                end
+            end
+        end, debug.traceback)
+
+        State.IndexBusy = false
+        State.NextIndexAt = os.clock() + (sentCount > 0 and 4 or 2)
+        if not ok then
+            warn("[Rewards] Index claim loop failed:", err)
+        elseif sentCount > 0 then
+            notify("Index Rewards", "Claim requests sent: " .. tostring(sentCount), 3)
+        end
+    end
+
+    local function buildAreaOptions()
+        table.clear(AreaOptions)
+        table.clear(AreaIds)
+
+        local zones = ZoneConfig and ZoneConfig.Zones
+        if type(zones) ~= "table" then
+            return
+        end
+
+        local ordered = {}
+        for zoneId, zone in pairs(zones) do
+            local id = tonumber(zoneId)
+            if id and type(zone) == "table" then
+                ordered[#ordered + 1] = {
+                    Id = id,
+                    Name = tostring(zone.Name or ("Area " .. tostring(id)))
+                }
+            end
+        end
+
+        table.sort(ordered, function(a, b)
+            return a.Id < b.Id
+        end)
+
+        for _, zone in ipairs(ordered) do
+            local label = string.format("%d. %s", zone.Id, zone.Name)
+            AreaOptions[#AreaOptions + 1] = label
+            AreaIds[label] = zone.Id
+        end
+    end
+
+    local function teleportToSelectedArea()
+        local zoneId = State.SelectedArea and AreaIds[State.SelectedArea]
+        if not zoneId then
+            notify("Teleport", "Select an area first.", 3)
+            return
+        end
+
+        local unlockedZone = math.floor(toNumber(readValue(Data, "UnlockedZone")))
+        if zoneId > unlockedZone then
+            notify("Teleport", "That area is locked. Unlock it in-game first.", 3)
+            return
+        end
+
+        if not TeleportNetworker then
+            notify("Teleport", "Teleport client is not ready.", 4)
+            return
+        end
+
+        local ok, err = pcall(function()
+            TeleportNetworker:fire("Teleport", zoneId)
+        end)
+        if ok then
+            notify("Teleport", "Teleport request sent: " .. State.SelectedArea, 3)
+        else
+            warn("[Rewards] Teleport failed:", err)
+            notify("Teleport failed", tostring(err), 5)
+        end
+    end
+
+    local function startLoop(key, interval, callback)
+        State.Generations[key] = (State.Generations[key] or 0) + 1
+        local generation = State.Generations[key]
+        task.spawn(function()
+            while State.Alive and State[key] and State.Generations[key] == generation do
+                local ok, err = pcall(callback)
+                if not ok then
+                    warn("[Rewards] " .. key .. " loop failed:", err)
+                end
+                task.wait(interval)
+            end
+        end)
+    end
+
+    local function setToggle(key, enabled, interval, callback)
+        State[key] = enabled == true
+        State.Generations[key] = (State.Generations[key] or 0) + 1
+        if State[key] then
+            startLoop(key, interval, callback)
+            notify(key, "Enabled.", 2)
+        else
+            notify(key, "Disabled.", 2)
+        end
+    end
+
+    local Modules = ReplicatedStorage:WaitForChild("Modules")
+    local Systems = ReplicatedStorage:WaitForChild("Systems")
+    local Packages = ReplicatedStorage:WaitForChild("Packages")
+    local PlayerModules = findChild(Modules, "Player")
+    local GameModules = findChild(Modules, "Game")
+    local PlaytimeSystem = findChild(Systems, "PlaytimeRewardSystem")
+    local IndexSystem = findChild(Systems, "WeaponIndexSystem")
+    local WheelSystem = findChild(Systems, "SpinWheelSystem")
+    local TeleportSystem = findChild(Systems, "TeleportSystem")
+
+    Networker = safeRequire(findChild(Packages, "Networker"))
+    ApeiroNum = safeRequire(findChild(Packages, "ApeiroNum"))
+    local DataModule = safeRequire(findChild(PlayerModules, "PlayerData"))
+    local StatsModule = safeRequire(findChild(PlayerModules, "PlayerStats"))
+    Data = DataModule and DataModule.client
+    Stats = StatsModule and StatsModule.client
+    ZoneConfig = safeRequire(findChild(GameModules, "ZoneConfig"))
+    WheelConfig = safeRequire(findChild(WheelSystem, "SpinWheelConfig"))
+    PremiumConfig = safeRequire(findChild(WheelSystem, "SpinWheelPremiumConfig"))
+    PremiumUtil = safeRequire(findChild(WheelSystem, "SpinWheelPremiumUtil"))
+    PlaytimeConfig = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardConfig"))
+    PlaytimeUtil = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardUtil"))
+    IndexUtil = safeRequire(findChild(IndexSystem, "WeaponIndexUtil"))
+    VariantConfig = safeRequire(findChild(GameModules, "VariantConfig"))
+    local UpgradeTreeSystem = findChild(Systems, "UpgradeTreeSystem")
+    UpgradeTreeUtil = safeRequire(findChild(UpgradeTreeSystem, "UpgradeTreeUtil"))
+
+    local PlaytimeClient = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardClient"))
+    local TeleportClient = safeRequire(findChild(TeleportSystem, "TeleportClient"))
+
+    PlaytimeNetworker = makeNetworker("PlaytimeReward", PlaytimeClient)
+    TeleportNetworker = makeNetworker("Teleport", TeleportClient)
+
+    local RemoteRoot = Packages:WaitForChild("Networker"):WaitForChild("_remotes")
+    WheelRemoteFunction = RemoteRoot:WaitForChild("SpinWheel"):WaitForChild("RemoteFunction")
+    IndexRemoteEvent = RemoteRoot:WaitForChild("WeaponIndex"):WaitForChild("RemoteEvent")
+
+    buildAreaOptions()
+    buildIndexVariants()
+
+    local uiOk, uiError = pcall(function()
+        local tab = Window:CreateTab({name = "Rewards & Teleport"})
+
+        tab:CreateToggle({
+            name = "Auto Daily Wheel Spin",
+            value = false,
+            callback = function(value)
+                setToggle("AutoDailyWheel", value, 2, function()
+                    runWheel("Normal")
+                end)
+            end
+        })
+
+        tab:CreateToggle({
+            name = "Auto Trait Wheel Spin",
+            value = false,
+            callback = function(value)
+                setToggle("AutoTraitWheel", value, 6, function()
+                    runWheel("Trait")
+                end)
+            end
+        })
+
+        tab:CreateToggle({
+            name = "Auto Style Wheel",
+            value = false,
+            callback = function(value)
+                setToggle("AutoStyleWheel", value, 6, function()
+                    runWheel("Style")
+                end)
+            end
+        })
+
+        tab:CreateToggle({
+            name = "Auto Claim Playtime Rewards",
+            value = false,
+            callback = function(value)
+                setToggle("AutoPlaytime", value, 2, claimPlaytimeRewards)
+            end
+        })
+
+        tab:CreateToggle({
+            name = "Auto Claim Index Rewards",
+            value = false,
+            callback = function(value)
+                setToggle("AutoIndex", value, 3, claimIndexRewards)
+            end
+        })
+
+        tab:CreateDropdown({
+            name = "Select Area To Teleport",
+            options = AreaOptions,
+            value = State.SelectedArea,
+            placeholder = "Select an area",
+            callback = function(value)
+                State.SelectedArea = value
+            end
+        })
+
+        tab:CreateButton({
+            name = "Teleport to Selected Area",
+            callback = teleportToSelectedArea
+        })
+    end)
+
+    if not uiOk then
+        State.Alive = false
+        warn("[Rewards] UI setup failed:", uiError)
+        return
+    end
+
+    local function cleanup()
+        State.Alive = false
+        for key in pairs(State.Generations) do
+            State.Generations[key] = State.Generations[key] + 1
+        end
+        State.AutoDailyWheel = false
+        State.AutoTraitWheel = false
+        State.AutoStyleWheel = false
+        State.AutoPlaytime = false
+        State.AutoIndex = false
+        if Env.FightChickensRewardsCleanup == cleanup then
+            Env.FightChickensRewardsCleanup = nil
+        end
+    end
+
+    Env.FightChickensRewardsCleanup = cleanup
+
+    log("Ready. Areas listed: %d | Index variants: %d", #AreaOptions, #IndexVariants)
+    if #IndexVariants == 0 then
+        warn("[Rewards] VariantConfig did not load; Index auto-claim cannot scan variants.")
+    end
+    notify("Ready", "Enable the reward controls or select an area to teleport.", 4)
+end
+
+local RewardsOk, RewardsError = xpcall(setupRewards, debug.traceback)
+if not RewardsOk then
+    warn("[GODS] Rewards setup failed:", RewardsError)
+end
+
+print("[GODS] [GODS👑] Fight Chickens!!! loaded by Ovei")
+if not MainClosed then
+    pcall(function()
+        MainWindow:Notify({title = "Ready", content = "All feature tabs have been initialized.", duration = 5})
+    end)
+end
