@@ -2598,8 +2598,7 @@ local function setupFarming()
     end
 
     uiCreate(FarmingTab, "CreateSection", {
-        name = "Farming Setup",
-        description = "Select an area and configure how the farming character moves."
+        name = "Main",
     })
     uiCreate(FarmingTab, "CreateDropdown", {
         name = "Farming Area",
@@ -2679,8 +2678,7 @@ local function setupFarming()
         end
     })
     uiCreate(FarmingTab, "CreateSection", {
-        name = "Combat and Automation",
-        description = "Configure automatic attacks, rolling, farming, and session limits."
+        name = "Farming",
     })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Swing",
@@ -3474,8 +3472,7 @@ local function setupRewards()
     State.SelectedArea = AreaOptions[1]
 
     uiCreate(tab, "CreateSection", {
-        name = "Wheel Spins",
-        description = "Use free spins first, then use tickets when the selected wheel allows it."
+        name = "Spins",
     })
     uiCreate(tab, "CreateToggle", {
             name = "Auto Daily Wheel Spin",
@@ -3530,7 +3527,6 @@ local function setupRewards()
 
     uiCreate(teleportTab, "CreateSection", {
         name = "Area Teleport",
-        description = "Select a configured world and teleport after checking unlock progress."
     })
     uiCreate(teleportTab, "CreateDropdown", {
             name = "Select Area To Teleport",
