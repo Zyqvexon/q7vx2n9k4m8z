@@ -936,72 +936,93 @@ local function setupQuest()
     end
 
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
     local State = {
+        Alive = true,
         Enabled = false,
         Generation = 0,
-        Interval = 2
+        Interval = 3,
+        Busy = false,
+        NextAttemptAt = 0,
+        FailureCount = 0,
+        LastError = nil,
+        Remote = nil
     }
-
-    local QuestClient
-    local QuestClientUnavailableNotified = false
-    local LastClaimError
 
     local function notify(title, content)
         logRuntimeNotice("Auto Quest", title, content)
     end
 
-    local function getQuestClient()
-        local systems = ReplicatedStorage:FindFirstChild("Systems")
-        local questSystem = systems and systems:FindFirstChild("QuestSystem")
-        local module = questSystem and questSystem:FindFirstChild("QuestClient")
-
-        if not module or not module:IsA("ModuleScript") then
-            return nil
+    local function getQuestRemote()
+        if State.Remote and State.Remote.Parent then
+            return State.Remote
         end
 
-        local ok, client = runGameTask(function() return require(module) end)
-        if ok and type(client) == "table" and type(client.ClaimAll) == "function" then
-            return client
+        local packages = ReplicatedStorage:FindFirstChild("Packages")
+        local networker = packages and packages:FindFirstChild("Networker")
+        local remotes = networker and networker:FindFirstChild("_remotes")
+        local quest = remotes and remotes:FindFirstChild("Quest")
+        local remote = quest and quest:FindFirstChild("RemoteFunction")
+
+        if remote and remote:IsA("RemoteFunction") then
+            State.Remote = remote
+            return remote
         end
 
-        if not ok and not QuestClientUnavailableNotified then
-            warn("[Auto Quest] QuestClient require failed:", client)
-        end
-
+        State.Remote = nil
         return nil
     end
 
     local function claimAvailableQuests()
-        if not QuestClient then
-            QuestClient = getQuestClient()
-        end
-
-        if not QuestClient then
-            if not QuestClientUnavailableNotified then
-                QuestClientUnavailableNotified = true
-                notify("Auto Claim Quest unavailable", "The game's quest client is not ready.", 5)
-            end
+        local now = os.clock()
+        if not State.Alive or not State.Enabled or State.Busy or now < State.NextAttemptAt then
             return
         end
 
+        local remote = getQuestRemote()
+        if not remote then
+            State.NextAttemptAt = now + 5
+            return
+        end
+
+        State.Busy = true
+        State.NextAttemptAt = now + math.max(3, State.Interval)
         local ok, result = pcall(function()
-            return QuestClient.ClaimAll()
+            return remote:InvokeServer("ClaimAll")
         end)
+        State.Busy = false
 
         if not ok then
+            State.FailureCount = math.min(State.FailureCount + 1, 5)
+            local delay = math.min(30, 3 * (2 ^ State.FailureCount))
+            State.NextAttemptAt = os.clock() + delay
             local message = tostring(result)
-            if message ~= LastClaimError then
-                LastClaimError = message
-                warn("[Auto Quest] ClaimAll failed:", message)
+            if message ~= State.LastError then
+                State.LastError = message
+                warn("[Auto Quest] ClaimAll request failed:", message)
             end
             return
         end
 
-        LastClaimError = nil
+        if type(result) ~= "number" then
+            State.FailureCount = math.min(State.FailureCount + 1, 5)
+            State.NextAttemptAt = os.clock() + math.min(30, 6 * State.FailureCount)
+            local message = "The ClaimAll remote returned an unexpected response."
+            if State.LastError ~= message then
+                State.LastError = message
+                warn("[Auto Quest]", message)
+            end
+            return
+        end
 
-        local claimed = tonumber(result) or 0
+        State.FailureCount = 0
+        State.LastError = nil
+
+        local claimed = math.max(0, math.floor(result))
         if claimed > 0 then
+            notify("Quests claimed", string.format("Claimed %d quest reward(s).", claimed))
+            State.NextAttemptAt = os.clock() + 1.5
+        else
+            State.NextAttemptAt = os.clock() + math.max(3, State.Interval)
         end
     end
 
@@ -1017,52 +1038,54 @@ local function setupQuest()
 
         State.Enabled = true
         State.Generation = State.Generation + 1
+        State.NextAttemptAt = 0
 
         local generation = State.Generation
         task.spawn(function()
-            while State.Enabled and State.Generation == generation do
+            while State.Alive and State.Enabled and State.Generation == generation do
                 claimAvailableQuests()
-                task.wait(State.Interval)
+                task.wait(0.5)
             end
         end)
     end
 
     uiCreate(tab, "CreateSlider", {
-            name = "Quest Check Interval",
-            description = "Sets how often the script checks for completed quests, in seconds.",
-            increment = 0.5,
-            range = {1, 10},
-            value = State.Interval,
-            suffix = " sec",
-            callback = function(value)
-                State.Interval = math.clamp(tonumber(value) or 2, 1, 10)
-            end
-        })
+        name = "Quest Check Interval",
+        description = "Minimum delay between checks when no quest rewards are ready.",
+        increment = 1,
+        range = {3, 10},
+        value = State.Interval,
+        suffix = " sec",
+        callback = function(value)
+            State.Interval = math.clamp(tonumber(value) or 3, 3, 10)
+        end
+    })
 
     uiCreate(tab, "CreateToggle", {
-            name = "Auto Claim Quest",
-            description = "Automatically claims all quest rewards that are ready to collect.",
-            value = false,
-            callback = function(value)
-                if value == true then
-                    start()
-                    notify("Auto Claim Quest enabled", "Checking for completed quests.", 4)
-                else
-                    stop()
-                    notify("Auto Claim Quest stopped", "Automatic quest claiming is disabled.", 3)
-                end
+        name = "Auto Claim Quest",
+        description = "Automatically claims completed quest rewards using the game's native Quest remote.",
+        value = false,
+        callback = function(value)
+            if value == true then
+                start()
+                notify("Auto Claim Quest enabled", "Checking for completed quest rewards.")
+            else
+                stop()
+                notify("Auto Claim Quest stopped", "Automatic quest claiming is disabled.")
             end
-        })
-    local function cleanup()
-        stop()
+        end
+    })
 
+    local function cleanup()
+        State.Alive = false
+        stop()
+        State.Remote = nil
         if Env.FightChickensAutoQuestCleanup == cleanup then
             Env.FightChickensAutoQuestCleanup = nil
         end
     end
 
     Env.FightChickensAutoQuestCleanup = cleanup
-
 end
 
 local function setupUpgradeAnnouncement()
@@ -1095,7 +1118,9 @@ local function setupAutoRebirth()
         Busy = false,
         Token = 0,
         NextAttemptAt = 0,
-        ApiReady = false,
+        PendingRebirthCount = nil,
+        PendingStartedAt = 0,
+        PendingWarned = false,
         UnavailableWarned = false
     }
 
@@ -1114,44 +1139,47 @@ local function setupAutoRebirth()
     end
 
     local Modules = ReplicatedStorage:FindFirstChild("Modules")
-    local Systems = ReplicatedStorage:FindFirstChild("Systems")
-    local Packages = ReplicatedStorage:FindFirstChild("Packages")
     local PlayerFolder = Modules and Modules:FindFirstChild("Player")
-    local RebirthSystem = Systems and Systems:FindFirstChild("RebirthSystem")
-    local CurrencySystem = Systems and Systems:FindFirstChild("CurrencySystem")
+    local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
+    local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local Packages = ReplicatedStorage:FindFirstChild("Packages")
     local NetworkerPackage = Packages and Packages:FindFirstChild("Networker")
     local RemoteFolder = NetworkerPackage and NetworkerPackage:FindFirstChild("_remotes")
-    local RebirthRemote = RemoteFolder and RemoteFolder:FindFirstChild("Rebirth")
-    local RebirthRemoteFunction = RebirthRemote and RebirthRemote:FindFirstChild("RemoteFunction")
+    local RebirthFolder = RemoteFolder and RemoteFolder:FindFirstChild("Rebirth")
+    local RebirthRemoteFunction = RebirthFolder and RebirthFolder:FindFirstChild("RemoteFunction")
 
-    local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
-    local RebirthUtil = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthUtil"))
-    local RebirthConfig = safeRequire(Modules and Modules:FindFirstChild("Game") and Modules.Game:FindFirstChild("RebirthConfig"))
-    local CurrencyClient = safeRequire(CurrencySystem and CurrencySystem:FindFirstChild("CurrencyClient"))
-    local PlayerData = PlayerDataModule and PlayerDataModule.client
-
-    State.ApiReady = PlayerData ~= nil
-        and RebirthUtil ~= nil
-        and type(RebirthUtil.Affordable) == "function"
-        and CurrencyClient ~= nil
-        and type(CurrencyClient.Get) == "function"
-        and RebirthConfig ~= nil
-        and type(RebirthConfig.MaxRebirths) == "number"
+    State.ApiReady = type(PlayerData) == "table"
+        and type(PlayerData.Rebirths) == "function"
         and RebirthRemoteFunction ~= nil
         and RebirthRemoteFunction:IsA("RemoteFunction")
 
-    local function readPlayerDataValue(name)
-        local ok, value = pcall(function()
-            return PlayerData[name]()
-        end)
+    local function readRebirthCount()
+        local ok, value = pcall(PlayerData.Rebirths)
         if not ok then
-            error("PlayerData." .. name .. "() failed: " .. tostring(value))
+            return nil
         end
-        local number = tonumber(value)
-        if number == nil then
-            error("PlayerData." .. name .. "() returned an invalid value")
+        return tonumber(value)
+    end
+
+    local function getNativeReadyIndicator()
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local mainHud = playerGui and playerGui:FindFirstChild("MainHUD")
+        local rightBar = mainHud and mainHud:FindFirstChild("RightBar")
+        local rebirthButton = rightBar and rightBar:FindFirstChild("Rebirth")
+        local indicator = rebirthButton and rebirthButton:FindFirstChild("Notify")
+        if not indicator or not indicator:IsA("TextLabel") then
+            return nil
         end
-        return number
+        return indicator
+    end
+
+    local function isNativeRebirthReady()
+        local indicator = getNativeReadyIndicator()
+        if not indicator or not indicator.Visible then
+            return false
+        end
+        local count = tonumber(string.match(indicator.Text or "", "%d+"))
+        return count ~= nil and count > 0
     end
 
     local function attemptRebirth()
@@ -1160,65 +1188,73 @@ local function setupAutoRebirth()
         end
         if LocalPlayer:GetAttribute("BossFight") == true
             or LocalPlayer:GetAttribute("Rebirthing") == true then
+            State.NextAttemptAt = os.clock() + 2
             return
         end
         if not State.ApiReady then
             if not State.UnavailableWarned then
                 State.UnavailableWarned = true
-                warn("[Auto Rebirth] Native Rebirth RemoteFunction or required game modules are unavailable.")
+                warn("[Auto Rebirth] Native Rebirth RemoteFunction or PlayerData API is unavailable.")
             end
-            State.NextAttemptAt = os.clock() + 8
+            State.NextAttemptAt = os.clock() + 10
+            return
+        end
+
+        if State.PendingRebirthCount ~= nil then
+            local currentRebirths = readRebirthCount()
+            if currentRebirths ~= nil and currentRebirths > State.PendingRebirthCount then
+                State.PendingRebirthCount = nil
+                State.PendingStartedAt = 0
+                State.PendingWarned = false
+                State.NextAttemptAt = os.clock() + 1.5
+            elseif not State.PendingWarned and os.clock() - State.PendingStartedAt >= 25 then
+                State.PendingWarned = true
+                warn("[Auto Rebirth] The server accepted the request, but PlayerData has not confirmed the rebirth yet. Further requests remain paused to prevent duplicate rebirths.")
+            end
+            return
+        end
+
+        if not isNativeRebirthReady() then
+            State.NextAttemptAt = os.clock() + 0.75
+            return
+        end
+
+        local previousRebirths = readRebirthCount()
+        if previousRebirths == nil then
+            State.NextAttemptAt = os.clock() + 5
             return
         end
 
         State.Busy = true
-        local operationOk, accepted, detail = runGameTask(function()
-            local rebirths = math.max(0, math.floor(readPlayerDataValue("Rebirths")))
-            local highestStage = math.max(0, math.floor(readPlayerDataValue("HighestStage")))
-            local maxRebirths = RebirthConfig.MaxRebirths
-            if rebirths >= maxRebirths then
-                return false, "Maximum rebirths reached."
-            end
+        State.NextAttemptAt = os.clock() + 6
 
-            local coinsOk, coins = pcall(CurrencyClient.Get, "Coins")
-            if not coinsOk or coins == nil then
-                return false, "Coin balance is not ready."
+        local operationOk, acceptedOrError = runGameTask(function()
+            if not isNativeRebirthReady() then
+                return false, "The game's Rebirth ready indicator is no longer active."
             end
-
-            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins, highestStage)
-            if not affordableOk then
-                return false, "Affordability check failed: " .. tostring(affordable)
-            end
-            affordable = tonumber(affordable)
-            if not affordable or affordable < 1 then
-                return false, "Not enough Coins for the next rebirth."
-            end
-            affordable = math.min(math.floor(affordable), maxRebirths - rebirths)
-            if affordable < 1 then
-                return false, "Maximum rebirths reached."
-            end
-
-            local requestOk, result = pcall(function()
-                return RebirthRemoteFunction:InvokeServer("Rebirth", affordable)
+            local ok, response = pcall(function()
+                return RebirthRemoteFunction:InvokeServer("Rebirth", 1)
             end)
-            if not requestOk then
-                return false, "RemoteFunction request failed: " .. tostring(result)
+            if not ok then
+                return false, "RemoteFunction request failed: " .. tostring(response)
             end
-            if result ~= true then
-                return false, "The server rejected the rebirth request."
+            if response ~= true then
+                return false, "The server did not accept the rebirth request."
             end
-
-            return true, string.format("Server accepted %d rebirth(s).", affordable)
+            return true
         end)
 
         State.Busy = false
-        State.NextAttemptAt = os.clock() + (operationOk and accepted and 8 or 3)
         if not operationOk then
-            warn("[Auto Rebirth] Rebirth check failed:", accepted)
-        elseif accepted then
-            notifyWindow("Auto Rebirth", detail or "Rebirth request accepted.", 3)
-        elseif detail and detail ~= "Not enough Coins for the next rebirth." and detail ~= "Maximum rebirths reached." then
-            warn("[Auto Rebirth] Rebirth request was not completed:", detail)
+            State.NextAttemptAt = os.clock() + 12
+            warn("[Auto Rebirth] Remote invocation failed:", acceptedOrError)
+        elseif acceptedOrError then
+            State.PendingRebirthCount = previousRebirths
+            State.PendingStartedAt = os.clock()
+            State.PendingWarned = false
+            State.NextAttemptAt = os.clock() + 2
+        else
+            State.NextAttemptAt = os.clock() + 6
         end
     end
 
@@ -1237,7 +1273,7 @@ local function setupAutoRebirth()
         task.spawn(function()
             while State.Alive and State.Enabled and State.Token == token do
                 attemptRebirth()
-                task.wait(2)
+                task.wait(0.5)
             end
         end)
     end
@@ -1248,7 +1284,7 @@ local function setupAutoRebirth()
 
     uiCreate(tab, "CreateToggle", {
         name = "Auto Rebirth",
-        description = "Automatically submits the game's native rebirth request when enough Coins are available.",
+        description = "Uses the game's own Rebirth ready indicator and sends one native request at a time. No client-side Coin calculation is performed.",
         value = false,
         callback = function(value)
             if value == true then
