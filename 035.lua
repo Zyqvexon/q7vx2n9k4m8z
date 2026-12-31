@@ -1,6 +1,7 @@
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 local MainWindow
 local MainClosed = false
+local WindUILibrary
 
 local NativeWarn = warn
 local RuntimeLogTimes = {}
@@ -76,71 +77,90 @@ local function runGameTask(callback)
     return table.unpack(result, 1, result.n)
 end
 
-local function normalizeUiOptions(options)
-    local normalized = {}
-    local aliases = {
-        name = "Name",
-        description = "Description",
-        callback = "Callback",
-        value = "Default",
-        options = "Options",
-        multiSelect = "MultiSelect",
-        placeholder = "Placeholder",
-        increment = "Increment",
-        suffix = "Suffix",
-        icon = "Icon"
+local function normalizeUiOptions(options, method)
+    options = type(options) == "table" and options or {}
+    local normalized = {
+        Title = tostring(options.name or options.title or ""),
+        Callback = options.callback,
+        Desc = options.description
     }
 
-    for key, value in pairs(options or {}) do
-        local mapped = aliases[key] or key
-        if mapped ~= "range" then
-            normalized[mapped] = value
-        end
+    if options.icon then
+        normalized.Icon = options.icon
     end
 
-    if type(options) == "table" and type(options.range) == "table" then
-        normalized.Min = tonumber(options.range[1])
-        normalized.Max = tonumber(options.range[2])
+    if method == "CreateSlider" then
+        local range = type(options.range) == "table" and options.range or {0, 100}
+        normalized.Step = tonumber(options.increment) or 1
+        normalized.Value = {
+            Min = tonumber(range[1]) or 0,
+            Max = tonumber(range[2]) or 100,
+            Default = tonumber(options.value) or tonumber(range[1]) or 0
+        }
+        if options.suffix and options.suffix ~= "" then
+            local suffix = tostring(options.suffix):gsub("^%s*(.-)%s*$", "%1")
+            normalized.Title = normalized.Title .. " (" .. suffix .. ")"
+        end
+    elseif method == "CreateDropdown" then
+        normalized.Values = type(options.options) == "table" and options.options or {}
+        normalized.Value = options.value
+        normalized.Multi = options.multiSelect == true
+        normalized.AllowNone = options.allowNone ~= false
+    elseif method == "CreateToggle" then
+        normalized.Value = options.value == true
     end
 
     return normalized
 end
 
 local function uiCreate(target, method, options)
-    assert(type(target) == "table" and target.GraphiteTab, "Graphite tab is unavailable: " .. tostring(method))
+    assert(type(target) == "table" and target.WindTab, "WindUI tab is unavailable: " .. tostring(method))
 
-    local normalized = normalizeUiOptions(options)
     if method == "CreateSection" then
-        target.ActiveSection = target.GraphiteTab:CreateSection(normalized)
+        target.ActiveSection = target.WindTab:Section({
+            Title = tostring((options and (options.name or options.title)) or target.DefaultSectionName),
+            Opened = true
+        })
         return target.ActiveSection
     end
 
     if not target.ActiveSection then
-        target.ActiveSection = target.GraphiteTab:CreateSection({Name = target.DefaultSectionName})
+        target.ActiveSection = target.WindTab:Section({
+            Title = target.DefaultSectionName,
+            Opened = true
+        })
     end
 
-    local container = target.ActiveSection
+    local methods = {
+        CreateToggle = "Toggle",
+        CreateDropdown = "Dropdown",
+        CreateSlider = "Slider",
+        CreateButton = "Button",
+        CreateText = "Paragraph"
+    }
+    local elementMethod = methods[method]
+    assert(elementMethod, "Unsupported WindUI control: " .. tostring(method))
+
+    local normalized = normalizeUiOptions(options, method)
     if method == "CreateText" then
-        method = "CreateDescription"
-        normalized.Text = normalized.Text or normalized.Name
-        normalized.Name = nil
+        normalized.Desc = normalized.Desc or tostring((options and options.text) or "")
     end
 
-    local callback = container[method]
-    assert(type(callback) == "function", "Graphite control is unavailable: " .. tostring(method))
-    return callback(container, normalized)
+    local callback = target.ActiveSection[elementMethod]
+    assert(type(callback) == "function", "WindUI control is unavailable: " .. elementMethod)
+    return callback(target.ActiveSection, normalized)
 end
 
-local function notifyWindow(window, title, content, duration)
-    if not window then
+local function notifyWindow(title, content, duration)
+    if not WindUILibrary then
         return false
     end
 
-    window:Notify({
-        Title = tostring(title or prefix),
+    WindUILibrary:Notify({
+        Title = tostring(title or "Notice"),
         Content = tostring(content or ""),
         Duration = duration or 3,
-        Type = "Success"
+        Icon = "check-circle"
     })
     return true
 end
@@ -156,7 +176,7 @@ local function runCleanup(key)
     Env[key] = nil
 end
 
-local function cleanupMain()
+local function cleanupMain(destroyWindow)
     if MainClosed then
         return
     end
@@ -208,7 +228,9 @@ local function cleanupMain()
     end
 
     if MainWindow then
-        MainWindow:Destroy()
+        if destroyWindow ~= false then
+            MainWindow:Destroy()
+        end
         if Env.FightChickensMainWindow == MainWindow then
             Env.FightChickensMainWindow = nil
         end
@@ -222,13 +244,18 @@ end
 
 local previousMainCleanup = Env.FightChickensMainCleanup
 local previousMainWindow = Env.FightChickensMainWindow
+local previousCleanupSucceeded = false
 if type(previousMainCleanup) == "function" then
-    previousMainCleanup()
+    previousCleanupSucceeded = pcall(previousMainCleanup)
 end
-if previousMainWindow and type(previousMainWindow.Destroy) == "function" then
-    previousMainWindow:Destroy()
-elseif previousMainWindow and type(previousMainWindow.Unload) == "function" then
-    previousMainWindow:Unload()
+if not previousCleanupSucceeded and previousMainWindow then
+    pcall(function()
+        if type(previousMainWindow.Destroy) == "function" then
+            previousMainWindow:Destroy()
+        elseif type(previousMainWindow.Unload) == "function" then
+            previousMainWindow:Unload()
+        end
+    end)
 end
 Env.FightChickensMainWindow = nil
 
@@ -245,34 +272,35 @@ end
 Env.FightChickensMainCleanup = cleanupMain
 
 local function createMainWindow()
-    local source = game:HttpGet("https://raw.githubusercontent.com/Zyqvexon/xrjrxjzkea/refs/heads/main/Zv7x-n0r4-k2mz")
+    local source = game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
     local loader = loadstring(source)
-    assert(type(loader) == "function", "Graphite UI library could not be compiled")
+    assert(type(loader) == "function", "WindUI library could not be compiled")
 
-    local library = loader()
-    assert(library and type(library.CreateWindow) == "function", "Graphite UI library failed to initialize")
+    WindUILibrary = loader()
+    assert(WindUILibrary and type(WindUILibrary.CreateWindow) == "function", "WindUI failed to initialize")
 
-    local window = library:CreateWindow({
+    local window = WindUILibrary:CreateWindow({
         Title = "[GODS👑] Fight Chickens!!!",
-        Subtitle = "by Ovei",
+        Author = "by Ovei",
+        Folder = "GODS_FightChickens",
         Theme = "Dark",
-        Width = 680,
-        Height = 560,
+        Size = UDim2.fromOffset(680, 560),
         MinSize = Vector2.new(340, 320),
         MaxSize = Vector2.new(980, 900),
-        SidebarWidth = 154,
-        ConfirmClose = false,
-        DisplayOrder = 100
+        SideBarWidth = 154,
+        Resizable = true,
+        HideSearchBar = true,
+        ScrollBarEnabled = true
     })
-    assert(window, "Graphite UI library failed to create the main window")
+    assert(window, "WindUI failed to create the main window")
     return window
 end
 
 MainWindow = createMainWindow()
 Env.FightChickensMainWindow = MainWindow
-MainWindow.gui.Destroying:Connect(function()
+MainWindow:OnDestroy(function()
     if not MainClosed then
-        cleanupMain()
+        cleanupMain(false)
     end
 end)
 
@@ -286,9 +314,9 @@ local TabDefinitions = {
 }
 
 for _, definition in ipairs(TabDefinitions) do
-    local tab = MainWindow:CreateTab({Name = definition.Name})
+    local tab = MainWindow:Tab({Title = definition.Name})
     MainTabs[definition.Key] = {
-        GraphiteTab = tab,
+        WindTab = tab,
         ActiveSection = nil,
         DefaultSectionName = definition.Name
     }
@@ -3495,7 +3523,7 @@ end
 
 if not MainClosed then
     local notificationOk, notificationError = pcall(function()
-        notifyWindow(MainWindow, "Script loaded successfully", string.format("Loaded %d of %d feature tabs.", createdTabCount, #TabDefinitions), 3)
+        notifyWindow("Script loaded successfully", string.format("Loaded %d of %d feature tabs.", createdTabCount, #TabDefinitions), 3)
     end)
     if not notificationOk then
         warn("[GODS] Startup notification could not be displayed:", notificationError)
