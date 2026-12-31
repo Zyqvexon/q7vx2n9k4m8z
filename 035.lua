@@ -182,6 +182,7 @@ local function cleanupMain(destroyWindow)
         "FightChickensEquipmentCleanup",
         "FightChickensAutoQuestCleanup",
         "FightChickensAutoRebirthCleanup",
+        "FightChickensWorldBossCleanup",
         "FightChickensFarmCleanup",
         "FightChickensRewardsCleanup"
     }) do
@@ -257,8 +258,8 @@ Env.FightChickensMainWindow = nil
 for _, key in ipairs({
     "FightChickensEquipmentCleanup",
     "FightChickensAutoQuestCleanup",
-    "FightChickensAutoUpgradeCleanup",
     "FightChickensAutoRebirthCleanup",
+    "FightChickensWorldBossCleanup",
     "FightChickensFarmCleanup",
     "FightChickensRewardsCleanup"
 }) do
@@ -306,6 +307,7 @@ local TabDefinitions = {
     {Key = "Quest", Name = "Auto Quest", Description = "Claim completed quest rewards automatically."},
     {Key = "Upgrade", Name = "Upgrades", Description = "Auto Upgrade Skill Tree coming soon."},
     {Key = "Rebirth", Name = "Rebirth", Description = "Reset progress when enough Coins are available for rebirth."},
+    {Key = "Bosses", Name = "Bosses", Description = "Automatically join world boss events and fight."},
     {Key = "Farming", Name = "Farming", Description = "Automate chicken farming and combat."},
     {Key = "Rewards", Name = "Rewards", Description = "Spin wheels and collect available rewards."},
     {Key = "Teleport", Name = "Teleport", Description = "Travel to unlocked worlds."}
@@ -1118,52 +1120,35 @@ local function setupAutoRebirth()
     local SignalFolder = Modules and Modules:FindFirstChild("Signals")
     local RebirthSystem = Systems and Systems:FindFirstChild("RebirthSystem")
     local CurrencySystem = Systems and Systems:FindFirstChild("CurrencySystem")
-    local UpgradeTreeSystem = Systems and Systems:FindFirstChild("UpgradeTreeSystem")
 
     local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
     local ClientSignals = safeRequire(SignalFolder and SignalFolder:FindFirstChild("ClientSignals"))
-    local RebirthClient = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthClient"))
     local RebirthUtil = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthUtil"))
     local RebirthConfig = safeRequire(Modules and Modules:FindFirstChild("Game") and Modules.Game:FindFirstChild("RebirthConfig"))
     local CurrencyClient = safeRequire(CurrencySystem and CurrencySystem:FindFirstChild("CurrencyClient"))
-    local Features = safeRequire(UpgradeTreeSystem
-        and UpgradeTreeSystem:FindFirstChild("UpgradeTreeUtil")
-        and UpgradeTreeSystem.UpgradeTreeUtil:FindFirstChild("Features"))
 
     local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local Networker = safeRequire(Packages and Packages:FindFirstChild("Networker"))
     local RebirthContext = {}
     local networkReady = false
 
-    if RebirthClient and type(RebirthClient.Init) == "function" then
+    if Networker and Networker.client and type(Networker.client.new) == "function" then
         local initOk, initialized = runGameTask(function()
-            RebirthClient.Init(RebirthContext)
+            RebirthContext.networker = Networker.client.new("Rebirth", RebirthContext)
             return RebirthContext.networker ~= nil
         end)
         networkReady = initOk and initialized == true
     end
 
-    if not networkReady and Packages then
-        local Networker = safeRequire(Packages:FindFirstChild("Networker"))
-        if Networker and Networker.client and type(Networker.client.new) == "function" then
-            local initOk, initialized = runGameTask(function()
-                RebirthContext.networker = Networker.client.new("Rebirth", RebirthContext)
-                return RebirthContext.networker ~= nil
-            end)
-            networkReady = initOk and initialized == true
-            end
-    end
-
     local networker = RebirthContext.networker
     State.ApiReady = PlayerData ~= nil
-        and ClientSignals ~= nil
         and RebirthUtil ~= nil
         and type(RebirthUtil.Affordable) == "function"
-        and type(RebirthUtil.Gain) == "function"
         and CurrencyClient ~= nil
         and type(CurrencyClient.Get) == "function"
-        and Features ~= nil
-        and type(Features.Has) == "function"
         and RebirthConfig ~= nil
+        and type(RebirthConfig.MaxRebirths) == "number"
+        and networkReady
         and networker ~= nil
         and type(networker.fetch) == "function"
 
@@ -1190,21 +1175,6 @@ local function setupAutoRebirth()
         return entry
     end
 
-    local function isRebirthUnlocked()
-        local ok, unlocked = pcall(Features.Has, PlayerData, "Rebirth")
-        return ok and unlocked == true
-    end
-
-    local function hasDoubleRebirth()
-        local marketplace = readClientValue("Marketplace", nil)
-        local gamePassesGetter = type(marketplace) == "table" and marketplace.GamePasses or nil
-        if type(gamePassesGetter) ~= "function" then
-            return false
-        end
-        local ok, gamePasses = pcall(gamePassesGetter)
-        return ok and type(gamePasses) == "table" and gamePasses.DoubleRebirth == true
-    end
-
     local function restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
         pcall(function()
             LocalPlayer:SetAttribute("Rebirthing", previousRebirthing)
@@ -1224,17 +1194,13 @@ local function setupAutoRebirth()
             State.NextAttemptAt = os.clock() + 8
             return
         end
-        if LocalPlayer:GetAttribute("BossFight") == true
+        if LocalPlayer:GetAttribute("BossFight") ~= nil
             or LocalPlayer:GetAttribute("Rebirthing") == true then
             return
         end
 
         State.Busy = true
-        local operationOk, accepted = runGameTask(function()
-            if not isRebirthUnlocked() then
-                return false, "Rebirth is not unlocked yet."
-            end
-
+        local operationOk, accepted, detail = runGameTask(function()
             local rebirths = math.max(0, math.floor(tonumber(readClientValue("Rebirths", 0)) or 0))
             local maxRebirths = tonumber(RebirthConfig.MaxRebirths) or math.huge
             if rebirths >= maxRebirths then
@@ -1246,17 +1212,13 @@ local function setupAutoRebirth()
                 return false, "Coin balance is not ready."
             end
 
-            local highestStage = tonumber(readClientValue("HighestStage", 0)) or 0
-            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins, highestStage)
-            affordable = affordableOk and math.max(0, math.floor(tonumber(affordable) or 0)) or 0
-            if not affordableOk or affordable < 1 then
-                return false, "Not enough Coins for the next rebirth."
+            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins)
+            if not affordableOk then
+                return false, "Affordability check failed: " .. tostring(affordable)
             end
-
-            local doubleRebirth = hasDoubleRebirth()
-            local gainOk, rebirthGain = pcall(RebirthUtil.Gain, rebirths, affordable, doubleRebirth)
-            if not gainOk or (tonumber(rebirthGain) or 0) < 1 then
-                return false, "No rebirth can be gained right now."
+            affordable = math.max(0, math.floor(tonumber(affordable) or 0))
+            if affordable < 1 then
+                return false, "Not enough Coins for the next rebirth."
             end
 
             local previousRebirthing = LocalPlayer:GetAttribute("Rebirthing")
@@ -1264,7 +1226,7 @@ local function setupAutoRebirth()
             LocalPlayer:SetAttribute("Rebirthing", true)
             LocalPlayer:SetAttribute("CutsceneHold", true)
 
-            local rebirthingSignal = ClientSignals.Rebirthing
+            local rebirthingSignal = ClientSignals and ClientSignals.Rebirthing
             if rebirthingSignal and type(rebirthingSignal.Fire) == "function" then
                 pcall(function()
                     rebirthingSignal:Fire()
@@ -1274,7 +1236,7 @@ local function setupAutoRebirth()
             local requestOk, result = pcall(function()
                 return networker:fetch("Rebirth", affordable)
             end)
-            if not requestOk or result ~= true then
+            if not requestOk or not result then
                 restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
                 return false, requestOk and "The game rejected the rebirth request." or tostring(result)
             end
@@ -1296,6 +1258,8 @@ local function setupAutoRebirth()
         State.NextAttemptAt = os.clock() + (operationOk and accepted and 8 or 3)
         if not operationOk then
             warn("[Auto Rebirth] Rebirth check failed:", accepted)
+        elseif not accepted and detail and detail ~= "Not enough Coins for the next rebirth." then
+            warn("[Auto Rebirth] Rebirth request was not completed:", detail)
         end
     end
 
@@ -1391,6 +1355,7 @@ local function setupFarming()
     local ZoneUtil = ZoneSystem:WaitForChild("ZoneUtil")
     local AreaUtil = requireSafe(ZoneUtil:WaitForChild("Areas"))
     local GateReach = requireSafe(ZoneUtil:WaitForChild("GateReach"))
+    local BossUtil = requireSafe(Systems:WaitForChild("BossSystem"):WaitForChild("BossUtil"))
     local QuestUtil = requireSafe(Systems:WaitForChild("QuestSystem"):WaitForChild("QuestUtil"))
     local PlayerStatsModule = requireSafe(Modules.Player.PlayerStats)
     local PlayerStats = PlayerStatsModule and PlayerStatsModule.client
@@ -1630,7 +1595,11 @@ local function setupFarming()
         wallStartedAt = 0,
         nextWallCheck = 0,
         nextWallProgressCheck = 0,
-        nextWallPositionCheck = 0
+        nextWallPositionCheck = 0,
+        breakingBoss = false,
+        bossTarget = nil,
+        bossCompletedAt = 0,
+        nextBossPositionCheck = 0
     }
 
     local cancelChickenTween
@@ -1853,7 +1822,7 @@ local function setupFarming()
 
         local zoneId = getUnlockedZone()
         local currentArea = getHighestUnlockedFarmArea(zoneId)
-        if not zoneId or not currentArea or LocalPlayer:GetAttribute("BossFight") == true then
+        if not zoneId or not currentArea or LocalPlayer:GetAttribute("BossFight") ~= nil then
             return nil, false
         end
 
@@ -1878,6 +1847,184 @@ local function setupFarming()
             actualDamage = actualDamage,
             requiredDamage = requiredDamage
         }, meetsWallDamageRequirement(actualDamage, requiredDamage)
+    end
+
+    local function getNextBossPlan()
+        if not BossUtil or not AreaUtil
+            or type(BossUtil.BossRoomOpen) ~= "function"
+            or type(BossUtil.Circle) ~= "function"
+            or type(BossUtil.CircleShown) ~= "function"
+            or type(BossUtil.Joinable) ~= "function"
+            or type(BossUtil.CooldownLeft) ~= "function"
+            or type(BossUtil.AutoBlocked) ~= "function"
+            or type(BossUtil.InCircle) ~= "function"
+            or type(BossUtil.Beaten) ~= "function" then
+            return nil
+        end
+
+        if LocalPlayer:GetAttribute("BossFight") ~= nil then
+            return nil
+        end
+
+        local data = getPlayerData()
+        local zoneId = getUnlockedZone()
+        if not data or not zoneId then
+            return nil
+        end
+
+        local blockedOk, blocked = pcall(BossUtil.AutoBlocked, LocalPlayer)
+        if not blockedOk or blocked == true then
+            return nil
+        end
+
+        local beatenOk, beaten = pcall(BossUtil.Beaten, data, zoneId)
+        if beatenOk and beaten == true then
+            return nil
+        end
+
+        local roomOk, roomOpen = pcall(BossUtil.BossRoomOpen, data, zoneId)
+        if not roomOk or roomOpen ~= true then
+            return nil
+        end
+
+        local shownOk, shown = pcall(BossUtil.CircleShown, data, zoneId, LocalPlayer)
+        local joinOk, joinable = pcall(BossUtil.Joinable, zoneId)
+        if not ((shownOk and shown == true) or (joinOk and joinable == true)) then
+            return nil
+        end
+
+        local cooldownOk, cooldown = pcall(BossUtil.CooldownLeft, data, zoneId)
+        if not cooldownOk or (tonumber(cooldown) or math.huge) > 0 then
+            return nil
+        end
+
+        local circleOk, circle = pcall(BossUtil.Circle, zoneId)
+        if not circleOk or not circle or not circle:IsA("BasePart") or not circle:IsDescendantOf(Workspace) then
+            return nil
+        end
+
+        local bossName
+        if type(BossUtil.BossOf) == "function" then
+            local nameOk, name = pcall(BossUtil.BossOf, zoneId)
+            if nameOk then
+                bossName = name
+            end
+        end
+
+        return {
+            zoneId = zoneId,
+            circle = circle,
+            bossName = tostring(bossName or getZoneLabel(zoneId))
+        }
+    end
+
+    local function teleportToBossCircle(plan)
+        if not plan or not plan.circle or not plan.circle:IsDescendantOf(Workspace) or not BossUtil then
+            return false
+        end
+
+        local _, root, humanoid = getCharacterRoot()
+        if not root or not humanoid then
+            return false
+        end
+
+        local circle = plan.circle
+        local rootHeight = humanoid.HipHeight + root.Size.Y * 0.5 + 0.15
+        local destination = Vector3.new(circle.Position.X, circle.Position.Y + rootHeight, circle.Position.Z)
+        local look = Vector3.new(circle.CFrame.LookVector.X, 0, circle.CFrame.LookVector.Z)
+        if look.Magnitude < 0.01 then
+            look = Vector3.new(0, 0, -1)
+        else
+            look = look.Unit
+        end
+
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(destination, destination + look)
+
+        local insideOk, inside = pcall(BossUtil.InCircle, circle, root.Position, 0)
+        return insideOk and inside == true
+    end
+
+    local function beginBossProgression(plan)
+        if not plan or not teleportToBossCircle(plan) then
+            return false
+        end
+
+        cancelChickenTween()
+        State.breakingBoss = true
+        State.bossTarget = plan
+        State.bossCompletedAt = 0
+        State.nextBossPositionCheck = os.clock() + 2
+        State.lastChickenTarget = nil
+        notify("Entering zone boss", "Joining the " .. tostring(plan.bossName) .. " challenge circle.", 5)
+        return true
+    end
+
+    local function clearBossProgression()
+        State.breakingBoss = false
+        State.bossTarget = nil
+        State.bossCompletedAt = 0
+        State.nextBossPositionCheck = 0
+    end
+
+    local function updateBossProgression(now)
+        local plan = State.bossTarget
+        if not plan then
+            clearBossProgression()
+            return
+        end
+
+        local bossFightActive = LocalPlayer:GetAttribute("BossFight") ~= nil
+        if bossFightActive then
+            State.bossCompletedAt = 0
+            return
+        end
+
+        local data = getPlayerData()
+        local beatenOk, beaten = pcall(BossUtil.Beaten, data, plan.zoneId)
+        local currentZone = getUnlockedZone()
+        local unlockedNextZone = currentZone > plan.zoneId
+        if (beatenOk and beaten == true) or unlockedNextZone then
+            if State.bossCompletedAt == 0 then
+                State.bossCompletedAt = now + 3
+                return
+            end
+
+            if now >= State.bossCompletedAt then
+                clearBossProgression()
+                State.selectedArea = "Highest Unlocked Area"
+                State.nextWallCheck = now + 1.5
+                State.lastChickenTarget = nil
+                notify("Zone boss defeated", "The next zone is unlocked. Moving to your highest unlocked farming area.", 5)
+                if State.autoFarm and State.autoBreakWalls then
+                    travelToSelectedArea("boss-defeated")
+                end
+            end
+            return
+        end
+
+        if now < State.nextBossPositionCheck then
+            return
+        end
+        State.nextBossPositionCheck = now + 2.5
+
+        local circleOk, currentCircle = pcall(BossUtil.Circle, plan.zoneId)
+        if not circleOk or not currentCircle or not currentCircle:IsA("BasePart") or not currentCircle:IsDescendantOf(Workspace) then
+            return
+        end
+
+        plan.circle = currentCircle
+        local _, root = getCharacterRoot()
+        local inCircle = false
+        if root then
+            local insideOk, inside = pcall(BossUtil.InCircle, currentCircle, root.Position, 0)
+            inCircle = insideOk and inside == true
+        end
+
+        if not inCircle then
+            teleportToBossCircle(plan)
+        end
     end
 
     local function teleportToWallCircle(gate)
@@ -2004,6 +2151,11 @@ local function setupFarming()
             return
         end
 
+        if State.breakingBoss then
+            updateBossProgression(now)
+            return
+        end
+
         if State.breakingWall then
             updateWallBreak(now)
             return
@@ -2015,8 +2167,16 @@ local function setupFarming()
         State.nextWallCheck = now + 2.5
 
         local plan, enoughDamage = getNextWallPlan()
-        if plan and enoughDamage then
-            beginWallBreak(plan)
+        if plan then
+            if enoughDamage then
+                beginWallBreak(plan)
+            end
+            return
+        end
+
+        local bossPlan = getNextBossPlan()
+        if bossPlan then
+            beginBossProgression(bossPlan)
         end
     end
 
@@ -2767,6 +2927,7 @@ local function setupFarming()
             State.wallTarget = nil
             State.wallStartedAt = 0
             State.nextWallProgressCheck = 0
+            clearBossProgression()
             State.lastChickenTarget = nil
             cancelChickenTween()
             setAutoSwing(false)
@@ -2872,7 +3033,7 @@ local function setupFarming()
         value = false,
         callback = function(value)
             local desired = value == true
-            if desired and (not GateReach or not QuestUtil or not PlayerStats or not GateHint or not AreaUtil) then
+            if desired and (not GateReach or not QuestUtil or not PlayerStats or not GateHint or not AreaUtil or not BossUtil) then
                 State.autoBreakWalls = false
                 notify("Auto Break Walls unavailable", "The game's gate or damage modules could not be loaded.", 5)
                 if AutoBreakWallsToggle then
@@ -2884,11 +3045,12 @@ local function setupFarming()
             State.autoBreakWalls = desired
             State.nextWallCheck = 0
 
-            if not desired and State.breakingWall then
+            if not desired and (State.breakingWall or State.breakingBoss) then
                 State.breakingWall = false
                 State.wallTarget = nil
                 State.wallStartedAt = 0
                 State.nextWallProgressCheck = 0
+                clearBossProgression()
                 if State.autoFarm then
                     travelToSelectedArea("wall-disabled")
                 end
@@ -2957,6 +3119,7 @@ local function setupFarming()
                 State.wallTarget = nil
                 State.wallStartedAt = 0
                 State.nextWallProgressCheck = 0
+                clearBossProgression()
                 State.travelToken = State.travelToken + 1
                 State.traveling = false
                 State.areaReady = false
@@ -2984,6 +3147,7 @@ local function setupFarming()
                 State.wallTarget = nil
                 State.wallStartedAt = 0
                 State.nextWallProgressCheck = 0
+                clearBossProgression()
                 State.travelToken = State.travelToken + 1
                 State.traveling = false
                 State.areaReady = false
@@ -3003,7 +3167,9 @@ local function setupFarming()
     Env.FightChickensFarmConnection = RunService.Heartbeat:Connect(function()
         local now = os.clock()
 
-        if State.autoSwing and now >= State.nextSwing then
+        local worldBossAttack = Env.FightChickensWorldBossAttack == true
+            and LocalPlayer:GetAttribute("BossFight") ~= nil
+        if (State.autoSwing or worldBossAttack) and SlashSignal and now >= State.nextSwing then
             State.nextSwing = now + 0.05
             local _, root = getCharacterRoot()
             if root then
@@ -3012,6 +3178,9 @@ local function setupFarming()
                 end)
                 if not ok then
                     State.autoSwing = false
+                    if worldBossAttack then
+                        Env.FightChickensWorldBossAttack = false
+                    end
                     warn("[Fight Chickens] Manual Auto Swing stopped:", err)
                     notify("Auto Swing stopped", tostring(err))
                 end
@@ -3026,7 +3195,7 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall then
+        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss then
             local boundaryOk, boundaryError = pcall(keepPlayerInsideSelectedArea, now)
             if not boundaryOk then
                 warn("[Fight Chickens] Area boundary check failed:", boundaryError)
@@ -3034,7 +3203,7 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall
+        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss
             and now >= State.nextAreaReturn then
             local refreshOk, refreshError = pcall(forcePeriodicAreaReturn, now)
             if not refreshOk then
@@ -3044,7 +3213,7 @@ local function setupFarming()
         end
 
         if State.autoFarm and State.tweenToChickens and State.areaReady
-            and not State.traveling and not State.breakingWall and now >= State.nextChickenCheck then
+            and not State.traveling and not State.breakingWall and not State.breakingBoss and now >= State.nextChickenCheck then
             local movementOk, movementError = pcall(updateChickenTween, now)
             if not movementOk then
                 cancelChickenTween()
@@ -3074,6 +3243,7 @@ local function setupFarming()
         State.wallTarget = nil
         State.wallStartedAt = 0
         State.nextWallProgressCheck = 0
+        clearBossProgression()
         State.nextWallCheck = os.clock() + 2
         State.nextChickenCheck = os.clock() + 2
 
@@ -3094,6 +3264,7 @@ local function setupFarming()
         State.wallTarget = nil
         State.wallStartedAt = 0
         State.nextWallProgressCheck = 0
+        clearBossProgression()
         State.returnToSelectedArea = false
         State.areaReady = false
         State.activeAreaParts = nil
@@ -3133,6 +3304,219 @@ local function setupFarming()
         end
     end
 
+end
+
+local function setupAutoWorldBoss()
+    local tab = MainTabs.Bosses
+    if not tab then
+        return
+    end
+
+    local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local LocalPlayer = Players.LocalPlayer
+    local State = {
+        Alive = true,
+        Enabled = false,
+        Token = 0,
+        NextJoinAt = 0,
+        SettingsNetworker = nil,
+        TeleportWasDisabled = false,
+        TeleportToggleRequested = false
+    }
+
+    local function safeRequire(module)
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+        local ok, result = runGameTask(function()
+            return require(module)
+        end)
+        return ok and result or nil
+    end
+
+    local Modules = ReplicatedStorage:FindFirstChild("Modules")
+    local Packages = ReplicatedStorage:FindFirstChild("Packages")
+    local PlayerFolder = Modules and Modules:FindFirstChild("Player")
+    local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
+    local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local Networker = safeRequire(Packages and Packages:FindFirstChild("Networker"))
+
+    if Networker and Networker.client and type(Networker.client.new) == "function" then
+        local ok, result = runGameTask(function()
+            return Networker.client.new("Settings", {})
+        end)
+        if ok then
+            State.SettingsNetworker = result
+        end
+    end
+
+    local function readValue(container, key, fallback)
+        if not container then
+            return fallback
+        end
+        local ok, value = pcall(function()
+            return container[key]
+        end)
+        if not ok or value == nil then
+            return fallback
+        end
+        if type(value) == "function" then
+            local readOk, result = pcall(value)
+            if readOk and result ~= nil then
+                return result
+            end
+            return fallback
+        end
+        if typeof(value) == "Instance" and value:IsA("ValueBase") then
+            return value.Value
+        end
+        return value
+    end
+
+    local function getWorldBossTeleportSetting()
+        local settings = readValue(PlayerData, "Settings", nil)
+        return readValue(settings, "WorldBossTeleport", nil)
+    end
+
+    local function enableWorldBossTeleport()
+        local current = getWorldBossTeleportSetting()
+        if current == false and not State.TeleportToggleRequested then
+            if not State.SettingsNetworker or type(State.SettingsNetworker.fire) ~= "function" then
+                return false
+            end
+            local ok = pcall(function()
+                State.SettingsNetworker:fire("Toggle", "WorldBossTeleport")
+            end)
+            if ok then
+                State.TeleportWasDisabled = true
+                State.TeleportToggleRequested = true
+            end
+            return ok
+        end
+        return true
+    end
+
+    local function getWorldBossButton()
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:FindFirstChild("PlayerGui")
+        local worldBossGui = playerGui and playerGui:FindFirstChild("WorldBossGui")
+        return worldBossGui and worldBossGui:FindFirstChild("Yes", true) or nil
+    end
+
+    local function isGuiVisible(guiObject)
+        if not guiObject or not guiObject:IsA("GuiObject") then
+            return false
+        end
+        if not guiObject.Visible then
+            return false
+        end
+        local parent = guiObject.Parent
+        while parent do
+            if parent:IsA("GuiObject") and not parent.Visible then
+                return false
+            end
+            if parent:IsA("ScreenGui") and not parent.Enabled then
+                return false
+            end
+            parent = parent.Parent
+        end
+        return true
+    end
+
+    local function attemptJoin()
+        if not State.Alive or not State.Enabled or os.clock() < State.NextJoinAt then
+            return
+        end
+        if LocalPlayer:GetAttribute("BossFight") ~= nil then
+            return
+        end
+
+        local yesButton = getWorldBossButton()
+        if not yesButton or not yesButton:IsA("GuiButton") or not isGuiVisible(yesButton) then
+            return
+        end
+
+        local label = yesButton:FindFirstChild("Label", true)
+        local textOk, textValue = pcall(function()
+            if label then
+                return label.Text
+            end
+            return yesButton.Text
+        end)
+        local buttonText = textOk and tostring(textValue or ""):upper() or ""
+        if buttonText ~= "YES" or not yesButton.Active or not yesButton.AutoButtonColor then
+            return
+        end
+
+        State.NextJoinAt = os.clock() + 3.5
+        local ok, err = pcall(function()
+            yesButton:Activate()
+        end)
+        if not ok then
+            warn("[Auto World Boss] Native join button failed:", err)
+            State.NextJoinAt = os.clock() + 5
+        end
+    end
+
+    local function stop()
+        State.Enabled = false
+        State.Token = State.Token + 1
+        Env.FightChickensWorldBossAttack = false
+
+        if State.TeleportWasDisabled and getWorldBossTeleportSetting() == true
+            and State.SettingsNetworker and type(State.SettingsNetworker.fire) == "function" then
+            pcall(function()
+                State.SettingsNetworker:fire("Toggle", "WorldBossTeleport")
+            end)
+        end
+        State.TeleportWasDisabled = false
+        State.TeleportToggleRequested = false
+    end
+
+    local function start()
+        if State.Enabled then
+            return
+        end
+        State.Enabled = true
+        State.Token = State.Token + 1
+        local token = State.Token
+        Env.FightChickensWorldBossAttack = true
+        enableWorldBossTeleport()
+
+        task.spawn(function()
+            while State.Alive and State.Enabled and State.Token == token do
+                enableWorldBossTeleport()
+                attemptJoin()
+                task.wait(0.4)
+            end
+        end)
+    end
+
+    uiCreate(tab, "CreateSection", {
+        name = "World Boss"
+    })
+    uiCreate(tab, "CreateToggle", {
+        name = "Auto World Boss",
+        description = "Automatically joins the live World Boss event, enables native auto-teleport, and attacks during the fight.",
+        value = false,
+        callback = function(value)
+            if value == true then
+                start()
+            else
+                stop()
+            end
+        end
+    })
+
+    local function cleanupAutoWorldBoss()
+        State.Alive = false
+        stop()
+        if Env.FightChickensWorldBossCleanup == cleanupAutoWorldBoss then
+            Env.FightChickensWorldBossCleanup = nil
+        end
+    end
+
+    Env.FightChickensWorldBossCleanup = cleanupAutoWorldBoss
 end
 
 local function setupRewards()
@@ -3833,6 +4217,7 @@ runFeatureSetup("Auto Quest", setupQuest)
 runFeatureSetup("Upgrades Announcement", setupUpgradeAnnouncement)
 runFeatureSetup("Auto Rebirth", setupAutoRebirth)
 runFeatureSetup("Farming", setupFarming)
+runFeatureSetup("Auto World Boss", setupAutoWorldBoss)
 runFeatureSetup("Rewards and Teleport", setupRewards)
 
 local createdTabCount = 0
