@@ -2,7 +2,7 @@ local Env = (type(getgenv) == "function" and getgenv()) or _G
 local MainWindow
 local MainClosed = false
 
-local NativePrint, NativeWarn = print, warn
+local NativeWarn = warn
 local RuntimeLogTimes = {}
 local RuntimeLogOrder = {}
 
@@ -36,13 +36,7 @@ local function emitRuntimeLog(level, ...)
 
     if level == "warning" then
         NativeWarn(message)
-    else
-        NativePrint(message)
     end
-end
-
-local print = function(...)
-    emitRuntimeLog("info", ...)
 end
 
 local warn = function(...)
@@ -137,9 +131,8 @@ local function uiCreate(target, method, options)
     return callback(container, normalized)
 end
 
-local function notifyWindow(window, prefix, title, content, duration)
+local function notifyWindow(window, title, content, duration)
     if not window then
-        print("[" .. prefix .. "] " .. tostring(title) .. ": " .. tostring(content))
         return false
     end
 
@@ -303,7 +296,6 @@ end
 
 local function runFeatureSetup(name, callback)
     callback()
-    print("[GODS] " .. name .. " controls initialized.")
     return true
 end
 
@@ -495,7 +487,6 @@ local function setupEquipment()
         local ok = sendAction(InventoryNetworker, "EquipBest", nil, false)
         if ok then
             State.NextMeleeEquipAt = os.clock() + 1.25
-            print("[Equipment] Best melee equip request sent to the game.")
         end
         return ok
     end
@@ -508,7 +499,6 @@ local function setupEquipment()
         local ok = sendAction(TraitNetworker, "EquipBest", nil, false)
         if ok then
             State.NextTraitEquipAt = os.clock() + 1.25
-            print("[Equipment] Best trait equip request sent to the game.")
         end
         return ok
     end
@@ -772,7 +762,6 @@ local function setupEquipment()
                     local activeKey = running[boost]
                     local activeRemaining = activeKey and (tonumber(timers[activeKey]) or 0) or 0
                     State.NextPotionUseAt[boost] = os.clock() + math.max(5, definition.UseSeconds + activeRemaining)
-                    print("[Equipment] Potion use request sent:", key)
                 end
 
                 task.wait(0.3)
@@ -905,7 +894,6 @@ local function setupEquipment()
 
 end
 
-
 local function setupQuest()
     local tab = MainTabs.Quest
     if not tab then
@@ -979,7 +967,6 @@ local function setupQuest()
 
         local claimed = tonumber(result) or 0
         if claimed > 0 then
-            print(string.format("[Auto Quest] Successfully claimed %d completed quest reward(s).", claimed))
         end
     end
 
@@ -1040,7 +1027,6 @@ local function setupQuest()
     Env.FightChickensAutoQuestCleanup = cleanup
 
 end
-
 
 local function setupUpgrade()
     local Tab = MainTabs.Upgrade
@@ -1206,7 +1192,15 @@ local function setupUpgrade()
 
     local function buildUpgradeList()
         local list = {}
-        for _, treeName in ipairs({"Main", "Player"}) do
+        local treeNames = {"Main", "Player", "GoldenEggs"}
+        local supportedCurrencies = {
+            Coins = true,
+            SkillPoints = true,
+            GoldenEggs = true
+        }
+        local treePriority = {Main = 1, Player = 2, GoldenEggs = 3}
+
+        for _, treeName in ipairs(treeNames) do
             local tree = UpgradeTreeUtil.Trees[treeName]
             if tree and type(tree.Nodes) == "table" then
                 for key, node in pairs(tree.Nodes) do
@@ -1218,7 +1212,7 @@ local function setupUpgrade()
                         and node.BossGift == nil
                         and node.CurrencyGift == nil then
                         local currencyOk, currency = pcall(UpgradeTreeUtil.Currency, tree, key)
-                        if currencyOk and (currency == "Coins" or currency == "SkillPoints") then
+                        if currencyOk and type(currency) == "string" and supportedCurrencies[currency] then
                             table.insert(list, {
                                 Tree = tree,
                                 Key = key,
@@ -1231,8 +1225,10 @@ local function setupUpgrade()
             end
         end
         table.sort(list, function(a, b)
-            if a.Tree.Name ~= b.Tree.Name then
-                return a.Tree.Name < b.Tree.Name
+            local priorityA = treePriority[a.Tree.Name] or math.huge
+            local priorityB = treePriority[b.Tree.Name] or math.huge
+            if priorityA ~= priorityB then
+                return priorityA < priorityB
             end
             return tostring(a.Key) < tostring(b.Key)
         end)
@@ -1245,7 +1241,7 @@ local function setupUpgrade()
         return
     end
     if #UpgradeList == 0 then
-        warn("[Auto Upgrade Skill Tree] No eligible Coin or Skill Point upgrades were found in Main or Player trees.")
+        warn("[Auto Upgrade Skill Tree] No eligible Coin, Skill Point, or Golden Egg upgrades were found.")
         return
     end
 
@@ -1360,7 +1356,7 @@ local function setupUpgrade()
         callback = function(value)
             if value then
                 startAutoUpgrade()
-                logRuntimeNotice("Auto Upgrade Skill Tree", "Enabled", "Checking eligible Main and Player upgrades with Coins and Skill Points.")
+                logRuntimeNotice("Auto Upgrade Skill Tree", "Enabled", "Checking Main, Player, and Golden Egg upgrades with Coins, Skill Points, and Golden Eggs.")
             else
                 stopAutoUpgrade()
                 logRuntimeNotice("Auto Upgrade Skill Tree", "Disabled", "No further upgrade requests will be sent.")
@@ -1375,7 +1371,6 @@ local function setupUpgrade()
         end
     end
     Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
-    print("[Auto Upgrade Skill Tree] Ready. Eligible upgrade definitions:", #UpgradeList)
 end
 
 local function setupFarming()
@@ -2837,7 +2832,6 @@ local function setupFarming()
 
 end
 
-
 local function setupRewards()
     local tab = MainTabs.Rewards
     if not tab then
@@ -2886,10 +2880,6 @@ local function setupRewards()
     local TeleportNetworker
     local AreaOptions = {}
     local AreaIds = {}
-
-    local function log(message, ...)
-        print("[Rewards] " .. string.format(tostring(message), ...))
-    end
 
     local function notify(title, content)
         logRuntimeNotice("Rewards", title, content)
@@ -3052,15 +3042,12 @@ local function setupRewards()
                 spinSeconds = tonumber(PremiumConfig and PremiumConfig.SpinSeconds) or spinSeconds
             end
             State.NextSpinAt = os.clock() + spinSeconds + 0.75
-            log("%s wheel spin accepted.", kind)
             return true
         end
 
         State.NextSpinAt = os.clock() + 3
         if type(result) == "string" and result ~= "" then
-            log("%s wheel skipped: %s", kind, result)
         else
-            log("%s wheel returned no prize; retrying after cooldown.", kind)
         end
         return false
     end
@@ -3123,7 +3110,6 @@ local function setupRewards()
                 if claimOk and result then
                     claimed[index] = true
                     newlyClaimed = newlyClaimed + 1
-                    log("Playtime reward %d claimed.", index)
                     task.wait(0.2)
                 elseif not claimOk then
                     warn("[Rewards] Playtime claim failed:", index, result)
@@ -3248,7 +3234,6 @@ local function setupRewards()
                         At = os.clock()
                     }
                     sentCount = sentCount + 1
-                    log("%s index reward claim sent (%d ready).", variant, tonumber(claimable) or 0)
                     task.wait(0.2)
                 else
                     warn("[Rewards] " .. variant .. " index claim failed:", sendError)
@@ -3490,13 +3475,10 @@ local function setupRewards()
 
     Env.FightChickensRewardsCleanup = cleanup
 
-    log("Configuration loaded: %d teleport destinations and %d index variants detected.", #AreaOptions, #IndexVariants)
     if #IndexVariants == 0 then
         warn("[Rewards] VariantConfig did not load; Index auto-claim cannot scan variants.")
     end
 end
-
-
 
 runFeatureSetup("Equipment", setupEquipment)
 runFeatureSetup("Auto Quest", setupQuest)
@@ -3511,7 +3493,11 @@ for _, tab in pairs(MainTabs) do
     end
 end
 
-print(string.format("[GODS] [GODS👑] Fight Chickens!!! loaded successfully | Author: Ovei | Tabs created: %d/%d.", createdTabCount, #TabDefinitions))
 if not MainClosed then
-    notifyWindow(MainWindow, "GODS", "Script loaded successfully", string.format("Loaded %d of %d feature tabs.", createdTabCount, #TabDefinitions), 3)
+    local notificationOk, notificationError = pcall(function()
+        notifyWindow(MainWindow, "Script loaded successfully", string.format("Loaded %d of %d feature tabs.", createdTabCount, #TabDefinitions), 3)
+    end)
+    if not notificationOk then
+        warn("[GODS] Startup notification could not be displayed:", notificationError)
+    end
 end
