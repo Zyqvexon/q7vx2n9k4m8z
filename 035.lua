@@ -26,20 +26,20 @@ local function uiInvoke(action)
         task.wait()
     end
     if not job.Done then
-        error("Rayfield UI worker did not respond.")
+        warn("[GODS] Rayfield UI worker did not respond.")
+        return nil
     end
     if not job.Ok then
-        error(job.Result)
+        warn("[GODS] Rayfield UI action failed:", job.Result)
+        return nil
     end
     return job.Result
 end
 
 local function uiCreate(target, method, options)
-    return uiInvoke(function()
-        local callback = target and target[method]
-        assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
-        return callback(target, options)
-    end)
+    local callback = target and target[method]
+    assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
+    return callback(target, options)
 end
 
 local function runCleanup(key)
@@ -167,7 +167,7 @@ MainWindow = createdWindow
 local MainTabs = {
     Equipment = MainWindow:CreateTab({name = "Equipment"}),
     Quest = MainWindow:CreateTab({name = "Auto Quest"}),
-    Upgrade = MainWindow:CreateTab({name = "Auto Upgrade"}),
+    Upgrade = MainWindow:CreateTab({name = "Auto Upgrade Skill Tree"}),
     Farming = MainWindow:CreateTab({name = "Farming"}),
     Rewards = MainWindow:CreateTab({name = "Rewards & Teleport"})
 }
@@ -975,29 +975,17 @@ local function setupUpgrade()
         return math.max(0, tonumber(level) or 0)
     end
 
-    local function getMaximum(node)
-        if node.Infinite then
-            return math.huge
-        end
-
-        local ok, maximum = pcall(UpgradeTreePackage.MaxLevel, node)
-        if ok then
-            maximum = tonumber(maximum)
-            if maximum and maximum > 0 then
-                return maximum
-            end
-        end
-
-        return 1
-    end
-
     local function isTreeOpen(tree)
         local ok, isOpen = pcall(UpgradeTreeUtil.IsOpen, tree, getSave)
         return ok and isOpen == true
     end
 
-    local function hasRequirements(tree, key, node, save)
-        local levelRequired = UpgradeTreeUtil.LevelNeeded(tree, key)
+    local function hasNativeRequirements(tree, key)
+        local levelOk, levelRequired = pcall(UpgradeTreeUtil.LevelNeeded, tree, key)
+        if not levelOk then
+            return false
+        end
+
         if levelRequired then
             local playerLevel = tonumber(readClientValue("Level", 1)) or 1
             local highestLevel = tonumber(readClientValue("HighestLevel", 0)) or 0
@@ -1006,29 +994,18 @@ local function setupUpgrade()
             end
         end
 
-        local bossRequired = UpgradeTreeUtil.BossNeeded(tree, key)
+        local bossOk, bossRequired = pcall(UpgradeTreeUtil.BossNeeded, tree, key)
+        if not bossOk then
+            return false
+        end
+
         if bossRequired then
-            if not BossProgress then
+            if not BossProgress or type(BossProgress.EverBeaten) ~= "function" then
                 return false
             end
 
-            local ok, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
-            if not ok or not beaten then
-                return false
-            end
-        end
-
-        if type(node.Requires) == "table" then
-            for _, requiredKey in ipairs(node.Requires) do
-                if getLevel(save, requiredKey) < 1 then
-                    return false
-                end
-            end
-        end
-
-        if node.ShowsWith then
-            local ok, shut = pcall(UpgradeTreeUtil.DoorShut, node, getSave)
-            if not ok or shut then
+            local beatenOk, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
+            if not beatenOk or not beaten then
                 return false
             end
         end
@@ -1055,7 +1032,6 @@ local function setupUpgrade()
                             table.insert(list, {
                                 Tree = tree,
                                 Key = key,
-                                Node = node,
                                 Currency = currency
                             })
                         end
@@ -1101,8 +1077,14 @@ local function setupUpgrade()
 
     local UpgradeNetworker = createNetworker()
 
-    if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil or not CurrencyClient or not UpgradeNetworker then
-        warn("[Fight Chickens Auto Upgrade] Required game modules are unavailable. Script stopped.")
+    if not PlayerData
+        or not UpgradeTreePackage
+        or type(UpgradeTreePackage.States) ~= "function"
+        or type(UpgradeTreePackage.Level) ~= "function"
+        or not UpgradeTreeUtil
+        or not CurrencyClient
+        or not UpgradeNetworker then
+        warn("[Fight Chickens Auto Upgrade] Required game modules or upgrade-state functions are unavailable. Script stopped.")
         return
     end
 
@@ -1134,7 +1116,6 @@ local function setupUpgrade()
     local function attemptPurchase(entry)
         local key = entry.Key
         local tree = entry.Tree
-        local node = entry.Node
         local cooldownKey = getEntryCooldownKey(entry)
         local now = os.clock()
 
@@ -1148,11 +1129,12 @@ local function setupUpgrade()
 
         local save = getSave(tree.Save)
         local currentLevel = getLevel(save, key)
-        if currentLevel >= getMaximum(node) then
+        local statesOk, nodeStates = pcall(UpgradeTreePackage.States, tree, save)
+        if not statesOk or type(nodeStates) ~= "table" or nodeStates[key] ~= "Buyable" then
             return false, false
         end
 
-        if not hasRequirements(tree, key, node, save) then
+        if not hasNativeRequirements(tree, key) then
             return false, false
         end
 
@@ -1172,7 +1154,7 @@ local function setupUpgrade()
             return UpgradeNetworker:fetch("Buy", tree.Name, key)
         end)
 
-        if not requestOk or not accepted then
+        if not requestOk or accepted == false then
             State.Cooldowns[cooldownKey] = os.clock() + 3
             return false, true
         end
@@ -1257,10 +1239,10 @@ local function setupUpgrade()
         callback = function(value)
             if value then
                 startAutoUpgrade()
-                notify("Auto Upgrade enabled", "Automatically buying available Coin and Skill Point upgrades.", 4)
+                notify("Auto Upgrade Skill Tree enabled", "Automatically buying available Coin and Skill Point upgrades.", 4)
             else
                 stopAutoUpgrade(false)
-                notify("Auto Upgrade stopped", "No further upgrade purchases will be sent.", 3)
+                notify("Auto Upgrade Skill Tree stopped", "No further upgrade purchases will be sent.", 3)
             end
         end
     })
