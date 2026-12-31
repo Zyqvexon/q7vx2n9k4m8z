@@ -1049,10 +1049,8 @@ local function setupUpgrade()
     end
 
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
     local MIN_INTERVAL = 0.2
     local MAX_INTERVAL = 5
-
     local State = {
         Running = false,
         Token = 0,
@@ -1060,35 +1058,41 @@ local function setupUpgrade()
         Cooldowns = {}
     }
 
-    local PlayerData
-    local UpgradeTreePackage
-    local UpgradeTreeUtil
-    local CurrencyClient
-    local BossProgress
-
     local function requireSafe(module)
         if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
             return nil
         end
-
-        local ok, result = runGameTask(function() return require(module) end)
+        local ok, result = runGameTask(function()
+            return require(module)
+        end)
         if ok then
             return result
         end
-
-        warn("[Fight Chickens Auto Upgrade] Module load failed:", module:GetFullName(), result)
+        warn("[Auto Upgrade Skill Tree] Module load failed:", module:GetFullName(), result)
         return nil
     end
 
+    local Modules = ReplicatedStorage:WaitForChild("Modules")
+    local Packages = ReplicatedStorage:WaitForChild("Packages")
+    local Systems = ReplicatedStorage:WaitForChild("Systems")
+    local PlayerDataModule = requireSafe(Modules:WaitForChild("Player"):WaitForChild("PlayerData"))
+    local NetworkerModule = requireSafe(Packages:WaitForChild("Networker"))
+    local UpgradeTreePackage = requireSafe(Packages:WaitForChild("UpgradeTree"))
+    local UpgradeTreeUtil = requireSafe(Systems:WaitForChild("UpgradeTreeSystem"):WaitForChild("UpgradeTreeUtil"))
+    local CurrencyClient = requireSafe(Systems:WaitForChild("CurrencySystem"):WaitForChild("CurrencyClient"))
+    local BossProgress = requireSafe(Systems:WaitForChild("BossSystem"):WaitForChild("BossUtil"):WaitForChild("Progress"))
+    local PlayerData = PlayerDataModule and PlayerDataModule.client
+
     local function readClientValue(key, fallback)
+        if not PlayerData then
+            return fallback
+        end
         local ok, entry = pcall(function()
             return PlayerData[key]
         end)
-
         if not ok or entry == nil then
             return fallback
         end
-
         if type(entry) == "function" then
             local valueOk, value = pcall(entry)
             if valueOk and value ~= nil then
@@ -1096,25 +1100,29 @@ local function setupUpgrade()
             end
             return fallback
         end
-
         if typeof(entry) == "Instance" and entry:IsA("ValueBase") then
             return entry.Value
         end
-
         return entry
     end
 
     local function getSave(saveName)
         local save = readClientValue(saveName, nil)
-        return type(save) == "table" and save or nil
+        return type(save) == "table" and save or {}
     end
 
     local function getLevel(save, key)
         local ok, level = pcall(UpgradeTreePackage.Level, save, key)
-        if not ok then
-            return 0
+        return ok and math.max(0, tonumber(level) or 0) or 0
+    end
+
+    local function getMaximum(node)
+        if node.Infinite then
+            return math.huge
         end
-        return math.max(0, tonumber(level) or 0)
+        local ok, maximum = pcall(UpgradeTreePackage.MaxLevel, node)
+        maximum = ok and tonumber(maximum) or nil
+        return maximum and maximum > 0 and maximum or 1
     end
 
     local function isTreeOpen(tree)
@@ -1122,7 +1130,7 @@ local function setupUpgrade()
         return ok and isOpen == true
     end
 
-    local function hasRequirements(tree, key)
+    local function hasRequirements(tree, key, node, save)
         local levelOk, levelRequired = pcall(UpgradeTreeUtil.LevelNeeded, tree, key)
         if not levelOk then
             return false
@@ -1149,14 +1157,58 @@ local function setupUpgrade()
             end
         end
 
+        if type(node.Requires) == "table" then
+            for _, requiredKey in ipairs(node.Requires) do
+                if getLevel(save, requiredKey) < 1 then
+                    return false
+                end
+            end
+        end
+
+        if node.ShowsWith then
+            local doorOk, shut = pcall(UpgradeTreeUtil.DoorShut, node, getSave)
+            if not doorOk or shut then
+                return false
+            end
+        end
         return true
+    end
+
+    local function createNetworker()
+        if not NetworkerModule or not NetworkerModule.client or type(NetworkerModule.client.new) ~= "function" then
+            return nil
+        end
+        local ok, result = runGameTask(function()
+            return NetworkerModule.client.new("UpgradeTree", {})
+        end)
+        return ok and result or nil
+    end
+
+    local UpgradeNetworker = createNetworker()
+    local upgradeApiReady = UpgradeTreePackage
+        and type(UpgradeTreePackage.Level) == "function"
+        and type(UpgradeTreePackage.MaxLevel) == "function"
+    local treeUtilReady = UpgradeTreeUtil
+        and type(UpgradeTreeUtil.Trees) == "table"
+        and type(UpgradeTreeUtil.IsOpen) == "function"
+        and type(UpgradeTreeUtil.LevelNeeded) == "function"
+        and type(UpgradeTreeUtil.BossNeeded) == "function"
+        and type(UpgradeTreeUtil.Currency) == "function"
+        and type(UpgradeTreeUtil.Price) == "function"
+        and type(UpgradeTreeUtil.DoorShut) == "function"
+    local currencyApiReady = CurrencyClient and type(CurrencyClient.Has) == "function"
+    local networkerApiReady = UpgradeNetworker and type(UpgradeNetworker.fetch) == "function"
+
+    if not PlayerData or not upgradeApiReady or not treeUtilReady or not currencyApiReady or not networkerApiReady then
+        warn("[Auto Upgrade Skill Tree] Required game APIs are unavailable. Upgrade automation was not started.")
+        return
     end
 
     local function buildUpgradeList()
         local list = {}
-
-        for treeName, tree in pairs(UpgradeTreeUtil.Trees) do
-            if type(tree) == "table" and type(tree.Nodes) == "table" then
+        for _, treeName in ipairs({"Main", "Player"}) do
+            local tree = UpgradeTreeUtil.Trees[treeName]
+            if tree and type(tree.Nodes) == "table" then
                 for key, node in pairs(tree.Nodes) do
                     if type(node) == "table"
                         and not node.Opens
@@ -1169,110 +1221,57 @@ local function setupUpgrade()
                         if currencyOk and (currency == "Coins" or currency == "SkillPoints") then
                             table.insert(list, {
                                 Tree = tree,
-                                TreeName = tree.Name or tostring(treeName),
-                                Key = key
+                                Key = key,
+                                Node = node,
+                                Currency = currency
                             })
                         end
                     end
                 end
             end
         end
-
         table.sort(list, function(a, b)
-            if a.TreeName ~= b.TreeName then
-                return a.TreeName < b.TreeName
+            if a.Tree.Name ~= b.Tree.Name then
+                return a.Tree.Name < b.Tree.Name
             end
             return tostring(a.Key) < tostring(b.Key)
         end)
-
         return list
     end
 
-    local Modules = ReplicatedStorage:WaitForChild("Modules")
-    local Packages = ReplicatedStorage:WaitForChild("Packages")
-    local Systems = ReplicatedStorage:WaitForChild("Systems")
-
-    local PlayerDataModule = requireSafe(Modules:WaitForChild("Player"):WaitForChild("PlayerData"))
-    local NetworkerModule = requireSafe(Packages:WaitForChild("Networker"))
-    UpgradeTreePackage = requireSafe(Packages:WaitForChild("UpgradeTree"))
-    UpgradeTreeUtil = requireSafe(Systems:WaitForChild("UpgradeTreeSystem"):WaitForChild("UpgradeTreeUtil"))
-    CurrencyClient = requireSafe(Systems:WaitForChild("CurrencySystem"):WaitForChild("CurrencyClient"))
-    BossProgress = requireSafe(Systems:WaitForChild("BossSystem"):WaitForChild("BossUtil"):WaitForChild("Progress"))
-
-    PlayerData = PlayerDataModule and PlayerDataModule.client
-
-    local function createNetworker()
-        if not NetworkerModule or not NetworkerModule.client or type(NetworkerModule.client.new) ~= "function" then
-            return nil
-        end
-
-        local ok, result = runGameTask(function()
-            return NetworkerModule.client.new("UpgradeTree", {})
-        end)
-
-        return ok and result or nil
-    end
-
-    local UpgradeNetworker = createNetworker()
-
-    if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil
-        or type(UpgradeTreeUtil.States) ~= "function"
-        or not CurrencyClient or not UpgradeNetworker then
-        warn("[Auto Upgrade Skill Tree] Required game modules are unavailable. Check the game module hierarchy and try rejoining.")
-        return
-    end
-
-    local upgradeListOk, UpgradeList = runGameTask(buildUpgradeList)
-    if not upgradeListOk or type(UpgradeList) ~= "table" then
-        warn("[Auto Upgrade Skill Tree] Upgrade list could not be read:", UpgradeList)
+    local listOk, UpgradeList = runGameTask(buildUpgradeList)
+    if not listOk or type(UpgradeList) ~= "table" then
+        warn("[Auto Upgrade Skill Tree] Could not read upgrade definitions:", UpgradeList)
         return
     end
     if #UpgradeList == 0 then
-        warn("[Fight Chickens Auto Upgrade] No Coin or Skill Point upgrades were found.")
+        warn("[Auto Upgrade Skill Tree] No eligible Coin or Skill Point upgrades were found in Main or Player trees.")
         return
     end
 
-    local AutoUpgradeToggle
-
-    local function notify(title, content)
-        logRuntimeNotice("Auto Upgrade", title, content)
-    end
-
     local function getEntryCooldownKey(entry)
-        return tostring(entry.TreeName) .. ":" .. tostring(entry.Key)
+        return tostring(entry.Tree.Name) .. ":" .. tostring(entry.Key)
     end
 
     local function attemptPurchase(entry)
-        local key = entry.Key
         local tree = entry.Tree
+        local key = entry.Key
+        local node = entry.Node
         local cooldownKey = getEntryCooldownKey(entry)
         local now = os.clock()
-
         if now < (State.Cooldowns[cooldownKey] or 0) then
             return false, false
         end
-
         if not isTreeOpen(tree) then
             return false, false
         end
 
         local save = getSave(tree.Save)
-        if type(save) ~= "table" then
-            return false, false
-        end
-
-        local stateOk, states = pcall(UpgradeTreeUtil.States, tree, save)
-        if not stateOk or type(states) ~= "table" or states[key] ~= "Buyable" then
-            return false, false
-        end
-
         local currentLevel = getLevel(save, key)
-        if not hasRequirements(tree, key) then
+        if currentLevel >= getMaximum(node) then
             return false, false
         end
-
-        local currencyOk, currency = pcall(UpgradeTreeUtil.Currency, tree, key)
-        if not currencyOk or (currency ~= "Coins" and currency ~= "SkillPoints") then
+        if not hasRequirements(tree, key, node, save) then
             return false, false
         end
 
@@ -1281,8 +1280,7 @@ local function setupUpgrade()
             State.Cooldowns[cooldownKey] = now + 2
             return false, false
         end
-
-        local affordableOk, affordable = pcall(CurrencyClient.Has, currency, price)
+        local affordableOk, affordable = pcall(CurrencyClient.Has, entry.Currency, price)
         if not affordableOk or not affordable then
             return false, false
         end
@@ -1291,7 +1289,6 @@ local function setupUpgrade()
         local requestOk, accepted = pcall(function()
             return UpgradeNetworker:fetch("Buy", tree.Name, key)
         end)
-
         if not requestOk or not accepted then
             State.Cooldowns[cooldownKey] = os.clock() + 3
             return false, true
@@ -1305,41 +1302,32 @@ local function setupUpgrade()
                 return true, true
             end
         until os.clock() >= deadline
-
         State.Cooldowns[cooldownKey] = os.clock() + 3
         return false, true
     end
 
-    local function stopAutoUpgrade(updateToggle)
+    local function stopAutoUpgrade()
         State.Running = false
         State.Token = State.Token + 1
-
-        if updateToggle and AutoUpgradeToggle then
-            AutoUpgradeToggle:Set(false)
-        end
     end
 
     local function startAutoUpgrade()
         if State.Running then
             return
         end
-
         State.Running = true
         State.Token = State.Token + 1
         local token = State.Token
-
         task.spawn(function()
             while State.Running and State.Token == token do
                 local madePurchase = false
-
                 for _, entry in ipairs(UpgradeList) do
                     if not State.Running or State.Token ~= token then
                         break
                     end
-
                     local ok, purchased, attempted = pcall(attemptPurchase, entry)
                     if not ok then
-                        warn("[Fight Chickens Auto Upgrade] Purchase check failed:", entry.Tree.Name, entry.Key, purchased)
+                        warn("[Auto Upgrade Skill Tree] Purchase check failed:", entry.Tree.Name, entry.Key, purchased)
                         State.Cooldowns[getEntryCooldownKey(entry)] = os.clock() + 3
                     elseif purchased then
                         madePurchase = true
@@ -1348,7 +1336,6 @@ local function setupUpgrade()
                         task.wait(math.min(State.Interval, 0.5))
                     end
                 end
-
                 if not madePurchase then
                     task.wait(State.Interval)
                 end
@@ -1367,30 +1354,29 @@ local function setupUpgrade()
         end
     })
 
-    AutoUpgradeToggle = uiCreate(Tab, "CreateToggle", {
+    uiCreate(Tab, "CreateToggle", {
         name = "Auto Upgrade Skill Tree",
         value = false,
         callback = function(value)
             if value then
                 startAutoUpgrade()
-                notify("Auto Upgrade enabled", "Automatically buying available Coin and Skill Point upgrades.", 4)
+                logRuntimeNotice("Auto Upgrade Skill Tree", "Enabled", "Checking eligible Main and Player upgrades with Coins and Skill Points.")
             else
-                stopAutoUpgrade(false)
-                notify("Auto Upgrade stopped", "No further upgrade purchases will be sent.", 3)
+                stopAutoUpgrade()
+                logRuntimeNotice("Auto Upgrade Skill Tree", "Disabled", "No further upgrade requests will be sent.")
             end
         end
     })
 
     local function cleanupAutoUpgrade()
-        stopAutoUpgrade(false)
+        stopAutoUpgrade()
         if Env.FightChickensAutoUpgradeCleanup == cleanupAutoUpgrade then
             Env.FightChickensAutoUpgradeCleanup = nil
         end
     end
     Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
-
+    print("[Auto Upgrade Skill Tree] Ready. Eligible upgrade definitions:", #UpgradeList)
 end
-
 
 local function setupFarming()
     local FarmingTab = MainTabs.Farming
