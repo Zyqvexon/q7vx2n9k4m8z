@@ -1,4 +1,4 @@
--- Velox Hub Decompiler V35 Final
+-- Velox Hub Decompiler V36 Final
 -- Reconstructs client-visible LocalScript/ModuleScript bytecode and lists client-visible remotes.
 -- "Validated" means syntax and reconstruction checks passed; runtime equivalence is not proven.
 
@@ -1143,17 +1143,17 @@ local function formatPseudo(insn, auxWord, strings, constants)
 	elseif n == "JUMPIF" or n == "JUMPIFNOT" then
 		return n .. " " .. reg(A) .. " " .. tostring(D)
 	elseif n == "JUMPIFEQ" then
-		return "if " .. reg(A) .. " == " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " == " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "JUMPIFNOTEQ" then
-		return "if " .. reg(A) .. " ~= " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " ~= " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "JUMPIFLE" then
-		return "if " .. reg(A) .. " <= " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " <= " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "JUMPIFLT" then
-		return "if " .. reg(A) .. " < " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " < " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "JUMPIFNOTLE" then
-		return "if " .. reg(A) .. " > " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " > " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "JUMPIFNOTLT" then
-		return "if " .. reg(A) .. " >= " .. tostring(decodeAux(insn, auxWord or 0, strings, constants) or "?") .. " then"
+		return "if " .. reg(A) .. " >= " .. reg(bit_band(auxWord or 0, 0xFF)) .. " then"
 	elseif n == "ADD" or n == "SUB" or n == "MUL" or n == "DIV" or n == "MOD" or n == "POW"
 		or n == "ADDK" or n == "SUBK" or n == "MULK" or n == "DIVK" or n == "MODK" or n == "POWK"
 		or n == "AND" or n == "OR" or n == "ANDK" or n == "ORK"
@@ -1347,7 +1347,147 @@ local function composeChain(members, inlined, truePc, falsePc, api)
     return values[members[1].startPc]
 end
 
-local function structureControlFlow(blocks, api, baseLevel)
+-- Register liveness. Folding a condition block into an `and`/`or` expression drops its
+-- assignments, which is only correct when nothing reads those registers afterwards.
+-- Reads are over-estimated and writes under-estimated, so any doubt keeps the statement.
+local function newInlineCheck(blocks)
+    local writesA, readsA, unary, binary, noEffect = {}, {}, {}, {}, {}
+    local function mark(set, names)
+        for name in names:gmatch("%S+") do set[name] = true end
+    end
+    mark(writesA, "LOADNIL LOADB LOADN LOADK LOADKX GETGLOBAL GETUPVAL GETIMPORT NEWCLOSURE DUPCLOSURE NEWTABLE DUPTABLE")
+    mark(readsA, "SETGLOBAL SETUPVAL JUMPIF JUMPIFNOT JUMPXEQKNIL JUMPXEQKB JUMPXEQKN JUMPXEQKS CMPPROTO")
+    mark(unary, "MOVE NOT MINUS LENGTH GETTABLEKS GETTABLEN ADDK SUBK MULK DIVK MODK POWK IDIVK ANDK ORK GETUDATAKS")
+    mark(binary, "GETTABLE ADD SUB MUL DIV MOD POW IDIV AND OR")
+    mark(noEffect, "NOP BREAK COVERAGE CLOSEUPVALS JUMP JUMPBACK JUMPX PREPVARARGS NATIVECALL "
+        .. "FASTCALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3 FASTPCALL")
+
+    local liveIn, captured
+
+    -- `top` is the first register of the pending variable-length result, or nil.
+    local function effects(data, top, read, write)
+        local insn = data.insn
+        local name = insn.name
+        local A, B, C = insn.A or 0, insn.B or 0, insn.C or 0
+        local function readRange(first, last)
+            for register = first, last do read(register) end
+        end
+        if writesA[name] then
+            write(A)
+        elseif readsA[name] then
+            read(A)
+        elseif unary[name] then
+            read(B) write(A)
+        elseif binary[name] then
+            read(B) read(C) write(A)
+        elseif name == "SETTABLE" then
+            read(A) read(B) read(C)
+        elseif name == "SETTABLEKS" or name == "SETTABLEN" or name == "SETUDATAKS" then
+            read(A) read(B)
+        elseif name == "SUBRK" or name == "DIVRK" then
+            read(C) write(A)
+        elseif name == "CONCAT" then
+            readRange(B, C) write(A)
+        elseif name == "NAMECALL" or name == "NAMECALLUDATA" then
+            read(B) write(A) write(A + 1)
+        elseif name == "CALL" or name == "CALLFB" then
+            readRange(A, B == 0 and (top or 254) or (A + B - 1))
+            for register = A, A + C - 2 do write(register) end
+        elseif name == "RETURN" then
+            readRange(A, B == 0 and (top or 254) or (A + B - 2))
+        elseif name == "SETLIST" then
+            read(A)
+            readRange(B, C == 0 and (top or 254) or (B + C - 2))
+        elseif name == "GETVARARGS" then
+            for register = A, A + B - 2 do write(register) end
+        elseif name == "FORNPREP" or name == "FORNLOOP" or name == "FORGLOOP"
+            or name == "FORGPREP" or name == "FORGPREP_INEXT" or name == "FORGPREP_NEXT" then
+            readRange(A, A + 2)
+        elseif name == "CAPTURE" then
+            if A == 0 or A == 1 then read(B) end
+        elseif name == "NEWCLASSMEMBER" then
+            read(A) read(C)
+        elseif name == "JUMPIFEQ" or name == "JUMPIFNOTEQ" or name == "JUMPIFLE" or name == "JUMPIFLT"
+            or name == "JUMPIFNOTLE" or name == "JUMPIFNOTLT" then
+            read(A) read(bit_band(data.aux or 0, 0xFF))
+        elseif not noEffect[name] then
+            readRange(0, 254)
+        end
+    end
+
+    local function walk(block, read, write)
+        local top = nil
+        for _, data in ipairs(block.instructions) do
+            effects(data, top, read, write)
+            local insn = data.insn
+            if ((insn.name == "CALL" or insn.name == "CALLFB") and insn.C == 0)
+                or (insn.name == "GETVARARGS" and insn.B == 0) then
+                top = insn.A
+            end
+        end
+    end
+
+    local function solve()
+        liveIn, captured = {}, {}
+        local definitions, queue, queued = {}, {}, {}
+        for _, block in ipairs(blocks) do
+            cooperativeCheckpoint()
+            local uses, defs = {}, {}
+            walk(block,
+                function(register) if not defs[register] then uses[register] = true end end,
+                function(register) defs[register] = true end)
+            for _, data in ipairs(block.instructions) do
+                if data.insn.name == "CAPTURE" and data.insn.A == 1 then captured[data.insn.B or 0] = true end
+            end
+            liveIn[block], definitions[block] = uses, defs
+            queue[#queue + 1] = block
+            queued[block] = true
+        end
+        local steps = 0
+        while #queue > 0 do
+            local block = table.remove(queue)
+            queued[block] = nil
+            steps += 1
+            if steps % 512 == 0 then cooperativeCheckpoint() end
+            local live, defs, changed = liveIn[block], definitions[block], false
+            for _, successor in ipairs(block.successors) do
+                for register in pairs(liveIn[successor] or {}) do
+                    if not defs[register] and not live[register] then
+                        live[register] = true
+                        changed = true
+                    end
+                end
+            end
+            if changed then
+                for _, previous in ipairs(block.predecessors) do
+                    if not queued[previous] then
+                        queued[previous] = true
+                        queue[#queue + 1] = previous
+                    end
+                end
+            end
+        end
+    end
+
+    return function(block)
+        if not liveIn then solve() end
+        local unread, written = {}, {}
+        walk(block,
+            function(register) unread[register] = nil end,
+            function(register) unread[register] = true written[register] = true end)
+        -- A value the block never reads itself would silently disappear.
+        if next(unread) ~= nil then return false end
+        for register in pairs(written) do
+            if captured[register] then return false end
+            for _, successor in ipairs(block.successors) do
+                if (liveIn[successor] or {})[register] then return false end
+            end
+        end
+        return true
+    end
+end
+
+local function structureControlFlow(blocks, api, baseLevel, ladders)
     local blockAt, endingAt, latchEnd, firstSource = {}, {}, {}, {}
     local sources = {}
     for _, block in ipairs(blocks) do
@@ -1379,17 +1519,23 @@ local function structureControlFlow(blocks, api, baseLevel)
     local function followJumps(pc)
         local block = blockAt[pc]
         while block and block.kind == "jump" and #block.instructions == 1
-            and block.term.insn.name ~= "JUMPBACK" and block.target > pc do
+            and (block.term.insn.name == "JUMP" or block.term.insn.name == "JUMPX") and block.target > pc do
             pc = block.target
             block = blockAt[pc]
         end
         return pc
     end
     local emitted = {}
-    local guardCount = 0
 
     local function fail(reason, pc)
-        error({veloxStructure = string_format("%s near word PC %s", reason, tostring(pc))}, 0)
+        error({veloxStructure = string_format("%s near word PC %s", reason, tostring(pc)), pc = pc}, 0)
+    end
+
+    local function inLadder(pc)
+        for startPc, exitPc in pairs(ladders or {}) do
+            if pc >= startPc and pc < exitPc then return true end
+        end
+        return false
     end
 
     local function take(block)
@@ -1437,8 +1583,12 @@ local function structureControlFlow(blocks, api, baseLevel)
         return {breaks = breaks, continues = {[continuePc] = true}, open = open}
     end
 
-    -- Register values of a block that only evaluates a condition, or nil if it does more.
+    local canDrop = newInlineCheck(blocks)
+
+    -- Register values of a block that only evaluates a condition, or nil if it does more
+    -- than that, or if a later block still needs one of those registers.
     local function foldable(member)
+        if not canDrop(member) then return nil end
         local values = {}
         for position = 1, #member.instructions - 1 do
             local register, expression = api.expression(member.instructions[position], values)
@@ -1466,7 +1616,8 @@ local function structureControlFlow(blocks, api, baseLevel)
             local following = blockAt[cursor.nextPc]
             if not following or following.kind ~= "cond" or following.startPc >= stop
                 or following.target <= following.term.pc
-                or latchEnd[following.startPc] or not onlySourcedBy(following, run) then
+                or latchEnd[following.startPc] or not onlySourcedBy(following, run)
+                or inLadder(following.startPc) then
                 break
             end
             run[#run + 1] = following
@@ -1534,7 +1685,8 @@ local function structureControlFlow(blocks, api, baseLevel)
     local function repeatCondition(headerPc, latchPc, exitPc)
         local members, inlined = {}, {}
         local block = endingAt[latchPc]
-        while block and block.kind == "cond" and block.startPc > headerPc and #members < 40 do
+        while block and block.kind == "cond" and block.startPc > headerPc and #members < 40
+            and not inLadder(block.startPc) do
             local valid = block.target == exitPc or block.target == latchPc
             for _, member in ipairs(members) do
                 if block.target == member.startPc then valid = true break end
@@ -1570,10 +1722,12 @@ local function structureControlFlow(blocks, api, baseLevel)
             for index = 2, count do take(members[index]) end
             return negatedPair(render(negate(reachesThen)), render(reachesThen))
         end
-        guardCount += 1
-        local flag = "__velox_cond_" .. tostring(guardCount)
+        -- One flag per function: it is read right after it is set, and a new local for
+        -- every chain would exceed Luau's 200-local limit in large functions.
+        api.usedCondition = true
+        local flag = api.conditionName
         local pad = string_rep("  ", level)
-        out[#out + 1] = pad .. "local " .. flag .. " = false"
+        out[#out + 1] = pad .. flag .. " = false"
         local function step(index, depth)
             local member = members[index]
             local indentStr = string_rep("  ", depth)
@@ -1598,6 +1752,40 @@ local function structureControlFlow(blocks, api, baseLevel)
         end
         step(1, level)
         return negatedPair("not " .. flag, flag)
+    end
+
+    -- A forward-only region that does not nest as `if` blocks (typically `a and b or c`
+    -- used as a value) runs its blocks in order, each guarded by the step that selects it.
+    local function emitLadder(startPc, exitPc, level, out)
+        local pad = string_rep("  ", level)
+        local inner, body = pad .. "  ", pad .. "    "
+        out[#out + 1] = pad .. "do -- VELOX_NOTE: evaluated step by step to keep the original branch order"
+        out[#out + 1] = inner .. "local __velox_step = " .. tostring(startPc)
+        local pc = startPc
+        while pc < exitPc do
+            cooperativeCheckpoint()
+            local block = blockAt[pc]
+            if not block then fail("a branch enters the middle of a block", pc) end
+            take(block)
+            local guarded = pc ~= startPc
+            local indentStr = guarded and body or inner
+            if guarded then out[#out + 1] = inner .. "if __velox_step == " .. tostring(pc) .. " then" end
+            api.statements(block, out, indentStr)
+            if block.kind == "cond" then
+                local jump = branchCondition(block, api)
+                out[#out + 1] = indentStr .. "if " .. jump.expr .. " then __velox_step = " .. tostring(block.target)
+                    .. " else __velox_step = " .. tostring(block.nextPc) .. " end"
+            elseif block.kind == "jump" then
+                out[#out + 1] = indentStr .. "__velox_step = " .. tostring(block.target)
+            elseif block.kind == "fall" then
+                out[#out + 1] = indentStr .. "__velox_step = " .. tostring(block.nextPc)
+            elseif block.kind ~= "return" then
+                fail("a step-by-step region contains a loop", pc)
+            end
+            if guarded then out[#out + 1] = inner .. "end" end
+            pc = block.nextPc
+        end
+        out[#out + 1] = pad .. "end"
     end
 
     -- An else-branch that is itself a single if-statement is folded into `elseif`.
@@ -1684,6 +1872,14 @@ local function structureControlFlow(blocks, api, baseLevel)
                     out[#out + 1] = pad .. "end"
                 end
                 pc = fallTo(exitPc)
+                continue
+            end
+
+            local ladderEnd = ladders and ladders[pc]
+            if ladderEnd then
+                if ladderEnd > stop then fail("a step-by-step region crosses a branch boundary", pc) end
+                emitLadder(pc, ladderEnd, level, out)
+                pc = fallTo(ladderEnd)
                 continue
             end
 
@@ -1894,6 +2090,78 @@ local function structureControlFlow(blocks, api, baseLevel)
         end
     end
     return lines
+end
+
+-- Smallest closed forward-only region around `failurePc`: entered only at its first block,
+-- left only at its end. Returns nil when the failure involves a loop or has no such region.
+local function findLadderRegion(blocks, failurePc, ladders)
+    local position = nil
+    for index, block in ipairs(blocks) do
+        if failurePc >= block.startPc and failurePc < block.nextPc then position = index break end
+    end
+    if not position then return nil end
+    local straight = {fall = true, cond = true, jump = true, ["return"] = true}
+    for first = position, math.max(1, position - 300), -1 do
+        cooperativeCheckpoint()
+        local head = blocks[first]
+        local startPc, exitPc = head.startPc, blocks[position].nextPc
+        local usable = head.kind == "cond"
+        for otherStart, otherExit in pairs(ladders) do
+            if otherStart < startPc and startPc < otherExit then usable = false end
+        end
+        local index = first
+        while usable and blocks[index] and blocks[index].startPc < exitPc do
+            local block = blocks[index]
+            exitPc = math.max(exitPc, ladders[block.startPc] or exitPc)
+            if not straight[block.kind] then
+                usable = false
+            elseif block.target then
+                if block.target <= block.term.pc then
+                    usable = false
+                else
+                    exitPc = math.max(exitPc, block.target)
+                end
+            end
+            index += 1
+        end
+        if usable then
+            for _, block in ipairs(blocks) do
+                local target = block.target
+                if target and target > startPc and target < exitPc
+                    and (block.startPc < startPc or block.startPc >= exitPc) then
+                    usable = false
+                    break
+                end
+            end
+        end
+        if usable and ladders[startPc] ~= exitPc then
+            return startPc, exitPc
+        end
+    end
+    return nil
+end
+
+-- Dry-runs the structurer, adding step-by-step regions until the whole function fits.
+local function planStructure(blocks, api, level)
+    local ladders, failure = {}, nil
+    for _ = 1, 100 do
+        local ok, problem = pcall(structureControlFlow, blocks, api, level, ladders)
+        if ok then return true, nil, ladders end
+        if not (type(problem) == "table" and problem.veloxStructure) then
+            error(problem, 0)
+        end
+        failure = failure or problem
+        local startPc, exitPc = nil, nil
+        if type(problem.pc) == "number" then
+            startPc, exitPc = findLadderRegion(blocks, problem.pc, ladders)
+        end
+        if not startPc then break end
+        for otherStart in pairs(ladders) do
+            if otherStart >= startPc and otherStart < exitPc then ladders[otherStart] = nil end
+        end
+        ladders[startPc] = exitPc
+    end
+    return false, failure, nil
 end
 
 -- Exact rendering for recovery: each block is one state of a loop, so no control flow is guessed.
@@ -2301,8 +2569,32 @@ local function getRegisterCount(proto, blocks)
     return math.max(0, math.min(255, count))
 end
 
+-- Root names of every global or import read or written anywhere in the chunk.
+local function globalNames(decoded)
+    if decoded.globalNames then return decoded.globalNames end
+    local names = {}
+    for _, proto in ipairs(decoded.protos or {}) do
+        for _, data in ipairs(proto.instructions or {}) do
+            local name, index = data.insn and data.insn.name, nil
+            if name == "GETGLOBAL" or name == "SETGLOBAL" then
+                index = data.aux
+            elseif name == "GETIMPORT" and data.aux then
+                index = bit_band(bit_rshift(data.aux, 20), 0x3FF)
+            end
+            local text = index and resolveConstString(proto.constants, index)
+            if text then names[text] = true end
+        end
+    end
+    decoded.globalNames = names
+    return names
+end
+
 local function buildParamList(childProto, decoded, upvalueMapping)
-    local params = getStableParameterNames(childProto, reservedNames(upvalueMapping))
+    local reserved = reservedNames(upvalueMapping)
+    for name in pairs(globalNames(decoded)) do
+        reserved[name] = true
+    end
+    local params = getStableParameterNames(childProto, reserved)
     if childProto and childProto.isVararg then
         params[#params + 1] = "..."
     end
@@ -2318,7 +2610,8 @@ local MULTRET_PASSTHROUGH = {
 
 local function consumesMultret(insn)
     local name = insn.name
-    return ((name == "CALL" or name == "RETURN") and insn.B == 0) or (name == "SETLIST" and insn.C == 0)
+    return ((name == "CALL" or name == "CALLFB" or name == "RETURN") and insn.B == 0)
+        or (name == "SETLIST" and insn.C == 0)
 end
 
 local function structureFunction(blocks, indent, trackedValues, strings, proto, regNames, decoded, upvalueMapping)
@@ -2619,23 +2912,37 @@ local function structureFunction(blocks, indent, trackedValues, strings, proto, 
         end
     end
 
+    api.conditionName = "__velox_cond"
+    while regNames._usedNames[api.conditionName] do api.conditionName = api.conditionName .. "_" end
+
     -- A dry run proves the layout can be structured before any instruction is emitted.
-    local structured, failure = pcall(structureControlFlow, blocks, api, indent)
-    if not structured and not (type(failure) == "table" and failure.veloxStructure) then
-        error(failure, 0)
-    end
+    local structured, failure, ladders = planStructure(blocks, api, indent)
     api.statements = statements
     local lines
     if structured then
-        lines = structureControlFlow(blocks, api, indent)
-    elseif decoded.recoveryEmission then
+        api.usedCondition = false
+        lines = structureControlFlow(blocks, api, indent, ladders)
+        if api.usedCondition then
+            table_insert(lines, 1, string_rep("  ", indent) .. "local " .. api.conditionName)
+        end
+    else
+        -- The state loop keeps behaviour; the plain block listing is only a last resort.
         local stateName = "__velox_state"
         while regNames._usedNames[stateName] do stateName = stateName .. "_" end
         api.stateName = stateName
-        lines = emitStateLoop(blocks, api, indent)
-    else
-        addWarning("Control flow could not be structured (" .. failure.veloxStructure .. "); blocks are listed in bytecode order.")
-        lines = listBlocksInOrder(blocks, api, indent)
+        local stateOk, stateLines = pcall(emitStateLoop, blocks, api, indent)
+        if stateOk then
+            lines = stateLines
+            if not decoded.recoveryEmission then
+                addWarning("Control flow could not be structured (" .. failure.veloxStructure
+                    .. "); it is shown as a state loop instead of the original layout.")
+            end
+        else
+            pendingSelfCalls = {}
+            addWarning("Control flow could not be structured (" .. failure.veloxStructure
+                .. "); blocks are listed in bytecode order and are NOT equivalent to the original.")
+            lines = listBlocksInOrder(blocks, api, indent)
+        end
     end
     flushMultret(lines, string_rep("  ", indent))
 
@@ -2652,6 +2959,10 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     if indent > 100 then
         return "-- VELOX_DIAGNOSTIC: function nesting limit reached; inner function omitted"
     end
+    decoded.expansions = (decoded.expansions or 0) + 1
+    if decoded.expansions > math.max(4096, 8 * #(decoded.protos or {})) then
+        return "-- VELOX_DIAGNOSTIC: function expansion limit reached; inner function omitted"
+    end
     local ok, blocks = pcall(buildCFGFromProto, proto)
     if not ok then
         return "-- Failed to build CFG: " .. tostring(blocks)
@@ -2667,6 +2978,9 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     local regNames = {}
     regNames._usedNames = {}
     local reserved = reservedNames(upvalueMapping)
+    for name in pairs(globalNames(decoded)) do
+        reserved[name] = true
+    end
     for name in pairs(reserved) do
         regNames._usedNames[name] = true
     end
@@ -2716,13 +3030,24 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     if not result then
         return "-- structureBlock returned nil"
     end
-    if result == "" then
-        return "-- structureBlock returned empty string"
-    end
-
     local declarations = {}
-    for registerIndex = tonumber(proto.parameterCount) or 0, registerCount - 1 do
-        declarations[#declarations + 1] = regNames[registerIndex]
+    if result == "" then
+        -- Keep going so that the reason (parser or CFG diagnostics) is shown with it.
+        result = "-- structureBlock returned empty string"
+    else
+        for registerIndex = tonumber(proto.parameterCount) or 0, registerCount - 1 do
+            declarations[#declarations + 1] = regNames[registerIndex]
+        end
+    end
+    -- Luau allows 200 locals per function; very large frames declare only the names in use.
+    if #declarations > 180 then
+        local used = {}
+        for word in result:gmatch("[%a_][%w_]*") do used[word] = true end
+        local needed = {}
+        for _, name in ipairs(declarations) do
+            if used[name] then needed[#needed + 1] = name end
+        end
+        declarations = needed
     end
     if #declarations > 0 then
         result = string_rep("  ", indent) .. "local " .. table_concat(declarations, ", ") .. "\n" .. result
@@ -3605,9 +3930,21 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		if not path or path == "" then
 			updateRegContent(A, nil)
 			if regValues[A] then
-				return declRegNew(A) .. "nil"
+				return declRegNew(A) .. UNRESOLVED_CONSTANT
 			end
-			return declReg(A) .. "nil"
+			return declReg(A) .. UNRESOLVED_CONSTANT
+		end
+		-- Names that are not identifiers (custom compilers) need bracket syntax.
+		local parts, plain = {}, true
+		for position = 1, bit_rshift(auxWord or 0, 30) do
+			local index = bit_band(bit_rshift(auxWord, 30 - position * 10), 0x3FF)
+			local part = resolveConstString(proto and proto.constants, index)
+			parts[position] = part
+			if part and not isValidIdentifier(part) then plain = false end
+		end
+		if not plain and not insnData.importPath and #parts == bit_rshift(auxWord, 30) then
+			path = formatGlobalRef(parts[1])
+			for position = 2, #parts do path = formatFieldAccess(path, parts[position]) end
 		end
 		if path:match("^Enum%.") then
 			insnData.isEnum = true
@@ -3628,15 +3965,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return declReg(A) .. expr
 	elseif n == "SETTABLE" then
 		return getReg(B) .. "[" .. getReg(C) .. "] = " .. getReg(A)
-	elseif n == "GETTABLEKS" then
+	elseif n == "GETTABLEKS" or n == "GETUDATAKS" then
+		if n == "GETUDATAKS" then auxWord = bit_band(auxWord or 0, 0xFFFF) end
 		local s = resolveConstString(proto and proto.constants, auxWord)
-		if s and s == "" then
-			updateRegContent(A, nil)
-			if regValues[A] then
-				return declRegNew(A) .. "nil  -- GETTABLEKS with empty key (failed reconstruction)"
-			end
-			return declReg(A) .. "nil  -- GETTABLEKS with empty key (failed reconstruction)"
-		end
 		local base = getReg(B)
 		local expr
 		if s and isValidIdentifier(s) then
@@ -3669,11 +4000,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			return declRegNew(A) .. expr
 		end
 		return declReg(A) .. expr
-	elseif n == "SETTABLEKS" then
+	elseif n == "SETTABLEKS" or n == "SETUDATAKS" then
+		if n == "SETUDATAKS" then auxWord = bit_band(auxWord or 0, 0xFFFF) end
 		local s = resolveConstString(proto and proto.constants, auxWord)
-		if s and s == "" then
-			return "-- SETTABLEKS with empty key (failed reconstruction)"
-		end
 		local base = getReg(B)
 		if s and isValidIdentifier(s) then
 			return base .. "." .. s .. " = " .. getReg(A)
@@ -3688,12 +4017,13 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return declReg(A) .. getReg(B) .. "[" .. tostring(C + 1) .. "]"
 	elseif n == "SETTABLEN" then
 		return getReg(B) .. "[" .. tostring(C + 1) .. "] = " .. getReg(A)
-	elseif n == "NAMECALL" then
-		local A = insn.A or 0
-		local B = insn.B or 0
-		local methodName = insnData.methodName or resolveConstString(proto and proto.constants, auxWord)
-		if not methodName or methodName == "" then
-			return nil
+	elseif n == "NAMECALL" or n == "NAMECALLUDATA" then
+		local keyIndex = auxWord
+		if n == "NAMECALLUDATA" then keyIndex = bit_band(auxWord or 0, 0xFFFF) end
+		local methodName = insnData.methodName or resolveConstString(proto and proto.constants, keyIndex)
+		local unresolvedKey = nil
+		if not methodName then
+			unresolvedKey = "__velox_unresolved_K[" .. tostring(keyIndex) .. "]"
 		end
 		local obj = getReg(B)
 
@@ -3701,14 +4031,14 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 			obj = "r" .. tostring(B)
 		end
 
-		pendingSelfCalls[A] = {obj = obj, method = methodName, pc = insnData.pc}
+		pendingSelfCalls[A] = {obj = obj, method = methodName, unresolvedKey = unresolvedKey, pc = insnData.pc}
 		if B >= A + 2 then
 			local receiver = getReg(A + 1)
 			pendingSelfCalls[A].obj = receiver
 			return receiver .. " = " .. obj
 		end
 		return nil
-	elseif n == "CALL" then
+	elseif n == "CALL" or n == "CALLFB" then
 		local pendingSelf = pendingSelfCalls[A]
 		pendingSelfCalls[A] = nil
 		local args = {}
@@ -3732,11 +4062,12 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local callee
 		if pendingSelf then
 			local method = pendingSelf.method
-			if isValidIdentifier(method) then
+			if method and isValidIdentifier(method) then
 				callee = pendingSelf.obj .. ":" .. method
 			else
 				table_insert(args, 1, pendingSelf.obj)
-				callee = pendingSelf.obj .. "[" .. quoteString(method) .. "]"
+				local key = method and quoteString(method) or pendingSelf.unresolvedKey
+				callee = pendingSelf.obj .. "[" .. key .. "]"
 			end
 		else
 			callee = getReg(A)
@@ -3793,9 +4124,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local num = resolveConstNumber(proto and proto.constants, C)
 		if num ~= nil then
 			if regValues[A] then
-				return declRegNew(A) .. getReg(B) .. " " .. op .. " " .. tostring(num)
+				return declRegNew(A) .. getReg(B) .. " " .. op .. " " .. numberLiteral(num)
 			end
-			return declReg(A) .. getReg(B) .. " " .. op .. " " .. tostring(num)
+			return declReg(A) .. getReg(B) .. " " .. op .. " " .. numberLiteral(num)
 		else
 			if regValues[A] then
 				return declRegNew(A) .. getReg(B) .. " " .. op .. " nil  -- invalid constant"
@@ -3810,7 +4141,7 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return declReg(A) .. getReg(B) .. " " .. op .. " " .. getReg(C)
 	elseif n == "ANDK" or n == "ORK" then
 		local op = n:sub(1, -2):lower()
-		local const = formatConstLiteral(proto and proto.constants, C)
+		local const = constantLiteral(proto and proto.constants and proto.constants[C + 1])
 		if const then
 			if regValues[A] then
 				return declRegNew(A) .. getReg(B) .. " " .. op .. " " .. const
@@ -3919,9 +4250,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local num = resolveConstNumber(proto and proto.constants, C)
 		if num ~= nil then
 			if regValues[A] then
-				return declRegNew(A) .. getReg(B) .. " // " .. tostring(num)
+				return declRegNew(A) .. getReg(B) .. " // " .. numberLiteral(num)
 			end
-			return declReg(A) .. getReg(B) .. " // " .. tostring(num)
+			return declReg(A) .. getReg(B) .. " // " .. numberLiteral(num)
 		else
 			if regValues[A] then
 				return declRegNew(A) .. getReg(B) .. " // nil  -- invalid constant"
@@ -3933,9 +4264,9 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		local num = resolveConstNumber(proto and proto.constants, B)
 		if num ~= nil then
 			if regValues[A] then
-				return declRegNew(A) .. tostring(num) .. " " .. op .. " " .. getReg(C)
+				return declRegNew(A) .. numberLiteral(num) .. " " .. op .. " " .. getReg(C)
 			end
-			return declReg(A) .. tostring(num) .. " " .. op .. " " .. getReg(C)
+			return declReg(A) .. numberLiteral(num) .. " " .. op .. " " .. getReg(C)
 		else
 			if regValues[A] then
 				return declRegNew(A) .. "nil " .. op .. " " .. getReg(C) .. "  -- invalid constant"
@@ -3984,58 +4315,17 @@ generateCode = function(insn, insnData, strings, regValues, trackedValues, proto
 		return nil
 	elseif n == "COVERAGE" then
 		return nil
-	elseif n == "GETUDATAKS" then
-		local kv = bit_band(auxWord, 0xFFFF)
-		local s = resolveConstString(proto and proto.constants, kv)
-		local access = s and formatFieldAccess(getReg(B), s) or (getReg(B) .. "[K[" .. tostring(kv) .. "]]")
-		if regValues[A] then
-			return declRegNew(A) .. access
-		end
-		return declReg(A) .. access
-	elseif n == "SETUDATAKS" then
-		local kv = bit_band(auxWord, 0xFFFF)
-		local s = resolveConstString(proto and proto.constants, kv)
-		local access = s and formatFieldAccess(getReg(B), s) or (getReg(B) .. "[K[" .. tostring(kv) .. "]]")
-		return access .. " = " .. getReg(A)
-	elseif n == "NAMECALLUDATA" then
-		local kv = bit_band(auxWord, 0xFFFF)
-		local s = resolveConstString(proto and proto.constants, kv)
-		local key = s and quoteString(s) or ("__velox_unresolved_K[" .. tostring(kv) .. "]")
-		local prefix = ""
-		if not regValues[A] or not regValues[A+1] then
-			prefix = "local "
-			regValues[A] = true
-			regValues[A+1] = true
-		end
-		return prefix .. getReg(A) .. ", " .. getReg(A + 1) .. " = " .. getReg(B) .. ":" .. key .. ", " .. getReg(B)
 	elseif n == "NEWCLASSMEMBER" then
+		if B ~= 0 then
+			return "-- VELOX_DIAGNOSTIC: private class member #" .. tostring(bit_band(auxWord or 0, 0xFF))
+				.. " has no source representation (value in " .. getReg(C) .. ")"
+		end
 		local s = resolveConstString(proto and proto.constants, auxWord)
 		if s and isValidIdentifier(s) then
 			return getReg(A) .. "." .. s .. " = " .. getReg(C)
 		else
 			local key = s and quoteString(s) or ("__velox_unresolved_K[" .. tostring(auxWord) .. "]")
 			return getReg(A) .. "[" .. key .. "] = " .. getReg(C)
-		end
-	elseif n == "CALLFB" then
-		local args = {}
-		for i = 1, B - 1 do
-			args[#args + 1] = getReg(A + i)
-		end
-		local callStr = getReg(A) .. "(" .. table_concat(args, ", ") .. ")"
-		if C > 1 then
-			local rets = {}
-			local isLocal = false
-			for i = 0, C - 2 do
-				if not regValues[A + i] then
-					isLocal = true
-					regValues[A + i] = true
-				end
-				rets[#rets + 1] = getReg(A + i)
-			end
-			local prefix = isLocal and "local " or ""
-			return prefix .. table_concat(rets, ", ") .. " = " .. callStr
-		else
-			return callStr
 		end
 	elseif n == "CMPPROTO" then
 		return nil
@@ -4154,22 +4444,32 @@ local function parseConstants(bytecode, pos, strings, limit)
             local strIdx, nextPos = readBoundedVarInt(pos)
             if strIdx == nil then return fail("string index is truncated", pos) end
             pos = nextPos
-            constants[i] = Constant.new("string", strings[strIdx] or "")
-            addDebugCommentf("parseConstants: Constant %d = string(%q) [idx=%d]", i, strings[strIdx] or "", strIdx)
+            if strings[strIdx] == nil then
+                constants[i] = Constant.new("invalid", nil)
+            else
+                constants[i] = Constant.new("string", strings[strIdx])
+            end
+            addDebugCommentf("parseConstants: Constant %d = string [idx=%d]", i, strIdx)
         elseif constType == 4 then
             local importId = readBoundedU32(pos)
             if importId == nil then return fail("import id is truncated", pos) end
             pos = pos + 4
             local partCount = bit32.rshift(importId, 30)
             local parts = {}
+            local complete = partCount > 0
             for j = 1, partCount do
                 local shift = 30 - j * 10
                 local shifted = bit32.band(bit32.rshift(importId, shift), 1023)
                 local ref = constants[shifted + 1]
-                parts[j] = ref and ref.value or ""
+                if ref and ref.type == "string" then
+                    parts[j] = ref.value
+                else
+                    parts[j] = ""
+                    complete = false
+                end
             end
             local importPath = table.concat(parts, ".")
-            constants[i] = Constant.new("import", importPath)
+            constants[i] = Constant.new("import", complete and importPath or "")
             addDebugCommentf("parseConstants: Constant %d = import(%s)", i, importPath)
         elseif constType == 5 then
             local keyCount, nextPos = readBoundedVarInt(pos)
@@ -4443,6 +4743,10 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
     proto.isVararg = isVararg == 1
     pos = pos + 1
     addDebugCommentf("parseProto: Proto %d - isVararg=%s", protoIndex, tostring(proto.isVararg))
+    if proto.parameterCount > proto.maxStackSize then
+        table_insert(proto.parseWarnings, string.format(
+            "Parameter count %d exceeds the frame size %d.", proto.parameterCount, proto.maxStackSize))
+    end
 
     if version >= 4 then
         parseStage = "type metadata"
@@ -4529,7 +4833,14 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         return nil, constantsPos or pos, "constant table: " .. tostring(constantsError or "parse failed")
     end
     pos = constantsPos
-    for _, const in ipairs(constants) do
+    for constantIndex, const in ipairs(constants) do
+        if const.type == "invalid" then
+            table_insert(proto.parseWarnings, string.format("Constant %d has an invalid string reference.", constantIndex - 1))
+        elseif const.type == "closure" and const.value >= protoIndex then
+            table_insert(proto.parseWarnings, string.format("Constant %d refers to prototype %d, which is not loaded before this one.",
+                constantIndex - 1, const.value))
+            const.value = -1
+        end
         table.insert(proto.constants, const)
     end
     addDebugCommentf("parseProto: Proto %d - Parsed %d constants", protoIndex, #constants)
@@ -4550,6 +4861,11 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
         childId, nextPos = readProtoVarInt(pos)
         if childId == nil then parserPrint("Failed to read childId at", pos); return nil, pos, parseStage end
         pos = nextPos
+        if childId >= protoIndex then
+            table_insert(proto.parseWarnings, string.format("Child %d refers to prototype %d, which is not loaded before this one.",
+                k - 1, childId))
+            childId = -1
+        end
         table.insert(proto.children, childId)
         addDebugCommentf("parseProto: Proto %d - Child %d: protoId=%d", protoIndex, k, childId)
     end
@@ -4879,6 +5195,10 @@ disassemble = function(bytecode, config)
 	pos = newPos
 	addDebugCommentf("disassemble: Entry point = proto %d", entryPoint)
 	local entryProto = protos[(entryPoint or 0) + 1]
+	if encodingKey ~= 1 and encodingKey ~= 203 then
+		table_insert(entryProto.parseWarnings, string.format(
+			"Opcode encoding key %d is non-standard and was inferred from the first instruction; verify the output.", encodingKey))
+	end
 	addDebugCommentf("disassemble: Disassembly complete, total bytes processed: %d", pos)
 	return {
 		bytecode = bytecode,
@@ -4912,13 +5232,11 @@ local DecompilerStarterPack = game:GetService("StarterPack")
 local DecompilerPlayerSnapshot = {}
 
 local DecompilerSettings = {
-    -- true: exports are named after the game, e.g. DecompiledPullASeed.txt (replaces the three names below).
-    nameFilesAfterGame = true,
-    outputFile = "Decompiled_GameScripts_V35.txt",
-    sourceOutputFile = "Decompiled_GameScripts_V35_Source.txt",
+    outputFile = "Decompiled_GameScripts_V36.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V36_Source.txt",
     exportCombinedSource = true,
     includeSourceInReport = false,
-    artifactFolder = "VeloxDecompiler_V35_Artifacts",
+    artifactFolder = "VeloxDecompiler_V36_Artifacts",
     backendMode = "fallback",
     performanceMode = "SAFE",
     enableAlternateRecovery = false,
@@ -4930,6 +5248,7 @@ local DecompilerSettings = {
     includePrototypeInspector = false,
     includeExcludedPaths = false,
     includeVerboseDiagnostics = false,
+    includeUncertainScripts = false,
 
     frameBudgetSeconds = 0.004,
     inventoryYieldEvery = 64,
@@ -5011,6 +5330,7 @@ local DecompilerState = {
     systemExcluded = 0,
     nonGameExcluded = 0,
     uncertainSkipped = 0,
+    uncertainIncluded = 0,
     exported = 0,
     partials = 0,
     duplicates = 0,
@@ -5634,8 +5954,8 @@ local function buildDashboardView(view, connect, showView)
         end
         activity.Text = state.activity
         footnote.Text = string.format(
-            "%d LocalScripts, %d ModuleScripts. Excluded: system %d, non-game %d, uncertain %d.\nValidated means syntax and reconstruction checks passed; behaviour is not verified.",
-            state.localScripts, state.moduleScripts,
+            "%d LocalScripts, %d ModuleScripts (%d uncertain). Excluded: system %d, non-game %d, uncertain %d.\nValidated means syntax and reconstruction checks passed; behaviour is not verified.",
+            state.localScripts, state.moduleScripts, state.uncertainIncluded,
             state.systemExcluded, state.nonGameExcluded, state.uncertainSkipped
         )
     end
@@ -5663,6 +5983,9 @@ local function describeDiagnostics(record)
     end
     if record.postScanRecoveryAttempted then
         add("Post-scan recovery", record.postScanRecoverySelected or "attempted")
+    end
+    if record.uncertain then
+        add("Ownership", "uncertain: no matching Starter* template")
     end
     for _, artifact in ipairs(record.artifactPaths or {}) do
         add("Artifact", artifact)
@@ -5938,7 +6261,7 @@ local function buildTextView(view, connect, showView)
         mode = newMode or mode
         if mode == "report" then
             full = DecompilerState.lastOutput or "No report is available yet. Start a scan to generate the output."
-            title.Text = DecompilerState.lastOutput and ("Saved as " .. DecompilerSettings.outputFile) or "Report"
+            title.Text = "Saved as " .. DecompilerSettings.outputFile
         else
             full = buildRemoteListing()
             title.Text = "Read only. Also listed in the combined source export."
@@ -5991,6 +6314,7 @@ local function buildOptionsView(view, connect, showView)
         {"includeSourceInReport", "Embed source in report"},
         {"exportRawBytecode", "Raw bytecode export"},
         {"exportDisassembly", "Disassembly export"},
+        {"includeUncertainScripts", "Uncertain-ownership scripts"},
     }
     local toggleButtons = {}
     for index, toggle in ipairs(toggles) do
@@ -6088,7 +6412,7 @@ local function buildDecompilerGui()
         Position = UDim2.fromOffset(12, 4), Size = UDim2.new(1, -60, 0, 18),
         TextSize = 13, Font = Enum.Font.GothamBold,
     })
-    Kit.label(header, "Decompiler V35", {
+    Kit.label(header, "Decompiler V36", {
         Position = UDim2.fromOffset(12, 22), Size = UDim2.new(1, -60, 0, 14),
         TextSize = 10, TextColor3 = Theme.muted,
     })
@@ -6331,6 +6655,7 @@ local function buildRemoteSourcePath(instance)
 end
 
 local GAME_SCRIPT_ROOT_SERVICES = {
+    ReplicatedFirst = true,
     ReplicatedStorage = true,
     StarterPlayer = true,
     StarterGui = true,
@@ -6540,7 +6865,7 @@ local function classifyGameSpecificInstance(instance)
                 return false, "system", kind
             end
             local starterCharacterScripts = DecompilerStarterPlayer:FindFirstChild("StarterCharacterScripts")
-            if hasExcludedPlayerSystemAncestor(instance, starterCharacterScripts) then
+            if isSystemPlayerClone(instance, character) then
                 return false, "system", kind
             end
             if hasExcludedPackageAncestor(instance, character) then
@@ -6572,6 +6897,23 @@ local function classifyGameSpecificInstance(instance)
     end
 
     return true, kind
+end
+
+-- Names of Roblox default scripts. Only consulted for the optional uncertain-ownership
+-- scan; scripts confirmed by a Starter* template are never filtered by name.
+local ROBLOX_DEFAULT_SCRIPT_NAMES = {
+    PlayerModule = true, PlayerScriptsLoader = true, CameraModule = true, ControlModule = true,
+    RbxCharacterSounds = true, ChatScript = true, ChatMain = true, BubbleChat = true, Chat = true,
+    Freecam = true, FreecamScript = true, Animate = true, Health = true, Sound = true,
+}
+
+local function hasDefaultScriptName(instance)
+    local current = instance
+    while current and current ~= game and current.ClassName ~= "Player" do
+        if ROBLOX_DEFAULT_SCRIPT_NAMES[current.Name] then return true end
+        current = current.Parent
+    end
+    return false
 end
 
 local function getRawBytecode(instance)
@@ -6686,52 +7028,28 @@ local function compactReportField(value, maxLength)
     return textValue
 end
 
+-- Only Velox's header and capture notes are cosmetic. Warning comments stay, because they
+-- mark where code is missing or unverified, and nothing else is reflowed, so multi-line
+-- strings in native output are exported byte for byte.
 local function stripGeneratedSourceAnnotations(source)
     if type(source) ~= "string" then
         return ""
     end
-    local cleaned = {}
-    for line in (source .. "\n"):gmatch("(.-)\n") do
-        local trimmed = line:match("^%s*(.-)%s*$") or line
-        local generatedOnly = trimmed:match("^%-%-%s*VELOX_SOURCE_RECONSTRUCTION:")
-            or trimmed:match("^%-%-%s*Debug names recovered:")
-            or trimmed:match("^%-%-%s*VELOX_DIAGNOSTIC:")
-            or trimmed:match("^%-%-%s*VELOX_UNVERIFIED_CAPTURE_MAP:")
-            or trimmed:match("^%-%-%s*VELOX_MISSING_CHILD_PROTO:")
-            or trimmed:match("^%-%-%s*%[DEBUG%]")
-            or trimmed:match("^%-%-%s*VELOX_BACKEND:")
-            or trimmed:match("^%-%-%s*upvalues:%s*%(")
-            or trimmed:match("^%-%-%s*upvalues:%s*<")
-            or trimmed:match("^%-%-%s*empty then body%s*$")
-            or trimmed:match("^%-%-%s*empty else body%s*$")
-            or trimmed:match("^%-%-%s*Failed to build CFG:")
-            or trimmed:match("^%-%-%s*buildCFGFromProto returned")
-            or trimmed:match("^%-%-%s*Failed to build SSA:")
-            or trimmed:match("^%-%-%s*buildSSA returned")
-            or trimmed:match("^%-%-%s*Failed to structure block:")
-            or trimmed:match("^%-%-%s*structureBlock returned")
-            or trimmed:match("^%-%-%s*blocks%[1%] is nil")
-            or trimmed:match("^%-%-%s*recursive structureBlock returned")
-            or trimmed:match("^%-%-%s*table_concat returned nil")
-            or trimmed:match("^%-%-%s*proto is nil")
-            or trimmed:match("^%-%-%s*No entry proto")
-            or trimmed:match("^%-%-%s*No instructions or decompilation failed")
-            or trimmed:match("^%-%-%s*VELOX_UNSUPPORTED_OPCODE:")
-            or trimmed:match("^%-%-%s*Decompiler crashed internally:")
-            or trimmed:match("^%-%-%s*Decompiler returned nil")
-            or trimmed:match("^%-%-%s*failed to dump bytecode:")
-            or trimmed:match("^%-%-%s*failed to disassemble bytecode:")
-            or trimmed:match("^%-%-%s*.*failed reconstruction.*$")
-            or trimmed:match("^%-%-%s*.*invalid constant.*$")
-            or trimmed:match("^%-%-%s*.*reference removed.*$")
-            or trimmed:match("^%-%-%s*userdata cannot be represented$")
-            or trimmed:match("^%-%-%s*unknown type:")
-        if not generatedOnly then
-            line = line:gsub("%s+%-%-%[%[%s*captures:.-%]%]%s*$", "")
-            cleaned[#cleaned + 1] = line
+    local position = 1
+    while position <= #source do
+        local lineEnd = source:find("\n", position, true) or (#source + 1)
+        local line = source:sub(position, lineEnd - 1)
+        if not (line:match("^%-%- VELOX_SOURCE_RECONSTRUCTION:") or line:match("^%-%- Debug names recovered:")
+            or line:match("^%-%- %[DEBUG%]") or line:match("^%s*$")) then
+            break
         end
+        position = lineEnd + 1
     end
-    return table.concat(cleaned, "\n"):gsub("\n%s*\n%s*\n+", "\n\n"):match("^%s*(.-)%s*$") or ""
+    local body = source:sub(position)
+    if body:sub(1, 17) ~= "-- VELOX_BACKEND:" then
+        body = body:gsub(" %-%-%[%[ captures: [^\n]-%]%] \n", "\n")
+    end
+    return (body:gsub("%s+$", ""))
 end
 
 local function buildIndividualSourceArtifact(source)
@@ -6903,6 +7221,7 @@ local function resetDecompilerStats()
     DecompilerState.systemExcluded = 0
     DecompilerState.nonGameExcluded = 0
     DecompilerState.uncertainSkipped = 0
+    DecompilerState.uncertainIncluded = 0
     DecompilerState.exported = 0
     DecompilerState.partials = 0
     DecompilerState.duplicates = 0
@@ -6922,54 +7241,11 @@ local function resetDecompilerStats()
     DecompilerState.total = 0
 end
 
--- "[UPD 3] Pull a Seed!" -> "PullASeed". Only English letters and digits are kept, so any file system accepts it.
-local function compactGameName(rawName)
-    local function compact(text)
-        local words = {}
-        text = text:gsub("'", ""):gsub("\226\128\153", "")
-        for word in text:gmatch("[A-Za-z0-9]+") do
-            words[#words + 1] = word:sub(1, 1):upper() .. word:sub(2)
-        end
-        return table.concat(words):sub(1, 40)
-    end
-    local name = tostring(rawName or "")
-    local untagged = name:gsub("%b[]", " "):gsub("%b()", " ")
-    local result = compact(untagged)
-    if result ~= "" then
-        return result
-    end
-    return compact(name)
-end
-
--- Roblox may yield while it looks the name up, so this is called from the scan worker only.
-local function applyGameExportNames()
-    if not DecompilerSettings.nameFilesAfterGame then
-        return
-    end
-    local name = ""
-    local ok, info = pcall(function()
-        return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
-    end)
-    if ok and type(info) == "table" then
-        name = compactGameName(info.Name)
-    end
-    if name == "" then
-        local idOk, placeId = pcall(function() return game.PlaceId end)
-        if idOk and type(placeId) == "number" and placeId > 0 then
-            name = "Place" .. string.format("%.0f", placeId)
-        end
-    end
-    local base = "Decompiled" .. name
-    DecompilerSettings.outputFile = base .. ".txt"
-    DecompilerSettings.sourceOutputFile = base .. "_Source.txt"
-    DecompilerSettings.artifactFolder = base .. "_Artifacts"
-end
-
 local RUN_SETTINGS = {
     "backendMode", "exportCombinedSource", "exportIndividualSources", "exportRawBytecode",
     "exportDisassembly", "includeSourceInReport", "enablePostScanRecovery", "enableAlternateRecovery",
     "includePrototypeInspector", "includeExcludedPaths", "includeVerboseDiagnostics",
-    "postScanRecoveryMaxAttempts",
+    "postScanRecoveryMaxAttempts", "includeUncertainScripts",
 }
 
 local function restoreIdleConfig()
@@ -7042,7 +7318,6 @@ local function startAutoDecompile()
         local records = workerArtifacts.records
         DecompilerState.records = records
         local prototypeSections = {}
-        applyGameExportNames()
         local artifactFolderAvailable = false
         if type(isfolder) == "function" then
             local folderOk, exists = pcall(isfolder, DecompilerSettings.artifactFolder)
@@ -7061,17 +7336,6 @@ local function startAutoDecompile()
             return safe
         end
 
-        local function flatArtifactPath(fileName)
-            if not DecompilerSettings.nameFilesAfterGame then
-                return "VeloxDecompiler_V35_" .. fileName
-            end
-            local prefix = DecompilerSettings.outputFile:gsub("%.txt$", "") .. "_"
-            if fileName:sub(1, #prefix) == prefix then
-                return fileName
-            end
-            return prefix .. fileName
-        end
-
         local function saveArtifact(fileName, payload)
             if type(writefile) ~= "function" then
                 return false, "writefile() unavailable"
@@ -7080,11 +7344,11 @@ local function startAutoDecompile()
             if artifactFolderAvailable then
                 path = DecompilerSettings.artifactFolder .. "/" .. fileName
             else
-                path = flatArtifactPath(fileName)
+                path = "VeloxDecompiler_V36_" .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = flatArtifactPath(fileName)
+                local fallbackPath = "VeloxDecompiler_V36_" .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -7096,7 +7360,7 @@ local function startAutoDecompile()
 
         local function buildCombinedSourceText(validatedSections, partialSections, remotePaths)
             local sourceParts = {
-                "VELOX HUB DECOMPILER V35 - RECONSTRUCTED SOURCE EXPORT",
+                "VELOX HUB DECOMPILER V36 - RECONSTRUCTED SOURCE EXPORT",
                 "Generated from client-visible bytecode; this is not the original source file.",
                 "Syntax validation does not prove semantic equivalence or runtime behavior.",
                 "",
@@ -7129,10 +7393,18 @@ local function startAutoDecompile()
             return table.concat(sourceParts, "\n")
         end
 
+        local function sectionTitle(kind, path, status, nativeUsed, recovered, uncertain)
+            local title = "\n\n===== [" .. tostring(kind) .. "] " .. tostring(path) .. " | " .. status
+            if nativeUsed then title ..= " | NATIVE BACKEND" end
+            if recovered then title ..= " | RECOVERED" end
+            if uncertain then title ..= " | UNCERTAIN OWNERSHIP" end
+            return title .. " ====="
+        end
+
         local successfulBytecode = {}
         local partialBytecode = {}
         local failedBytecode = {}
-        local recordsByPath = {}
+        local recordsByBytecode = {}
         local remotePaths = {}
         DecompilerState.remotes.paths = remotePaths
         local remoteCount = 0
@@ -7175,6 +7447,27 @@ local function startAutoDecompile()
         local inventorySliceStartedAt = os.clock()
         local lastInventoryUiUpdateAt = inventorySliceStartedAt
 
+        -- An instance reparented while the walk yields must not be queued twice.
+        local queuedTargets = {}
+        local function addTarget(instance, classification, uncertain)
+            if queuedTargets[instance] then return end
+            queuedTargets[instance] = true
+            targets[#targets + 1] = {
+                instance = instance,
+                path = getSafePath(instance),
+                kind = classification,
+                uncertain = uncertain,
+            }
+            if classification == "LocalScript" then
+                DecompilerState.localScripts += 1
+            elseif classification == "ModuleScript" then
+                DecompilerState.moduleScripts += 1
+            end
+            if uncertain then
+                DecompilerState.uncertainIncluded += 1
+            end
+        end
+
         local function processInventoryInstance(instance, scanGameScripts, rootName)
             inventoryInstances += 1
             DecompilerState.instances = inventoryInstances
@@ -7211,16 +7504,10 @@ local function startAutoDecompile()
                     end
                 end
                 if eligible then
-                    targets[#targets + 1] = {
-                        instance = instance,
-                        path = getSafePath(instance),
-                        kind = classification,
-                    }
-                    if classification == "LocalScript" then
-                        DecompilerState.localScripts += 1
-                    elseif classification == "ModuleScript" then
-                        DecompilerState.moduleScripts += 1
-                    end
+                    addTarget(instance, classification, false)
+                elseif classification == "uncertain" and run.includeUncertainScripts
+                    and not hasDefaultScriptName(instance) then
+                    addTarget(instance, excludedKind, true)
                 elseif classification then
                     DecompilerState.filteredScripts += 1
                     if classification == "system" then
@@ -7353,7 +7640,9 @@ local function startAutoDecompile()
         DecompilerState.instances = inventoryInstances
         DecompilerState.skippedSystemRoots = skippedSystemRoots
         table.clear(DecompilerPlayerSnapshot)
+        -- Confirmed scripts first, so identical bytecode is attributed to a confirmed one.
         table.sort(targets, function(a, b)
+            if a.uncertain ~= b.uncertain then return not a.uncertain end
             return a.path < b.path
         end)
         table.sort(remotePaths)
@@ -7395,6 +7684,7 @@ local function startAutoDecompile()
             local syntaxChecked = false
             local coreDiagnostics = {}
             local artifactPaths = {}
+            local artifactBase = nil
 
             if rawBytecode and successfulBytecode[rawBytecode] then
                 duplicatePath = successfulBytecode[rawBytecode]
@@ -7413,7 +7703,7 @@ local function startAutoDecompile()
                 DecompilerState.duplicates += 1
                 resultStatus = "DUPLICATE_SKIPPED"
             else
-                local artifactBase = string_format("%04d_%s_%s", index,
+                artifactBase = string_format("%04d_%s_%s", index,
                     sanitizeArtifactName(item.kind), sanitizeArtifactName(item.path))
                 if run.exportRawBytecode and rawBytecode then
                     local saved, artifactPath = saveArtifact(artifactBase .. ".luau-bytecode", rawBytecode)
@@ -7517,7 +7807,15 @@ local function startAutoDecompile()
                 if run.exportIndividualSources and quality ~= "FAILED"
                     and type(sourceText) == "string" and sourceText ~= "" then
                     local sourceSuffix = quality == "SUCCESS" and ".luau" or ".partial.luau"
-                    local saved, artifactPath = saveArtifact(artifactBase .. sourceSuffix, buildIndividualSourceArtifact(sourceText))
+                    local header = ""
+                    if quality ~= "SUCCESS" then
+                        header = "-- Velox status: PARTIAL (unverified). " .. compactReportField(qualityReason, 200) .. "\n"
+                    end
+                    if item.uncertain then
+                        header ..= "-- Velox status: ownership uncertain (no matching Starter* template).\n"
+                    end
+                    local saved, artifactPath = saveArtifact(artifactBase .. sourceSuffix,
+                        header .. buildIndividualSourceArtifact(sourceText))
                     if saved then
                         artifactPaths[#artifactPaths + 1] = "source=" .. artifactPath
                     else
@@ -7568,9 +7866,9 @@ local function startAutoDecompile()
                         partialBytecode[rawBytecode] = item.path
                     end
                     sourceSection = string.format(
-                        "\n\n===== [%s] %s | PARTIAL =====\nIssue: %s\n\n%s",
-                        item.kind,
-                        item.path,
+                        "%s\nIssue: %s\n\n%s",
+                        sectionTitle(item.kind, item.path, "PARTIAL", coreDiagnostics.nativeBackendUsed,
+                            coreDiagnostics.recoverySelected == "state-loop emission selected", item.uncertain),
                         compactReportField(qualityReason, 320),
                         stripGeneratedSourceAnnotations(sourceText)
                     )
@@ -7581,9 +7879,9 @@ local function startAutoDecompile()
                         successfulBytecode[rawBytecode] = item.path
                     end
                     sourceSection = string.format(
-                        "\n\n===== [%s] %s | VALIDATED =====\n\n%s",
-                        item.kind,
-                        item.path,
+                        "%s\n\n%s",
+                        sectionTitle(item.kind, item.path, "VALIDATED", coreDiagnostics.nativeBackendUsed,
+                            coreDiagnostics.recoverySelected == "state-loop emission selected", item.uncertain),
                         stripGeneratedSourceAnnotations(sourceText)
                     )
                     output[#output + 1] = sourceSection
@@ -7609,6 +7907,8 @@ local function startAutoDecompile()
                 end
             end
             local record = {
+                uncertain = item.uncertain == true,
+                artifactBase = artifactBase,
                 name = tostring(item.instance and item.instance.Name or "<unnamed>"),
                 path = item.path,
                 kind = item.kind,
@@ -7647,10 +7947,11 @@ local function startAutoDecompile()
             }
             records[#records + 1] = record
             if duplicatePath then
+                -- Looked up by bytecode: sibling scripts can share one path.
                 record.duplicateOf = duplicatePath
-                record.duplicateRecord = recordsByPath[duplicatePath]
-            else
-                recordsByPath[record.path] = record
+                record.duplicateRecord = recordsByBytecode[rawBytecode]
+            elseif rawBytecode then
+                recordsByBytecode[rawBytecode] = record
             end
             if record.recoveryAttempted then
                 DecompilerState.recoveryAttempts += 1
@@ -7814,11 +8115,18 @@ local function startAutoDecompile()
                         end
                     end
                     local recoveredSection = string.format(
-                        "\n\n===== [%s] %s | VALIDATED =====\n\n%s",
-                        tostring(record.kind or "Script"),
-                        tostring(record.path or "<unknown>"),
+                        "%s\n\n%s",
+                        sectionTitle(record.kind or "Script", record.path or "<unknown>", "VALIDATED",
+                            false, true, record.uncertain),
                         stripGeneratedSourceAnnotations(retrySource)
                     )
+                    if run.exportIndividualSources and record.artifactBase then
+                        local saved, artifactPath = saveArtifact(record.artifactBase .. ".recovered.luau",
+                            "-- Velox status: VALIDATED (syntax only) after post-scan recovery.\n"
+                                .. buildIndividualSourceArtifact(retrySource))
+                        record.artifactPaths[#record.artifactPaths + 1] = (saved and "recovered-source="
+                            or "recovered-source-export-error=") .. tostring(artifactPath)
+                    end
                     output[#output + 1] = recoveredSection
                     table.sort(output)
 
@@ -7854,9 +8162,9 @@ local function startAutoDecompile()
                         end
                     end
                     record.sourceSection = string.format(
-                        "\n\n===== [%s] %s | PARTIAL =====\nIssue: %s\n\n%s",
-                        tostring(record.kind or "Script"),
-                        tostring(record.path or "<unknown>"),
+                        "%s\nIssue: %s\n\n%s",
+                        sectionTitle(record.kind or "Script", record.path or "<unknown>", "PARTIAL",
+                            false, false, record.uncertain),
                         updatedIssue,
                         stripGeneratedSourceAnnotations(record.sourceText or "")
                     )
@@ -7984,11 +8292,21 @@ local function startAutoDecompile()
                 end
             end
         end
+        local exportErrors = workerArtifacts.combinedSourceExportError and 1 or 0
+        local unsupportedVersions = 0
+        for _, record in ipairs(records) do
+            for _, artifact in ipairs(record.artifactPaths or {}) do
+                if artifact:find("-error=", 1, true) then exportErrors += 1 end
+            end
+            if record.status == "FAILED" and tostring(record.reason):find("unsupported bytecode version", 1, true) then
+                unsupportedVersions += 1
+            end
+        end
         local overallStatus = cancelled and "Cancelled (partial results)"
-            or ((DecompilerState.failures > 0 or DecompilerState.partials > 0)
+            or ((DecompilerState.failures > 0 or DecompilerState.partials > 0 or exportErrors > 0)
                 and "Completed with warnings" or "Completed")
         local report = {
-            "VELOX HUB DECOMPILER V35",
+            "VELOX HUB DECOMPILER V36",
             string.format("Run: %s %s | Executor: %s | Duration: %.2fs", generatedDate, generatedTime, executorLabel, elapsedSeconds),
             string.format("Status: %s | Backend mode: %s", overallStatus, tostring(run.backendMode)),
             string.format("Scripts: %d total | %d LocalScripts | %d ModuleScripts",
@@ -7997,6 +8315,8 @@ local function startAutoDecompile()
                 DecompilerState.moduleScripts),
             string.format("Results: %d validated | %d partial | %d failed | %d duplicates skipped",
                 DecompilerState.exported, DecompilerState.partials, DecompilerState.failures, DecompilerState.duplicates),
+            string.format("Also: %d failed on an unsupported bytecode version | %d uncertain-ownership scripts included | %d export errors",
+                unsupportedVersions, DecompilerState.uncertainIncluded, exportErrors),
             string.format("Partial breakdown: %d syntax failed | %d syntax passed with warnings | %d syntax unverified",
                 partialSyntaxFailed, partialSyntaxPassed, partialSyntaxUnverified),
             string.format("In-decompile recovery: %d attempts | %d accepted | post-scan recovery: %s | %d attempts | %d accepted | %d rejected | %d skipped by limit | %d not attempted (stopped)",
@@ -8081,6 +8401,14 @@ local function startAutoDecompile()
             elseif record.nativeFallbackReason then
                 summary = summary .. " | native fallback: " .. compactReportField(record.nativeFallbackReason, 180)
             end
+            if record.uncertain then
+                summary = summary .. " | ownership uncertain"
+            end
+            for _, artifact in ipairs(record.artifactPaths or {}) do
+                if artifact:find("-error=", 1, true) then
+                    summary = summary .. " | export error: " .. compactReportField(artifact, 160)
+                end
+            end
             if record.recoveryAttempted then
                 summary = summary .. " | in-decompile recovery: " .. compactReportField(record.recoverySelected or "attempted", 120)
             end
@@ -8140,6 +8468,10 @@ local function startAutoDecompile()
         end
 
         local finalText = table.concat(report, "\n")
+        -- The inspector reads sourceText; the formatted copies are no longer needed.
+        for _, record in ipairs(records) do
+            record.sourceSection = nil
+        end
 
         DecompilerState.lastOutput = finalText
         workerArtifacts.finalText = finalText
@@ -8193,7 +8525,7 @@ local function startAutoDecompile()
         )
 
         print(string.format(
-            "[Velox Hub Decompiler V35] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
+            "[Velox Hub Decompiler V36] %s in %.2fs | executor: %s | validated: %d | partial: %d | duplicates: %d | failures: %d | excluded system/non-game/uncertain: %d/%d/%d | file: %s",
             overallStatus,
             elapsedSeconds,
             executorLabel,
@@ -8225,7 +8557,7 @@ local function startAutoDecompile()
                 local emergencyText = workerArtifacts.finalText
                 if type(emergencyText) ~= "string" or emergencyText == "" then
                     local emergency = {
-                        "-- Velox Hub Decompiler V35",
+                        "-- Velox Hub Decompiler V36",
                         "-- Decompilation Status: Interrupted by worker error",
                         "-- Worker error: " .. message,
                         string.format("-- Validated: %d | Partial: %d | Failed: %d | Duplicates: %d",
