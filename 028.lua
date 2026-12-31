@@ -1,6 +1,4 @@
 -- Velox Hub Decompiler V36 Final
--- Reconstructs client-visible LocalScript/ModuleScript bytecode and lists client-visible remotes.
--- "Validated" means syntax and reconstruction checks passed; runtime equivalence is not proven.
 
 local StartupEnvironment = (type(getgenv) == "function" and getgenv()) or _G
 local OriginalExecutorDecompiler = nil
@@ -5232,6 +5230,8 @@ local DecompilerStarterPack = game:GetService("StarterPack")
 local DecompilerPlayerSnapshot = {}
 
 local DecompilerSettings = {
+    -- Set false to restore the original V36 export filenames.
+    nameFilesAfterGame = true,
     outputFile = "Decompiled_GameScripts_V36.txt",
     sourceOutputFile = "Decompiled_GameScripts_V36_Source.txt",
     exportCombinedSource = true,
@@ -5259,6 +5259,129 @@ local DecompilerSettings = {
     maxExcludedDetails = 50,
     autoStart = true,
 }
+
+local LEGACY_EXPORT_NAMES = {
+    outputFile = "Decompiled_GameScripts_V36.txt",
+    sourceOutputFile = "Decompiled_GameScripts_V36_Source.txt",
+    artifactFolder = "VeloxDecompiler_V36_Artifacts",
+    artifactFallbackPrefix = "VeloxDecompiler_V36_",
+}
+
+local function getCurrentPlaceIdString()
+    local ok, placeId = pcall(function()
+        return game.PlaceId
+    end)
+    local numericId = ok and tonumber(placeId) or nil
+    if numericId and numericId > 0 then
+        return string.format("%.0f", numericId)
+    end
+    return "Unknown"
+end
+
+local function sanitizeExperienceName(rawName)
+    if type(rawName) ~= "string" then
+        return nil
+    end
+
+    -- Bracketed labels such as [UPD], [NEW], and [UPDATE] are tags, not title text.
+    local cleaned = rawName:gsub("%b[]", " ")
+    cleaned = cleaned:gsub("[%c]", " ")
+
+    -- Keep only ASCII letters and digits. This removes emoji, punctuation, and
+    -- filesystem-sensitive symbols while preserving readable word boundaries.
+    local words = {}
+    for word in cleaned:gmatch("[%a%d]+") do
+        if word ~= "" then
+            words[#words + 1] = word:sub(1, 1):upper() .. word:sub(2):lower()
+        end
+    end
+
+    local compactName = table.concat(words)
+    compactName = compactName:sub(1, 72)
+    if compactName == "" then
+        return nil
+    end
+
+    local lowered = string.lower(compactName)
+    if lowered == "game" or lowered == "roblox" or lowered == "place"
+        or lowered == "unknown" or lowered == "untitled" or lowered == "experience" then
+        return nil
+    end
+    return compactName
+end
+
+local function getRobloxExperienceName(placeIdString)
+    local candidates = {}
+
+    local numericPlaceId = tonumber(placeIdString)
+    if numericPlaceId and numericPlaceId > 0 then
+        local serviceOk, marketplaceService = pcall(function()
+            return game:GetService("MarketplaceService")
+        end)
+        if serviceOk and marketplaceService then
+            -- Prefer the current async API. Keep the deprecated method as a
+            -- protected compatibility fallback for older client environments.
+            local infoOk, productInfo = pcall(function()
+                return marketplaceService:GetProductInfoAsync(numericPlaceId)
+            end)
+            if not infoOk or type(productInfo) ~= "table" or type(productInfo.Name) ~= "string" then
+                infoOk, productInfo = pcall(function()
+                    return marketplaceService:GetProductInfo(numericPlaceId)
+                end)
+            end
+            if infoOk and type(productInfo) == "table" and type(productInfo.Name) == "string" then
+                candidates[#candidates + 1] = productInfo.Name
+            end
+        end
+    end
+
+    -- game.Name is a best-effort secondary source if MarketplaceService is unavailable.
+    local gameNameOk, gameName = pcall(function()
+        return game.Name
+    end)
+    if gameNameOk and type(gameName) == "string" then
+        candidates[#candidates + 1] = gameName
+    end
+
+    for _, candidate in ipairs(candidates) do
+        local sanitized = sanitizeExperienceName(candidate)
+        if sanitized then
+            return sanitized
+        end
+    end
+    return nil
+end
+
+local function resolveExportFileNames(nameFilesAfterGame)
+    if nameFilesAfterGame ~= true then
+        DecompilerSettings.outputFile = LEGACY_EXPORT_NAMES.outputFile
+        DecompilerSettings.sourceOutputFile = LEGACY_EXPORT_NAMES.sourceOutputFile
+        DecompilerSettings.artifactFolder = LEGACY_EXPORT_NAMES.artifactFolder
+        return {
+            outputFile = LEGACY_EXPORT_NAMES.outputFile,
+            sourceOutputFile = LEGACY_EXPORT_NAMES.sourceOutputFile,
+            artifactFolder = LEGACY_EXPORT_NAMES.artifactFolder,
+            artifactFallbackPrefix = LEGACY_EXPORT_NAMES.artifactFallbackPrefix,
+        }
+    end
+
+    local placeIdString = getCurrentPlaceIdString()
+    local experienceName = getRobloxExperienceName(placeIdString)
+    local namePart = experienceName or ("Place" .. placeIdString)
+    local stem = "Decompiled" .. namePart
+    local resolved = {
+        outputFile = stem .. ".txt",
+        sourceOutputFile = stem .. "_Source.txt",
+        artifactFolder = stem .. "_Artifacts",
+        -- Used only when the executor cannot create/write inside a folder.
+        artifactFallbackPrefix = stem .. "_Artifacts_",
+    }
+
+    DecompilerSettings.outputFile = resolved.outputFile
+    DecompilerSettings.sourceOutputFile = resolved.sourceOutputFile
+    DecompilerSettings.artifactFolder = resolved.artifactFolder
+    return resolved
+end
 
 local PERFORMANCE_PROFILES = {
     SAFE = {
@@ -6315,6 +6438,7 @@ local function buildOptionsView(view, connect, showView)
         {"exportRawBytecode", "Raw bytecode export"},
         {"exportDisassembly", "Disassembly export"},
         {"includeUncertainScripts", "Uncertain-ownership scripts"},
+        {"nameFilesAfterGame", "Game-based export names"},
     }
     local toggleButtons = {}
     for index, toggle in ipairs(toggles) do
@@ -7245,7 +7369,7 @@ local RUN_SETTINGS = {
     "backendMode", "exportCombinedSource", "exportIndividualSources", "exportRawBytecode",
     "exportDisassembly", "includeSourceInReport", "enablePostScanRecovery", "enableAlternateRecovery",
     "includePrototypeInspector", "includeExcludedPaths", "includeVerboseDiagnostics",
-    "postScanRecoveryMaxAttempts", "includeUncertainScripts",
+    "postScanRecoveryMaxAttempts", "includeUncertainScripts", "nameFilesAfterGame",
 }
 
 local function restoreIdleConfig()
@@ -7262,9 +7386,19 @@ local function startAutoDecompile()
     if DecompilerState.superseded then
         return false, "This Velox instance was replaced by a newer one."
     end
-    -- Claimed before anything below can yield, so two callers cannot both start a scan.
+    -- Claim the run before metadata lookup, which may yield on MarketplaceService.
     DecompilerState.running = true
     DecompilerState.stopRequested = false
+    local namingEnabledForRun = DecompilerSettings.nameFilesAfterGame == true
+    local exportNames = resolveExportFileNames(namingEnabledForRun)
+    if DecompilerState.superseded then
+        DecompilerState.running = false
+        return false, "This Velox instance was replaced by a newer one."
+    end
+    if DecompilerState.stopRequested then
+        DecompilerState.running = false
+        return false, "Decompilation was cancelled before scanning started."
+    end
 
     local guiBuilt, guiBuildError = pcall(buildDecompilerGui)
     if not guiBuilt then
@@ -7277,6 +7411,9 @@ local function startAutoDecompile()
     for _, key in ipairs(RUN_SETTINGS) do
         run[key] = DecompilerSettings[key]
     end
+    -- Keep this run's export paths and recorded option consistent even if the
+    -- setting is changed from the UI while MarketplaceService is responding.
+    run.nameFilesAfterGame = namingEnabledForRun
 
     Config.nativeBackendMode = run.backendMode
     Config.enableAlternateRecovery = run.enableAlternateRecovery == true
@@ -7320,11 +7457,11 @@ local function startAutoDecompile()
         local prototypeSections = {}
         local artifactFolderAvailable = false
         if type(isfolder) == "function" then
-            local folderOk, exists = pcall(isfolder, DecompilerSettings.artifactFolder)
+            local folderOk, exists = pcall(isfolder, exportNames.artifactFolder)
             artifactFolderAvailable = folderOk and exists == true
         end
         if not artifactFolderAvailable and type(makefolder) == "function" then
-            local folderOk = pcall(makefolder, DecompilerSettings.artifactFolder)
+            local folderOk = pcall(makefolder, exportNames.artifactFolder)
             artifactFolderAvailable = folderOk
         end
 
@@ -7342,13 +7479,13 @@ local function startAutoDecompile()
             end
             local path = fileName
             if artifactFolderAvailable then
-                path = DecompilerSettings.artifactFolder .. "/" .. fileName
+                path = exportNames.artifactFolder .. "/" .. fileName
             else
-                path = "VeloxDecompiler_V36_" .. fileName
+                path = exportNames.artifactFallbackPrefix .. fileName
             end
             local saved, saveError = pcall(writefile, path, payload)
             if not saved and artifactFolderAvailable then
-                local fallbackPath = "VeloxDecompiler_V36_" .. fileName
+                local fallbackPath = exportNames.artifactFallbackPrefix .. fileName
                 saved, saveError = pcall(writefile, fallbackPath, payload)
                 if saved then path = fallbackPath end
             end
@@ -8248,7 +8385,7 @@ local function startAutoDecompile()
         if run.exportCombinedSource then
             local combinedSourceText = buildCombinedSourceText(output, partialOutput, remotePaths)
             workerArtifacts.combinedSourceText = combinedSourceText
-            local sourceSaved, sourcePathOrError = saveArtifact(DecompilerSettings.sourceOutputFile, combinedSourceText)
+            local sourceSaved, sourcePathOrError = saveArtifact(exportNames.sourceOutputFile, combinedSourceText)
             if sourceSaved then
                 combinedSourcePath = sourcePathOrError
                 workerArtifacts.combinedSourcePath = sourcePathOrError
@@ -8479,11 +8616,11 @@ local function startAutoDecompile()
             "Saving",
             DecompilerState.current,
             DecompilerState.total,
-            "Saving " .. DecompilerSettings.outputFile .. "...",
+            "Saving " .. exportNames.outputFile .. "...",
             "SCANNING"
         )
 
-        local saveOk, saveError = pcall(writefile, DecompilerSettings.outputFile, finalText)
+        local saveOk, saveError = pcall(writefile, exportNames.outputFile, finalText)
         DecompilerState.running = false
 
         if saveOk then
@@ -8513,7 +8650,7 @@ local function startAutoDecompile()
             DecompilerState.total,
             string.format(
                 "Saved report %s (%d characters) in %.2fs. Syntax-validated: %d | Partial: %d | Failed: %d | Source: %s.",
-                DecompilerSettings.outputFile,
+                exportNames.outputFile,
                 #finalText,
                 elapsedSeconds,
                 DecompilerState.exported,
@@ -8536,7 +8673,7 @@ local function startAutoDecompile()
             DecompilerState.systemExcluded,
             DecompilerState.nonGameExcluded,
             DecompilerState.uncertainSkipped,
-            DecompilerSettings.outputFile
+            exportNames.outputFile
         ))
         end, function(err)
             local message = tostring(err)
@@ -8573,7 +8710,7 @@ local function startAutoDecompile()
                     emergency[#emergency + 1] = "-- Worker stopped before the full diagnostic report could be assembled."
                     emergencyText = table.concat(emergency, "\n")
                 end
-                local emergencySaveOk, emergencySaveError = pcall(writefile, DecompilerSettings.outputFile, emergencyText)
+                local emergencySaveOk, emergencySaveError = pcall(writefile, exportNames.outputFile, emergencyText)
                 if emergencySaveOk then
                     workerArtifacts.saved = true
                     DecompilerState.lastOutput = emergencyText
