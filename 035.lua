@@ -1117,30 +1117,19 @@ local function setupAutoRebirth()
     local Systems = ReplicatedStorage:FindFirstChild("Systems")
     local Packages = ReplicatedStorage:FindFirstChild("Packages")
     local PlayerFolder = Modules and Modules:FindFirstChild("Player")
-    local SignalFolder = Modules and Modules:FindFirstChild("Signals")
     local RebirthSystem = Systems and Systems:FindFirstChild("RebirthSystem")
     local CurrencySystem = Systems and Systems:FindFirstChild("CurrencySystem")
+    local NetworkerPackage = Packages and Packages:FindFirstChild("Networker")
+    local RemoteFolder = NetworkerPackage and NetworkerPackage:FindFirstChild("_remotes")
+    local RebirthRemote = RemoteFolder and RemoteFolder:FindFirstChild("Rebirth")
+    local RebirthRemoteFunction = RebirthRemote and RebirthRemote:FindFirstChild("RemoteFunction")
 
     local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
-    local ClientSignals = safeRequire(SignalFolder and SignalFolder:FindFirstChild("ClientSignals"))
     local RebirthUtil = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthUtil"))
     local RebirthConfig = safeRequire(Modules and Modules:FindFirstChild("Game") and Modules.Game:FindFirstChild("RebirthConfig"))
     local CurrencyClient = safeRequire(CurrencySystem and CurrencySystem:FindFirstChild("CurrencyClient"))
-
     local PlayerData = PlayerDataModule and PlayerDataModule.client
-    local Networker = safeRequire(Packages and Packages:FindFirstChild("Networker"))
-    local RebirthContext = {}
-    local networkReady = false
 
-    if Networker and Networker.client and type(Networker.client.new) == "function" then
-        local initOk, initialized = runGameTask(function()
-            RebirthContext.networker = Networker.client.new("Rebirth", RebirthContext)
-            return RebirthContext.networker ~= nil
-        end)
-        networkReady = initOk and initialized == true
-    end
-
-    local networker = RebirthContext.networker
     State.ApiReady = PlayerData ~= nil
         and RebirthUtil ~= nil
         and type(RebirthUtil.Affordable) == "function"
@@ -1148,61 +1137,45 @@ local function setupAutoRebirth()
         and type(CurrencyClient.Get) == "function"
         and RebirthConfig ~= nil
         and type(RebirthConfig.MaxRebirths) == "number"
-        and networkReady
-        and networker ~= nil
-        and type(networker.fetch) == "function"
+        and RebirthRemoteFunction ~= nil
+        and RebirthRemoteFunction:IsA("RemoteFunction")
 
-    local function readClientValue(key, fallback)
-        if not PlayerData then
-            return fallback
-        end
-        local ok, entry = pcall(function()
-            return PlayerData[key]
+    local function readPlayerDataValue(name)
+        local ok, value = pcall(function()
+            return PlayerData[name]()
         end)
-        if not ok or entry == nil then
-            return fallback
+        if not ok then
+            error("PlayerData." .. name .. "() failed: " .. tostring(value))
         end
-        if typeof(entry) == "Instance" and entry:IsA("ValueBase") then
-            return entry.Value
+        local number = tonumber(value)
+        if number == nil then
+            error("PlayerData." .. name .. "() returned an invalid value")
         end
-        if type(entry) == "function" then
-            local valueOk, value = pcall(entry)
-            if valueOk and value ~= nil then
-                return value
-            end
-            return fallback
-        end
-        return entry
-    end
-
-    local function restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
-        pcall(function()
-            LocalPlayer:SetAttribute("Rebirthing", previousRebirthing)
-            LocalPlayer:SetAttribute("CutsceneHold", previousCutsceneHold)
-        end)
+        return number
     end
 
     local function attemptRebirth()
         if not State.Alive or not State.Enabled or State.Busy or os.clock() < State.NextAttemptAt then
             return
         end
+        if LocalPlayer:GetAttribute("BossFight") == true
+            or LocalPlayer:GetAttribute("Rebirthing") == true then
+            return
+        end
         if not State.ApiReady then
             if not State.UnavailableWarned then
                 State.UnavailableWarned = true
-                warn("[Auto Rebirth] Required game modules are unavailable. Auto Rebirth cannot run.")
+                warn("[Auto Rebirth] Native Rebirth RemoteFunction or required game modules are unavailable.")
             end
             State.NextAttemptAt = os.clock() + 8
-            return
-        end
-        if LocalPlayer:GetAttribute("BossFight") ~= nil
-            or LocalPlayer:GetAttribute("Rebirthing") == true then
             return
         end
 
         State.Busy = true
         local operationOk, accepted, detail = runGameTask(function()
-            local rebirths = math.max(0, math.floor(tonumber(readClientValue("Rebirths", 0)) or 0))
-            local maxRebirths = tonumber(RebirthConfig.MaxRebirths) or math.huge
+            local rebirths = math.max(0, math.floor(readPlayerDataValue("Rebirths")))
+            local highestStage = math.max(0, math.floor(readPlayerDataValue("HighestStage")))
+            local maxRebirths = RebirthConfig.MaxRebirths
             if rebirths >= maxRebirths then
                 return false, "Maximum rebirths reached."
             end
@@ -1212,53 +1185,39 @@ local function setupAutoRebirth()
                 return false, "Coin balance is not ready."
             end
 
-            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins)
+            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins, highestStage)
             if not affordableOk then
                 return false, "Affordability check failed: " .. tostring(affordable)
             end
-            affordable = math.max(0, math.floor(tonumber(affordable) or 0))
-            if affordable < 1 then
+            affordable = tonumber(affordable)
+            if not affordable or affordable < 1 then
                 return false, "Not enough Coins for the next rebirth."
             end
-
-            local previousRebirthing = LocalPlayer:GetAttribute("Rebirthing")
-            local previousCutsceneHold = LocalPlayer:GetAttribute("CutsceneHold")
-            LocalPlayer:SetAttribute("Rebirthing", true)
-            LocalPlayer:SetAttribute("CutsceneHold", true)
-
-            local rebirthingSignal = ClientSignals and ClientSignals.Rebirthing
-            if rebirthingSignal and type(rebirthingSignal.Fire) == "function" then
-                pcall(function()
-                    rebirthingSignal:Fire()
-                end)
+            affordable = math.min(math.floor(affordable), maxRebirths - rebirths)
+            if affordable < 1 then
+                return false, "Maximum rebirths reached."
             end
 
             local requestOk, result = pcall(function()
-                return networker:fetch("Rebirth", affordable)
+                return RebirthRemoteFunction:InvokeServer("Rebirth", affordable)
             end)
-            if not requestOk or not result then
-                restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
-                return false, requestOk and "The game rejected the rebirth request." or tostring(result)
+            if not requestOk then
+                return false, "RemoteFunction request failed: " .. tostring(result)
+            end
+            if result ~= true then
+                return false, "The server rejected the rebirth request."
             end
 
-            local deadline = os.clock() + 5
-            repeat
-                task.wait(0.1)
-                local currentRebirths = tonumber(readClientValue("Rebirths", 0)) or 0
-                if currentRebirths > rebirths then
-                    break
-                end
-            until os.clock() >= deadline
-            restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
-
-            return true, string.format("Rebirth request accepted (%d available).", affordable)
+            return true, string.format("Server accepted %d rebirth(s).", affordable)
         end)
 
         State.Busy = false
         State.NextAttemptAt = os.clock() + (operationOk and accepted and 8 or 3)
         if not operationOk then
             warn("[Auto Rebirth] Rebirth check failed:", accepted)
-        elseif not accepted and detail and detail ~= "Not enough Coins for the next rebirth." then
+        elseif accepted then
+            notifyWindow("Auto Rebirth", detail or "Rebirth request accepted.", 3)
+        elseif detail and detail ~= "Not enough Coins for the next rebirth." and detail ~= "Maximum rebirths reached." then
             warn("[Auto Rebirth] Rebirth request was not completed:", detail)
         end
     end
@@ -1289,7 +1248,7 @@ local function setupAutoRebirth()
 
     uiCreate(tab, "CreateToggle", {
         name = "Auto Rebirth",
-        description = "Automatically performs available rebirths and respects the game's requirements and limits.",
+        description = "Automatically submits the game's native rebirth request when enough Coins are available.",
         value = false,
         callback = function(value)
             if value == true then
