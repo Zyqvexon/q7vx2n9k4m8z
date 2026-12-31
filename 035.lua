@@ -68,6 +68,20 @@ local function uiInvoke(action)
     return action()
 end
 
+local function runGameTask(callback)
+    assert(type(callback) == "function", "Game task must be a function.")
+    local completed = false
+    local result
+    task.spawn(function()
+        result = table.pack(pcall(callback))
+        completed = true
+    end)
+    while not completed do
+        task.wait()
+    end
+    return table.unpack(result, 1, result.n)
+end
+
 local function uiCreate(target, method, options)
     assert(target ~= nil, "Rayfield target is unavailable: " .. tostring(method))
     local callback = target[method]
@@ -97,7 +111,10 @@ end
 local function runCleanup(key)
     local callback = Env[key]
     if type(callback) == "function" then
-        pcall(callback)
+        local ok, err = runGameTask(callback)
+        if not ok then
+            warn("[GODS] Cleanup failed for " .. key .. ":", err)
+        end
     end
     Env[key] = nil
 end
@@ -159,6 +176,9 @@ local function cleanupMain()
                 return MainWindow:Unload()
             end)
         end)
+        if Env.FightChickensMainWindow == MainWindow then
+            Env.FightChickensMainWindow = nil
+        end
         MainWindow = nil
     end
 
@@ -168,9 +188,23 @@ local function cleanupMain()
 end
 
 local previousMainCleanup = Env.FightChickensMainCleanup
+local previousMainWindow = Env.FightChickensMainWindow
 if type(previousMainCleanup) == "function" then
-    pcall(previousMainCleanup)
+    local cleanupOk, cleanupError = runGameTask(previousMainCleanup)
+    if not cleanupOk then
+        warn("[GODS] Previous cleanup reported an error:", cleanupError)
+    end
 end
+if previousMainWindow then
+    pcall(function()
+        if type(previousMainWindow.Unload) == "function" then
+            previousMainWindow:Unload()
+        elseif type(previousMainWindow.Destroy) == "function" then
+            previousMainWindow:Destroy()
+        end
+    end)
+end
+Env.FightChickensMainWindow = nil
 
 for _, key in ipairs({
     "FightChickensEquipmentCleanup",
@@ -213,6 +247,7 @@ if not windowOk or not createdWindow then
     return
 end
 MainWindow = createdWindow
+Env.FightChickensMainWindow = MainWindow
 
 local MainTabs = {}
 local TabDefinitions = {
@@ -286,7 +321,7 @@ local function setupEquipment()
             return nil
         end
 
-        local ok, result = pcall(require, module)
+        local ok, result = runGameTask(function() return require(module) end)
         if ok then
             return result
         end
@@ -304,7 +339,7 @@ local function setupEquipment()
             return nil
         end
 
-        local ok, result = pcall(function()
+        local ok, result = runGameTask(function()
             return Networker.client.new(name, {})
         end)
 
@@ -743,20 +778,33 @@ local function setupEquipment()
 
     InventoryNetworker = createNetworker("Inventory")
     TraitNetworker = createNetworker("Trait")
-    State.AutoEquipBestMelee = readValue(Data, "AutoEquip", false) == true
+    local autoEquipReadOk, autoEquipValue = runGameTask(function()
+        return readValue(Data, "AutoEquip", false)
+    end)
+    State.AutoEquipBestMelee = autoEquipReadOk and autoEquipValue == true
 
     buildPotionOptions()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Traits",
             value = false,
-            callback = setAutoEquipBestTraits
+            callback = function(value)
+                local ok, err = runGameTask(function()
+                    return setAutoEquipBestTraits(value)
+                end)
+                if not ok then warn("[Equipment] Trait equip action failed:", err) end
+            end
         })
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Melee",
             value = State.AutoEquipBestMelee,
-            callback = setAutoEquipBestMelee
+            callback = function(value)
+                local ok, err = runGameTask(function()
+                    return setAutoEquipBestMelee(value)
+                end)
+                if not ok then warn("[Equipment] Melee equip action failed:", err) end
+            end
         })
 
     uiCreate(tab, "CreateDropdown", {
@@ -794,20 +842,26 @@ local function setupEquipment()
 
     Env.FightChickensEquipmentCleanup = cleanup
 
-    connectChanged("Equipped", watchMelee)
-    connectChanged("EquippedTraits", watchTraits)
-    connectChanged("Weapons", function()
-        queueBestMelee(true)
+    local watchSetupOk, watchSetupError = runGameTask(function()
+        connectChanged("Equipped", watchMelee)
+        connectChanged("EquippedTraits", watchTraits)
+        connectChanged("Weapons", function()
+            queueBestMelee(true)
+        end)
+        connectChanged("Traits", function()
+            queueBestTraits(true)
+        end)
+        connectChanged("TraitBest", function()
+            queueBestTraits(true)
+        end)
+        if State.AutoEquipBestMelee then
+            State.MeleeBestCount = countEquippedMelee()
+        end
+        return true
     end)
-    connectChanged("Traits", function()
-        queueBestTraits(true)
-    end)
-    connectChanged("TraitBest", function()
-        queueBestTraits(true)
-    end)
-
-    if State.AutoEquipBestMelee then
-        State.MeleeBestCount = countEquippedMelee()
+    if not watchSetupOk then
+        warn("[Equipment] Inventory watchers could not be initialized:", watchSetupError)
+    elseif State.AutoEquipBestMelee then
         queueBestMelee(true)
     end
 
@@ -853,7 +907,7 @@ local function setupQuest()
             return nil
         end
 
-        local ok, client = pcall(require, module)
+        local ok, client = runGameTask(function() return require(module) end)
         if ok and type(client) == "table" and type(client.ClaimAll) == "function" then
             return client
         end
@@ -987,7 +1041,7 @@ local function setupUpgrade()
             return nil
         end
 
-        local ok, result = pcall(require, module)
+        local ok, result = runGameTask(function() return require(module) end)
         if ok then
             return result
         end
@@ -1122,7 +1176,7 @@ local function setupUpgrade()
             return nil
         end
 
-        local ok, result = pcall(function()
+        local ok, result = runGameTask(function()
             return NetworkerModule.client.new("UpgradeTree", {})
         end)
 
@@ -1134,11 +1188,15 @@ local function setupUpgrade()
     if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil
         or type(UpgradeTreeUtil.States) ~= "function"
         or not CurrencyClient or not UpgradeNetworker then
-        warn("[Fight Chickens Auto Upgrade] Required game modules are unavailable. Script stopped.")
+        warn("[Auto Upgrade Skill Tree] Required game modules are unavailable. Check the game module hierarchy and try rejoining.")
         return
     end
 
-    local UpgradeList = buildUpgradeList()
+    local upgradeListOk, UpgradeList = runGameTask(buildUpgradeList)
+    if not upgradeListOk or type(UpgradeList) ~= "table" then
+        warn("[Auto Upgrade Skill Tree] Upgrade list could not be read:", UpgradeList)
+        return
+    end
     if #UpgradeList == 0 then
         warn("[Fight Chickens Auto Upgrade] No Coin or Skill Point upgrades were found.")
         return
@@ -1329,7 +1387,7 @@ local function setupFarming()
             return nil
         end
 
-        local ok, result = pcall(require, module)
+        local ok, result = runGameTask(function() return require(module) end)
         if ok then
             return result
         end
@@ -1396,7 +1454,7 @@ local function setupFarming()
             return nil
         end
 
-        local ok, result = pcall(function()
+        local ok, result = runGameTask(function()
             return Networker.client.new(name, context or {})
         end)
         if ok then
@@ -1409,7 +1467,9 @@ local function setupFarming()
 
     local TeleportContext = {}
     if TeleportClient and type(TeleportClient.Init) == "function" then
-        local initOk, initError = pcall(TeleportClient.Init, TeleportContext)
+        local initOk, initError = runGameTask(function()
+            return TeleportClient.Init(TeleportContext)
+        end)
         if not initOk then
             warn("[Fight Chickens] Teleport client initialization failed:", initError)
         end
@@ -2468,11 +2528,6 @@ local function setupFarming()
 
         if desired then
             if not travelToSelectedArea("farm") then
-                if AutoFarmToggle then
-                    pcall(function()
-                        uiInvoke(function() return AutoFarmToggle:Set(false) end)
-                    end)
-                end
                 return false
             end
 
@@ -2490,19 +2545,17 @@ local function setupFarming()
             State.lastChickenTarget = nil
             cancelChickenTween()
             setAutoSwing(false)
-
-            if AutoFarmToggle then
-                pcall(function()
-                    uiInvoke(function() return AutoFarmToggle:Set(false) end)
-                end)
-            end
-
             notify("Auto Farm disabled", "Farming and chicken targeting stopped.")
         end
 
         return true
     end
-    Env.FightChickensEnemyKilledConnection = connectEnemyKilledSignal()
+    local enemySignalOk, enemySignalConnection = runGameTask(connectEnemyKilledSignal)
+    if enemySignalOk then
+        Env.FightChickensEnemyKilledConnection = enemySignalConnection
+    else
+        warn("[Farming] Enemy death listener could not be initialized:", enemySignalConnection)
+    end
 
     uiCreate(FarmingTab, "CreateSection", {name = "Farming Setup"})
     uiCreate(FarmingTab, "CreateDropdown", {
@@ -2515,45 +2568,57 @@ local function setupFarming()
             end
 
             State.selectedArea = value
-            if not travelToSelectedArea("selection") and State.autoFarm then
-                setAutoFarm(false)
+            local wasFarming = State.autoFarm
+            local ok, moved = runGameTask(function()
+                local success = travelToSelectedArea("selection")
+                if not success and State.autoFarm then
+                    setAutoFarm(false)
+                end
+                return success
+            end)
+            if not ok then
+                warn("[Farming] Area selection failed:", moved)
+            elseif wasFarming and not moved and AutoFarmToggle then
+                pcall(function() AutoFarmToggle:Set(false) end)
             end
         end
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Check Area Progression",
         callback = function()
-            local data = getPlayerData()
-            local unlocked = readPlayerDataNumber(data, "UnlockedZone")
-            local highest = readPlayerDataNumber(data, "HighestZone")
-            local muddyOpen = 0
-            if data and AreaUtil and type(AreaUtil.Open) == "function" then
-                local ok, value = pcall(AreaUtil.Open, data, 2)
-                if ok then
-                    muddyOpen = tonumber(value) or 0
+            local ok, message = runGameTask(function()
+                local data = getPlayerData()
+                local unlocked = readPlayerDataNumber(data, "UnlockedZone")
+                local highest = readPlayerDataNumber(data, "HighestZone")
+                local muddyOpen = 0
+                if data and AreaUtil and type(AreaUtil.Open) == "function" then
+                    local readOk, value = pcall(AreaUtil.Open, data, 2)
+                    if readOk then muddyOpen = tonumber(value) or 0 end
                 end
-            end
-
-            local zoneId = getUnlockedZone()
-            local areaId = getHighestUnlockedFarmArea(zoneId)
-            local targetLabel = getAreaLabel(zoneId, areaId)
-            notify(
-                "Area Progression",
-                string.format(
+                local zoneId = getUnlockedZone()
+                local areaId = getHighestUnlockedFarmArea(zoneId)
+                return string.format(
                     "UnlockedZone: %s | HighestZone: %s | Muddy Open: %s | Auto Target: %s",
                     tostring(unlocked or "unavailable"),
                     tostring(highest or "unavailable"),
                     tostring(muddyOpen),
-                    targetLabel
-                ),
-                8
-            )
+                    getAreaLabel(zoneId, areaId)
+                )
+            end)
+            if ok then
+                notify("Area Progression", message, 8)
+            else
+                warn("[Farming] Area progression check failed:", message)
+            end
         end
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Teleport to Selected Area",
         callback = function()
-            travelToSelectedArea("manual")
+            local ok, err = runGameTask(function()
+                return travelToSelectedArea("manual")
+            end)
+            if not ok then warn("[Farming] Teleport request failed:", err) end
         end
     })
     uiCreate(FarmingTab, "CreateToggle", {
@@ -2562,7 +2627,7 @@ local function setupFarming()
         callback = function(value)
             State.tweenToChickens = value == true
             State.lastChickenTarget = nil
-            cancelChickenTween()
+            runGameTask(cancelChickenTween)
             notify("Movement", State.tweenToChickens and "Automatic movement enabled." or "Automatic movement disabled.")
         end
     })
@@ -2571,14 +2636,16 @@ local function setupFarming()
         name = "Auto Swing",
         value = false,
         callback = function(value)
-            setAutoSwing(value)
+            local ok, err = runGameTask(function() return setAutoSwing(value) end)
+            if not ok then warn("[Farming] Auto Swing could not be updated:", err) end
         end
     })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Roll",
         value = false,
         callback = function(value)
-            setAutoRoll(value)
+            local ok, err = runGameTask(function() return setAutoRoll(value) end)
+            if not ok then warn("[Farming] Auto Roll could not be updated:", err) end
         end
     })
     uiCreate(FarmingTab, "CreateSlider", {
@@ -2595,9 +2662,12 @@ local function setupFarming()
         name = "Auto Farm",
         value = false,
         callback = function(value)
-            local ok, result = pcall(setAutoFarm, value)
-            if not ok then
-                warn("[Fight Chickens] Auto Farm callback failed:", result)
+            local ok, result = runGameTask(function()
+                return setAutoFarm(value)
+            end)
+            if not ok or result == false then
+                local message = ok and "The selected area could not be reached." or tostring(result)
+                warn("[Farming] Auto Farm could not start:", message)
                 State.autoFarm = false
                 State.farmStartedAt = 0
                 State.travelToken = State.travelToken + 1
@@ -2605,30 +2675,36 @@ local function setupFarming()
                 State.areaReady = false
                 State.activeAreaParts = nil
                 State.lastChickenTarget = nil
-                pcall(cancelChickenTween)
-                pcall(setAutoSwing, false)
+                runGameTask(function()
+                    pcall(cancelChickenTween)
+                    pcall(setAutoSwing, false)
+                end)
                 if AutoFarmToggle then
-                    pcall(function()
-                        uiInvoke(function() return AutoFarmToggle:Set(false) end)
-                    end)
+                    pcall(function() AutoFarmToggle:Set(false) end)
                 end
-                notify("Auto Farm error", tostring(result), 6)
+                notify("Auto Farm", message, 6)
             end
         end
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Stop All Automation",
         callback = function()
-            setAutoFarm(false)
-            State.returnToSelectedArea = false
-            State.travelToken = State.travelToken + 1
-            State.traveling = false
-            State.areaReady = false
-            State.activeAreaParts = nil
-            State.lastChickenTarget = nil
-            cancelChickenTween()
-            setAutoRoll(false)
-            setAutoSwing(false)
+            local ok, err = runGameTask(function()
+                setAutoFarm(false)
+                State.returnToSelectedArea = false
+                State.travelToken = State.travelToken + 1
+                State.traveling = false
+                State.areaReady = false
+                State.activeAreaParts = nil
+                State.lastChickenTarget = nil
+                cancelChickenTween()
+                setAutoRoll(false)
+                setAutoSwing(false)
+            end)
+            if not ok then warn("[Farming] Stop All Automation failed:", err) end
+            if AutoFarmToggle then
+                pcall(function() AutoFarmToggle:Set(false) end)
+            end
         end
     })
 
@@ -2815,7 +2891,7 @@ local function setupRewards()
         if not module or not module:IsA("ModuleScript") then
             return nil
         end
-        local ok, result = pcall(require, module)
+        local ok, result = runGameTask(function() return require(module) end)
         if ok then
             return result
         end
@@ -2827,7 +2903,9 @@ local function setupRewards()
         if not Networker or not Networker.client or type(Networker.client.new) ~= "function" then
             return nil
         end
-        local ok, result = pcall(Networker.client.new, name, clientObject or {})
+        local ok, result = runGameTask(function()
+            return Networker.client.new(name, clientObject or {})
+        end)
         if ok then
             return result
         end
@@ -3378,7 +3456,10 @@ local function setupRewards()
 
     uiCreate(tab, "CreateButton", {
             name = "Teleport to Selected Area",
-            callback = teleportToSelectedArea
+            callback = function()
+                local ok, err = runGameTask(teleportToSelectedArea)
+                if not ok then warn("[Rewards] Teleport action failed:", err) end
+            end
         })
     local function cleanup()
         State.Alive = false
