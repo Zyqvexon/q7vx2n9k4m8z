@@ -183,6 +183,7 @@ local function cleanupMain(destroyWindow)
         "FightChickensEquipmentCleanup",
         "FightChickensAutoQuestCleanup",
         "FightChickensAutoUpgradeCleanup",
+        "FightChickensAutoRebirthCleanup",
         "FightChickensFarmCleanup",
         "FightChickensRewardsCleanup"
     }) do
@@ -260,6 +261,7 @@ for _, key in ipairs({
     "FightChickensEquipmentCleanup",
     "FightChickensAutoQuestCleanup",
     "FightChickensAutoUpgradeCleanup",
+    "FightChickensAutoRebirthCleanup",
     "FightChickensFarmCleanup",
     "FightChickensRewardsCleanup"
 }) do
@@ -306,6 +308,7 @@ local TabDefinitions = {
     {Key = "Equipment", Name = "Equipment", Description = "Manage melee, traits, and potions."},
     {Key = "Quest", Name = "Auto Quest", Description = "Claim completed quest rewards automatically."},
     {Key = "Upgrade", Name = "Upgrades", Description = "Buy eligible skill upgrades with Coins, Skill Points, and Golden Eggs."},
+    {Key = "Rebirth", Name = "Rebirth", Description = "Reset progress when enough Coins are available for rebirth."},
     {Key = "Farming", Name = "Farming", Description = "Automate chicken farming and combat."},
     {Key = "Rewards", Name = "Rewards", Description = "Spin wheels and collect available rewards."},
     {Key = "Teleport", Name = "Teleport", Description = "Travel to unlocked worlds."}
@@ -1404,6 +1407,276 @@ local function setupUpgrade()
         end
     end
     Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
+end
+
+local function setupAutoRebirth()
+    local tab = MainTabs.Rebirth
+    if not tab then
+        return
+    end
+
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Players = game:GetService("Players")
+    local LocalPlayer = Players.LocalPlayer
+    local State = {
+        Alive = true,
+        Enabled = false,
+        Busy = false,
+        Token = 0,
+        NextAttemptAt = 0,
+        ApiReady = false,
+        UnavailableWarned = false
+    }
+
+    local function safeRequire(module)
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+        local ok, result = runGameTask(function()
+            return require(module)
+        end)
+        if ok then
+            return result
+        end
+        warn("[Auto Rebirth] Module load failed:", module:GetFullName(), result)
+        return nil
+    end
+
+    local Modules = ReplicatedStorage:FindFirstChild("Modules")
+    local Systems = ReplicatedStorage:FindFirstChild("Systems")
+    local Packages = ReplicatedStorage:FindFirstChild("Packages")
+    local PlayerFolder = Modules and Modules:FindFirstChild("Player")
+    local SignalFolder = Modules and Modules:FindFirstChild("Signals")
+    local RebirthSystem = Systems and Systems:FindFirstChild("RebirthSystem")
+    local CurrencySystem = Systems and Systems:FindFirstChild("CurrencySystem")
+    local UpgradeTreeSystem = Systems and Systems:FindFirstChild("UpgradeTreeSystem")
+
+    local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
+    local ClientSignals = safeRequire(SignalFolder and SignalFolder:FindFirstChild("ClientSignals"))
+    local RebirthClient = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthClient"))
+    local RebirthUtil = safeRequire(RebirthSystem and RebirthSystem:FindFirstChild("RebirthUtil"))
+    local RebirthConfig = safeRequire(Modules and Modules:FindFirstChild("Game") and Modules.Game:FindFirstChild("RebirthConfig"))
+    local CurrencyClient = safeRequire(CurrencySystem and CurrencySystem:FindFirstChild("CurrencyClient"))
+    local Features = safeRequire(UpgradeTreeSystem
+        and UpgradeTreeSystem:FindFirstChild("UpgradeTreeUtil")
+        and UpgradeTreeSystem.UpgradeTreeUtil:FindFirstChild("Features"))
+
+    local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local RebirthContext = {}
+    local networkReady = false
+
+    if RebirthClient and type(RebirthClient.Init) == "function" then
+        local initOk, initialized = runGameTask(function()
+            RebirthClient.Init(RebirthContext)
+            return RebirthContext.networker ~= nil
+        end)
+        networkReady = initOk and initialized == true
+    end
+
+    if not networkReady and Packages then
+        local Networker = safeRequire(Packages:FindFirstChild("Networker"))
+        if Networker and Networker.client and type(Networker.client.new) == "function" then
+            local initOk, initialized = runGameTask(function()
+                RebirthContext.networker = Networker.client.new("Rebirth", RebirthContext)
+                return RebirthContext.networker ~= nil
+            end)
+            networkReady = initOk and initialized == true
+            end
+    end
+
+    local networker = RebirthContext.networker
+    State.ApiReady = PlayerData ~= nil
+        and ClientSignals ~= nil
+        and RebirthUtil ~= nil
+        and type(RebirthUtil.Affordable) == "function"
+        and type(RebirthUtil.Gain) == "function"
+        and CurrencyClient ~= nil
+        and type(CurrencyClient.Get) == "function"
+        and Features ~= nil
+        and type(Features.Has) == "function"
+        and RebirthConfig ~= nil
+        and networker ~= nil
+        and type(networker.fetch) == "function"
+
+    local function readClientValue(key, fallback)
+        if not PlayerData then
+            return fallback
+        end
+        local ok, entry = pcall(function()
+            return PlayerData[key]
+        end)
+        if not ok or entry == nil then
+            return fallback
+        end
+        if typeof(entry) == "Instance" and entry:IsA("ValueBase") then
+            return entry.Value
+        end
+        if type(entry) == "function" then
+            local valueOk, value = pcall(entry)
+            if valueOk and value ~= nil then
+                return value
+            end
+            return fallback
+        end
+        return entry
+    end
+
+    local function isRebirthUnlocked()
+        local ok, unlocked = pcall(Features.Has, PlayerData, "Rebirth")
+        return ok and unlocked == true
+    end
+
+    local function hasDoubleRebirth()
+        local marketplace = readClientValue("Marketplace", nil)
+        local gamePassesGetter = type(marketplace) == "table" and marketplace.GamePasses or nil
+        if type(gamePassesGetter) ~= "function" then
+            return false
+        end
+        local ok, gamePasses = pcall(gamePassesGetter)
+        return ok and type(gamePasses) == "table" and gamePasses.DoubleRebirth == true
+    end
+
+    local function restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
+        pcall(function()
+            LocalPlayer:SetAttribute("Rebirthing", previousRebirthing)
+            LocalPlayer:SetAttribute("CutsceneHold", previousCutsceneHold)
+        end)
+    end
+
+    local function attemptRebirth()
+        if not State.Alive or not State.Enabled or State.Busy or os.clock() < State.NextAttemptAt then
+            return
+        end
+        if not State.ApiReady then
+            if not State.UnavailableWarned then
+                State.UnavailableWarned = true
+                warn("[Auto Rebirth] Required game modules are unavailable. Auto Rebirth cannot run.")
+            end
+            State.NextAttemptAt = os.clock() + 8
+            return
+        end
+        if LocalPlayer:GetAttribute("BossFight") == true
+            or LocalPlayer:GetAttribute("Rebirthing") == true then
+            return
+        end
+
+        State.Busy = true
+        local operationOk, accepted = runGameTask(function()
+            if not isRebirthUnlocked() then
+                return false, "Rebirth is not unlocked yet."
+            end
+
+            local rebirths = math.max(0, math.floor(tonumber(readClientValue("Rebirths", 0)) or 0))
+            local maxRebirths = tonumber(RebirthConfig.MaxRebirths) or math.huge
+            if rebirths >= maxRebirths then
+                return false, "Maximum rebirths reached."
+            end
+
+            local coinsOk, coins = pcall(CurrencyClient.Get, "Coins")
+            if not coinsOk or coins == nil then
+                return false, "Coin balance is not ready."
+            end
+
+            local highestStage = tonumber(readClientValue("HighestStage", 0)) or 0
+            local affordableOk, affordable = pcall(RebirthUtil.Affordable, rebirths, coins, highestStage)
+            affordable = affordableOk and math.max(0, math.floor(tonumber(affordable) or 0)) or 0
+            if not affordableOk or affordable < 1 then
+                return false, "Not enough Coins for the next rebirth."
+            end
+
+            local doubleRebirth = hasDoubleRebirth()
+            local gainOk, rebirthGain = pcall(RebirthUtil.Gain, rebirths, affordable, doubleRebirth)
+            if not gainOk or (tonumber(rebirthGain) or 0) < 1 then
+                return false, "No rebirth can be gained right now."
+            end
+
+            local previousRebirthing = LocalPlayer:GetAttribute("Rebirthing")
+            local previousCutsceneHold = LocalPlayer:GetAttribute("CutsceneHold")
+            LocalPlayer:SetAttribute("Rebirthing", true)
+            LocalPlayer:SetAttribute("CutsceneHold", true)
+
+            local rebirthingSignal = ClientSignals.Rebirthing
+            if rebirthingSignal and type(rebirthingSignal.Fire) == "function" then
+                pcall(function()
+                    rebirthingSignal:Fire()
+                end)
+            end
+
+            local requestOk, result = pcall(function()
+                return networker:fetch("Rebirth", affordable)
+            end)
+            if not requestOk or result ~= true then
+                restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
+                return false, requestOk and "The game rejected the rebirth request." or tostring(result)
+            end
+
+            local deadline = os.clock() + 5
+            repeat
+                task.wait(0.1)
+                local currentRebirths = tonumber(readClientValue("Rebirths", 0)) or 0
+                if currentRebirths > rebirths then
+                    break
+                end
+            until os.clock() >= deadline
+            restoreRebirthAttributes(previousRebirthing, previousCutsceneHold)
+
+            return true, string.format("Rebirth request accepted (%d available).", affordable)
+        end)
+
+        State.Busy = false
+        State.NextAttemptAt = os.clock() + (operationOk and accepted and 8 or 3)
+        if not operationOk then
+            warn("[Auto Rebirth] Rebirth check failed:", accepted)
+        end
+    end
+
+    local function stop()
+        State.Enabled = false
+        State.Token = State.Token + 1
+    end
+
+    local function start()
+        if State.Enabled then
+            return
+        end
+        State.Enabled = true
+        State.Token = State.Token + 1
+        local token = State.Token
+        task.spawn(function()
+            while State.Alive and State.Enabled and State.Token == token do
+                attemptRebirth()
+                task.wait(2)
+            end
+        end)
+    end
+
+    uiCreate(tab, "CreateSection", {
+        name = "Rebirth Automation",
+        description = "Automatically rebirth when the game confirms it is unlocked and enough Coins are available."
+    })
+
+    uiCreate(tab, "CreateToggle", {
+        name = "Auto Rebirth",
+        description = "Automatically performs available rebirths and respects the game's requirements and limits.",
+        value = false,
+        callback = function(value)
+            if value == true then
+                start()
+            else
+                stop()
+            end
+        end
+    })
+
+    local function cleanupAutoRebirth()
+        State.Alive = false
+        stop()
+        if Env.FightChickensAutoRebirthCleanup == cleanupAutoRebirth then
+            Env.FightChickensAutoRebirthCleanup = nil
+        end
+    end
+
+    Env.FightChickensAutoRebirthCleanup = cleanupAutoRebirth
 end
 
 local function setupFarming()
@@ -3574,6 +3847,7 @@ end
 runFeatureSetup(setupEquipment)
 runFeatureSetup(setupQuest)
 runFeatureSetup(setupUpgrade)
+runFeatureSetup(setupAutoRebirth)
 runFeatureSetup(setupFarming)
 runFeatureSetup(setupRewards)
 
