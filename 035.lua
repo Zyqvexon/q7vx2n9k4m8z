@@ -1590,6 +1590,12 @@ local function setupFarming()
     local TeleportNetworker = TeleportContext.networker or createNetworker("Teleport", TeleportContext)
     local RollNetworker = createNetworker("Roll")
 
+    local BossSystem = Systems:WaitForChild("BossSystem")
+    local BossClientFolder = BossSystem:WaitForChild("BossClient")
+    local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
+    local BossScreen = requireSafe(BossClientFolder:WaitForChild("Screen"))
+    local BossNetworker = createNetworker("Boss")
+
     local function notify(title, content)
         logRuntimeNotice("Fight Chickens", title, content)
     end
@@ -2006,7 +2012,7 @@ local function setupFarming()
     end
 
     local function getNextBossPlan()
-        if not BossUtil or not AreaUtil
+        if not BossUtil or not AreaUtil or type(BossClientState) ~= "table"
             or type(BossUtil.BossRoomOpen) ~= "function"
             or type(BossUtil.Circle) ~= "function"
             or type(BossUtil.CircleShown) ~= "function"
@@ -2108,6 +2114,9 @@ local function setupFarming()
         end
 
         cancelChickenTween()
+        plan.startToken = nil
+        plan.startRetryAt = 0
+        plan.leaderNoticeAt = 0
         State.breakingBoss = true
         State.bossTarget = plan
         State.bossCompletedAt = 0
@@ -2115,6 +2124,53 @@ local function setupFarming()
         State.lastChickenTarget = nil
         notify("Entering zone boss", "Joining the " .. tostring(plan.bossName) .. " challenge circle.", 5)
         return true
+    end
+
+    local function activateZoneBossStart(plan, now)
+        if type(BossClientState) ~= "table" or BossClientState.phase ~= "Countdown"
+            or BossClientState.leader ~= true then
+            return false
+        end
+
+        local fightToken = BossClientState.fightToken
+        if fightToken == nil then
+            fightToken = 0
+        end
+        if plan.startToken == fightToken or now < (plan.startRetryAt or 0) then
+            return plan.startToken == fightToken
+        end
+
+        local button
+        if BossScreen and type(BossScreen.Element) == "function" then
+            local buttonOk, result = pcall(BossScreen.Element, "StartButton")
+            if buttonOk then
+                button = result
+            end
+        end
+
+        local started, startError = false, nil
+        if button and button:IsA("GuiButton") and button.Visible and button.Active then
+            started, startError = pcall(function()
+                button:Activate()
+            end)
+        elseif BossNetworker and type(BossNetworker.fire) == "function" then
+            started, startError = pcall(function()
+                BossNetworker:fire("StartLobby")
+            end)
+        else
+            startError = "The native boss Start button and Boss networker are unavailable."
+        end
+
+        if started then
+            plan.startToken = fightToken
+            plan.startRetryAt = now + 10
+            notify("Starting zone boss", "The boss lobby Start action was triggered for " .. tostring(plan.bossName) .. ".", 4)
+            return true
+        end
+
+        plan.startRetryAt = now + 3
+        warn("[Farming] Zone boss start failed:", startError)
+        return false
     end
 
     local function clearBossProgression()
@@ -2157,6 +2213,21 @@ local function setupFarming()
                     travelToSelectedArea("boss-defeated")
                 end
             end
+            return
+        end
+
+        local bossPhase = type(BossClientState) == "table" and BossClientState.phase or nil
+        if bossPhase == "Countdown" then
+            State.bossCompletedAt = 0
+            if BossClientState.leader == true then
+                activateZoneBossStart(plan, now)
+            elseif now >= (plan.leaderNoticeAt or 0) then
+                plan.leaderNoticeAt = now + 8
+                notify("Waiting for boss leader", "The boss lobby is active, but this player is not its leader.", 4)
+            end
+            return
+        elseif bossPhase and bossPhase ~= "Idle" then
+            State.bossCompletedAt = 0
             return
         end
 
