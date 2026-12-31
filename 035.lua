@@ -1,45 +1,97 @@
 local Env = (type(getgenv) == "function" and getgenv()) or _G
 local MainWindow
 local MainClosed = false
-local UIWorkerAlive = true
-local UIQueue = {}
 
-task.spawn(function()
-    while UIWorkerAlive do
-        local job = table.remove(UIQueue, 1)
-        if job then
-            local ok, result = pcall(job.Action)
-            job.Ok = ok
-            job.Result = result
-            job.Done = true
-        else
-            task.wait()
-        end
+local NativePrint, NativeWarn = print, warn
+local RuntimeLogTimes = {}
+local RuntimeLogOrder = {}
+
+local function stringifyLogArguments(...)
+    local parts = {}
+    for index = 1, select("#", ...) do
+        parts[index] = tostring(select(index, ...))
     end
-end)
+    return table.concat(parts, " ")
+end
+
+local function emitRuntimeLog(level, ...)
+    local message = stringifyLogArguments(...)
+    if message == "" then
+        return
+    end
+
+    local now = os.clock()
+    local key = level .. "|" .. string.sub(message, 1, 160)
+    local previous = RuntimeLogTimes[key]
+    if previous and now - previous < 8 then
+        return
+    end
+
+    RuntimeLogTimes[key] = now
+    RuntimeLogOrder[#RuntimeLogOrder + 1] = key
+    if #RuntimeLogOrder > 256 then
+        local oldest = table.remove(RuntimeLogOrder, 1)
+        RuntimeLogTimes[oldest] = nil
+    end
+
+    if level == "warning" then
+        NativeWarn(message)
+    else
+        NativePrint(message)
+    end
+end
+
+local print = function(...)
+    emitRuntimeLog("info", ...)
+end
+
+local warn = function(...)
+    emitRuntimeLog("warning", ...)
+end
+
+local function logRuntimeNotice(prefix, title, content)
+    local titleText = tostring(title or "Notice")
+    local contentText = tostring(content or "")
+    local lowerTitle = string.lower(titleText)
+    local isWarning = string.find(lowerTitle, "failed", 1, true)
+        or string.find(lowerTitle, "error", 1, true)
+        or string.find(lowerTitle, "unavailable", 1, true)
+        or string.find(lowerTitle, "not enabled", 1, true)
+
+    emitRuntimeLog(isWarning and "warning" or "info",
+        string.format("[%s] %s%s", tostring(prefix), titleText,
+            contentText ~= "" and (" — " .. contentText) or ""))
+end
 
 local function uiInvoke(action)
-    local job = {Action = action, Done = false}
-    table.insert(UIQueue, job)
-    local deadline = os.clock() + 20
-    while not job.Done and UIWorkerAlive and os.clock() < deadline do
-        task.wait()
-    end
-    if not job.Done then
-        error("Rayfield UI worker did not respond.")
-    end
-    if not job.Ok then
-        error(job.Result)
-    end
-    return job.Result
+    assert(type(action) == "function", "UI action must be a function.")
+    return action()
 end
 
 local function uiCreate(target, method, options)
-    return uiInvoke(function()
-        local callback = target and target[method]
-        assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
-        return callback(target, options)
+    assert(target ~= nil, "Rayfield target is unavailable: " .. tostring(method))
+    local callback = target[method]
+    assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
+    return callback(target, options)
+end
+
+local function notifyWindow(window, prefix, title, content, duration)
+    if not window then
+        print("[" .. prefix .. "] " .. tostring(title) .. ": " .. tostring(content))
+        return false
+    end
+
+    local ok, err = pcall(function()
+        window:Notify({
+            title = title,
+            content = content,
+            duration = duration or 3
+        })
     end)
+    if not ok then
+        warn("[" .. prefix .. "] Notification failed:", err)
+    end
+    return ok
 end
 
 local function runCleanup(key)
@@ -110,8 +162,6 @@ local function cleanupMain()
         MainWindow = nil
     end
 
-    UIWorkerAlive = false
-
     if Env.FightChickensMainCleanup == cleanupMain then
         Env.FightChickensMainCleanup = nil
     end
@@ -164,17 +214,41 @@ if not windowOk or not createdWindow then
 end
 MainWindow = createdWindow
 
-local MainTabs = {
-    Equipment = MainWindow:CreateTab({name = "Equipment"}),
-    Quest = MainWindow:CreateTab({name = "Auto Quest"}),
-    Upgrade = MainWindow:CreateTab({name = "Auto Upgrade"}),
-    Farming = MainWindow:CreateTab({name = "Farming"}),
-    Rewards = MainWindow:CreateTab({name = "Rewards & Teleport"})
+local MainTabs = {}
+local TabDefinitions = {
+    {Key = "Equipment", Name = "Equipment"},
+    {Key = "Quest", Name = "Auto Quest"},
+    {Key = "Upgrade", Name = "Auto Upgrade"},
+    {Key = "Farming", Name = "Farming"},
+    {Key = "Rewards", Name = "Rewards & Teleport"}
 }
 
+for _, definition in ipairs(TabDefinitions) do
+    local ok, tab = pcall(function()
+        return MainWindow:CreateTab({name = definition.Name})
+    end)
+    if ok and tab then
+        MainTabs[definition.Key] = tab
+    else
+        warn("[GODS] Tab creation failed:", definition.Name, tab)
+    end
+end
+
+local function runFeatureSetup(name, callback)
+    local ok, err = xpcall(callback, debug.traceback)
+    if not ok then
+        warn("[GODS] " .. name .. " initialization failed:", err)
+    end
+    return ok
+end
+
 local function setupEquipment()
+    local tab = MainTabs.Equipment
+    if not tab then
+        return
+    end
+
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local Env = (type(getgenv) == "function" and getgenv()) or _G
 
     local State = {
         Alive = true,
@@ -193,7 +267,6 @@ local function setupEquipment()
         NextMeleeEquipAt = 0
     }
 
-    local Window = MainWindow
     local Networker
     local PlayerDataModule
     local Data
@@ -204,19 +277,8 @@ local function setupEquipment()
     local PotionByLabel = {}
     local PotionByKey = {}
 
-    local function notify(title, content, duration)
-        if not Window then
-            print("[Equipment] " .. tostring(title) .. ": " .. tostring(content))
-            return
-        end
-
-        uiInvoke(function()
-            return Window:Notify({
-                title = title,
-                content = content,
-                duration = duration or 3
-            })
-        end)
+    local function notify(title, content)
+        logRuntimeNotice("Equipment", title, content)
     end
 
     local function safeRequire(module)
@@ -265,6 +327,10 @@ local function setupEquipment()
 
         if not ok or accessor == nil then
             return fallback
+        end
+
+        if typeof(accessor) == "Instance" and accessor:IsA("ValueBase") then
+            return accessor.Value
         end
 
         local called, result = pcall(function()
@@ -364,7 +430,7 @@ local function setupEquipment()
         local ok = sendAction(InventoryNetworker, "EquipBest", nil, false)
         if ok then
             State.NextMeleeEquipAt = os.clock() + 1.25
-            print("[Equipment] Equip Best Melee requested.")
+            print("[Equipment] Best melee equip request sent to the game.")
         end
         return ok
     end
@@ -377,7 +443,7 @@ local function setupEquipment()
         local ok = sendAction(TraitNetworker, "EquipBest", nil, false)
         if ok then
             State.NextTraitEquipAt = os.clock() + 1.25
-            print("[Equipment] Equip Best Traits requested.")
+            print("[Equipment] Best trait equip request sent to the game.")
         end
         return ok
     end
@@ -477,8 +543,13 @@ local function setupEquipment()
     end
 
     local function setAutoEquipBestTraits(enabled)
-        State.AutoEquipBestTraits = enabled == true
+        enabled = enabled == true
+        if enabled and (not TraitNetworker or type(TraitNetworker.fire) ~= "function") then
+            notify("Auto Equip Best Traits unavailable", "The game's Trait client is not ready.", 5)
+            return false
+        end
 
+        State.AutoEquipBestTraits = enabled
         if State.AutoEquipBestTraits then
             State.TraitBestCount = countEquippedTraits()
             State.NextTraitEquipAt = 0
@@ -636,7 +707,7 @@ local function setupEquipment()
                     local activeKey = running[boost]
                     local activeRemaining = activeKey and (tonumber(timers[activeKey]) or 0) or 0
                     State.NextPotionUseAt[boost] = os.clock() + math.max(5, definition.UseSeconds + activeRemaining)
-                    print("[Equipment] Potion use requested:", key)
+                    print("[Equipment] Potion use request sent:", key)
                 end
 
                 task.wait(0.3)
@@ -676,21 +747,19 @@ local function setupEquipment()
 
     buildPotionOptions()
 
-        local tab = MainTabs.Equipment
-
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Traits",
             value = false,
             callback = setAutoEquipBestTraits
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Melee",
             value = State.AutoEquipBestMelee,
             callback = setAutoEquipBestMelee
         })
 
-        uiCreate(tab, "CreateDropdown", {
+    uiCreate(tab, "CreateDropdown", {
             name = "Select Potion To Use",
             multiSelect = true,
             options = PotionOptions,
@@ -699,7 +768,7 @@ local function setupEquipment()
             callback = updatePotionSelection
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Use Selected Potions",
             value = false,
             callback = function(value)
@@ -750,14 +819,16 @@ local function setupEquipment()
         end
     end)
 
-    print("[Equipment] Ready")
 end
 
-setupEquipment()
 
 local function setupQuest()
+    local tab = MainTabs.Quest
+    if not tab then
+        return
+    end
+
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local Env = (type(getgenv) == "function" and getgenv()) or _G
 
     local State = {
         Enabled = false,
@@ -765,24 +836,12 @@ local function setupQuest()
         Interval = 2
     }
 
-    local Window = MainWindow
     local QuestClient
     local QuestClientUnavailableNotified = false
     local LastClaimError
 
-    local function notify(title, content, duration)
-        if not Window then
-            print("[Auto Quest] " .. tostring(title) .. ": " .. tostring(content))
-            return
-        end
-
-        uiInvoke(function()
-            return Window:Notify({
-                title = title,
-                content = content,
-                duration = duration or 3
-            })
-        end)
+    local function notify(title, content)
+        logRuntimeNotice("Auto Quest", title, content)
     end
 
     local function getQuestClient()
@@ -836,7 +895,7 @@ local function setupQuest()
 
         local claimed = tonumber(result) or 0
         if claimed > 0 then
-            print("[Auto Quest] Claimed", claimed, "completed quest(s).")
+            print(string.format("[Auto Quest] Successfully claimed %d completed quest reward(s).", claimed))
         end
     end
 
@@ -862,9 +921,7 @@ local function setupQuest()
         end)
     end
 
-        local tab = MainTabs.Quest
-
-        uiCreate(tab, "CreateSlider", {
+    uiCreate(tab, "CreateSlider", {
             name = "Quest Check Interval",
             increment = 0.5,
             range = {1, 10},
@@ -875,7 +932,7 @@ local function setupQuest()
             end
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Quest",
             value = false,
             callback = function(value)
@@ -898,15 +955,16 @@ local function setupQuest()
 
     Env.FightChickensAutoQuestCleanup = cleanup
 
-    print("[Auto Quest] Ready")
-    notify("Ready", "Enable Auto Claim Quest to claim completed quests automatically.", 5)
 end
 
-setupQuest()
 
 local function setupUpgrade()
+    local Tab = MainTabs.Upgrade
+    if not Tab then
+        return
+    end
+
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local Env = (getgenv and getgenv()) or _G
 
     local MIN_INTERVAL = 0.2
     local MAX_INTERVAL = 5
@@ -964,7 +1022,7 @@ local function setupUpgrade()
 
     local function getSave(saveName)
         local save = readClientValue(saveName, nil)
-        return type(save) == "table" and save or {}
+        return type(save) == "table" and save or nil
     end
 
     local function getLevel(save, key)
@@ -975,29 +1033,16 @@ local function setupUpgrade()
         return math.max(0, tonumber(level) or 0)
     end
 
-    local function getMaximum(node)
-        if node.Infinite then
-            return math.huge
-        end
-
-        local ok, maximum = pcall(UpgradeTreePackage.MaxLevel, node)
-        if ok then
-            maximum = tonumber(maximum)
-            if maximum and maximum > 0 then
-                return maximum
-            end
-        end
-
-        return 1
-    end
-
     local function isTreeOpen(tree)
         local ok, isOpen = pcall(UpgradeTreeUtil.IsOpen, tree, getSave)
         return ok and isOpen == true
     end
 
-    local function hasRequirements(tree, key, node, save)
-        local levelRequired = UpgradeTreeUtil.LevelNeeded(tree, key)
+    local function hasRequirements(tree, key)
+        local levelOk, levelRequired = pcall(UpgradeTreeUtil.LevelNeeded, tree, key)
+        if not levelOk then
+            return false
+        end
         if levelRequired then
             local playerLevel = tonumber(readClientValue("Level", 1)) or 1
             local highestLevel = tonumber(readClientValue("HighestLevel", 0)) or 0
@@ -1006,29 +1051,16 @@ local function setupUpgrade()
             end
         end
 
-        local bossRequired = UpgradeTreeUtil.BossNeeded(tree, key)
+        local bossOk, bossRequired = pcall(UpgradeTreeUtil.BossNeeded, tree, key)
+        if not bossOk then
+            return false
+        end
         if bossRequired then
-            if not BossProgress then
+            if not BossProgress or type(BossProgress.EverBeaten) ~= "function" then
                 return false
             end
-
-            local ok, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
-            if not ok or not beaten then
-                return false
-            end
-        end
-
-        if type(node.Requires) == "table" then
-            for _, requiredKey in ipairs(node.Requires) do
-                if getLevel(save, requiredKey) < 1 then
-                    return false
-                end
-            end
-        end
-
-        if node.ShowsWith then
-            local ok, shut = pcall(UpgradeTreeUtil.DoorShut, node, getSave)
-            if not ok or shut then
+            local beatenOk, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
+            if not beatenOk or not beaten then
                 return false
             end
         end
@@ -1039,9 +1071,8 @@ local function setupUpgrade()
     local function buildUpgradeList()
         local list = {}
 
-        for _, treeName in ipairs({"Main", "Player"}) do
-            local tree = UpgradeTreeUtil.Trees[treeName]
-            if tree and type(tree.Nodes) == "table" then
+        for treeName, tree in pairs(UpgradeTreeUtil.Trees) do
+            if type(tree) == "table" and type(tree.Nodes) == "table" then
                 for key, node in pairs(tree.Nodes) do
                     if type(node) == "table"
                         and not node.Opens
@@ -1054,9 +1085,8 @@ local function setupUpgrade()
                         if currencyOk and (currency == "Coins" or currency == "SkillPoints") then
                             table.insert(list, {
                                 Tree = tree,
-                                Key = key,
-                                Node = node,
-                                Currency = currency
+                                TreeName = tree.Name or tostring(treeName),
+                                Key = key
                             })
                         end
                     end
@@ -1065,8 +1095,8 @@ local function setupUpgrade()
         end
 
         table.sort(list, function(a, b)
-            if a.Tree.Name ~= b.Tree.Name then
-                return a.Tree.Name < b.Tree.Name
+            if a.TreeName ~= b.TreeName then
+                return a.TreeName < b.TreeName
             end
             return tostring(a.Key) < tostring(b.Key)
         end)
@@ -1101,7 +1131,9 @@ local function setupUpgrade()
 
     local UpgradeNetworker = createNetworker()
 
-    if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil or not CurrencyClient or not UpgradeNetworker then
+    if not PlayerData or not UpgradeTreePackage or not UpgradeTreeUtil
+        or type(UpgradeTreeUtil.States) ~= "function"
+        or not CurrencyClient or not UpgradeNetworker then
         warn("[Fight Chickens Auto Upgrade] Required game modules are unavailable. Script stopped.")
         return
     end
@@ -1112,29 +1144,19 @@ local function setupUpgrade()
         return
     end
 
-    local Window = MainWindow
     local AutoUpgradeToggle
 
-    local function notify(title, content, duration)
-        if Window then
-            uiInvoke(function()
-                return Window:Notify({
-                    title = title,
-                    content = content,
-                    duration = duration or 3
-                })
-            end)
-        end
+    local function notify(title, content)
+        logRuntimeNotice("Auto Upgrade", title, content)
     end
 
     local function getEntryCooldownKey(entry)
-        return tostring(entry.Tree.Name) .. ":" .. tostring(entry.Key)
+        return tostring(entry.TreeName) .. ":" .. tostring(entry.Key)
     end
 
     local function attemptPurchase(entry)
         local key = entry.Key
         local tree = entry.Tree
-        local node = entry.Node
         local cooldownKey = getEntryCooldownKey(entry)
         local now = os.clock()
 
@@ -1147,12 +1169,22 @@ local function setupUpgrade()
         end
 
         local save = getSave(tree.Save)
-        local currentLevel = getLevel(save, key)
-        if currentLevel >= getMaximum(node) then
+        if type(save) ~= "table" then
             return false, false
         end
 
-        if not hasRequirements(tree, key, node, save) then
+        local stateOk, states = pcall(UpgradeTreeUtil.States, tree, save)
+        if not stateOk or type(states) ~= "table" or states[key] ~= "Buyable" then
+            return false, false
+        end
+
+        local currentLevel = getLevel(save, key)
+        if not hasRequirements(tree, key) then
+            return false, false
+        end
+
+        local currencyOk, currency = pcall(UpgradeTreeUtil.Currency, tree, key)
+        if not currencyOk or (currency ~= "Coins" and currency ~= "SkillPoints") then
             return false, false
         end
 
@@ -1162,7 +1194,7 @@ local function setupUpgrade()
             return false, false
         end
 
-        local affordableOk, affordable = pcall(CurrencyClient.Has, entry.Currency, price)
+        local affordableOk, affordable = pcall(CurrencyClient.Has, currency, price)
         if not affordableOk or not affordable then
             return false, false
         end
@@ -1238,8 +1270,6 @@ local function setupUpgrade()
         end)
     end
 
-    local Tab = MainTabs.Upgrade
-
     uiCreate(Tab, "CreateSlider", {
         name = "Upgrade Interval",
         increment = 0.1,
@@ -1273,12 +1303,15 @@ local function setupUpgrade()
     end
     Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
 
-    notify("Ready", string.format("Found %d Coin and Skill Point upgrades.", #UpgradeList), 5)
 end
 
-setupUpgrade()
 
 local function setupFarming()
+    local FarmingTab = MainTabs.Farming
+    if not FarmingTab then
+        return
+    end
+
     local Players = game:GetService("Players")
     local CollectionService = game:GetService("CollectionService")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1290,7 +1323,6 @@ local function setupFarming()
     local AREA_RETURN_INTERVAL = 10
 
     local LocalPlayer = Players.LocalPlayer
-    local Env = (getgenv and getgenv()) or _G
 
     local function requireSafe(module)
         if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
@@ -1330,7 +1362,6 @@ local function setupFarming()
         return Data
     end
     local SlashSignal = ClientSignals and ClientSignals.SlashPressed
-    local Window = MainWindow
     local AutoFarmToggle
 
     local function readValue(container, key, fallback)
@@ -1387,14 +1418,8 @@ local function setupFarming()
     local TeleportNetworker = TeleportContext.networker or createNetworker("Teleport", TeleportContext)
     local RollNetworker = createNetworker("Roll")
 
-    local function notify(title, content, duration)
-        if Window then
-            uiInvoke(function()
-                return Window:Notify({title = title, content = content, duration = duration or 3})
-            end)
-        else
-            print("[Fight Chickens]", title, content)
-        end
+    local function notify(title, content)
+        logRuntimeNotice("Fight Chickens", title, content)
     end
 
     local function readPlayerDataNumber(data, key)
@@ -2479,8 +2504,6 @@ local function setupFarming()
     end
     Env.FightChickensEnemyKilledConnection = connectEnemyKilledSignal()
 
-    local FarmingTab = MainTabs.Farming
-
     uiCreate(FarmingTab, "CreateSection", {name = "Farming Setup"})
     uiCreate(FarmingTab, "CreateDropdown", {
         name = "Farming Area",
@@ -2724,15 +2747,17 @@ local function setupFarming()
         end
     end
 
-    notify("Ready", "Choose a farming area, then enable Auto Farm.", 5)
 end
 
-setupFarming()
 
 local function setupRewards()
+    local tab = MainTabs.Rewards
+    if not tab then
+        return
+    end
+
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local Players = game:GetService("Players")
-    local Env = (type(getgenv) == "function" and getgenv()) or _G
     local LocalPlayer = Players.LocalPlayer
 
     local State = {
@@ -2752,7 +2777,6 @@ local function setupRewards()
         Generations = {}
     }
 
-    local Window = MainWindow
     local Data
     local Stats
     local Networker
@@ -2766,6 +2790,7 @@ local function setupRewards()
     local IndexUtil
     local VariantConfig
     local UpgradeTreeUtil
+    local AreaUtil
     local IndexVariants = {}
     local WheelRemoteFunction
     local PlaytimeNetworker
@@ -2778,18 +2803,8 @@ local function setupRewards()
         print("[Rewards] " .. string.format(tostring(message), ...))
     end
 
-    local function notify(title, content, duration)
-        if Window then
-            uiInvoke(function()
-                return Window:Notify({
-                    title = title,
-                    content = content,
-                    duration = duration or 3
-                })
-            end)
-        else
-            log("%s: %s", title, content)
-        end
+    local function notify(title, content)
+        logRuntimeNotice("Rewards", title, content)
     end
 
     local function findChild(parent, name)
@@ -2829,6 +2844,9 @@ local function setupRewards()
         end)
         if not ok or value == nil then
             return nil
+        end
+        if typeof(value) == "Instance" and value:IsA("ValueBase") then
+            return value.Value
         end
         local success, result = pcall(function()
             return value()
@@ -2877,7 +2895,7 @@ local function setupRewards()
         end
 
         local wheelData = readValue(Data, "SpinWheel")
-        if not wheelIsUnlocked(wheelData) then
+        if kind ~= "Normal" and not wheelIsUnlocked(wheelData) then
             return false
         end
 
@@ -2918,6 +2936,7 @@ local function setupRewards()
             return false
         end
 
+        local freeSpinsBefore = kind == "Normal" and math.floor(toNumber(readValue(wheelData, "Free"))) or nil
         State.SpinBusy = true
         local ok, result = pcall(function()
             if kind == "Normal" then
@@ -2933,7 +2952,11 @@ local function setupRewards()
             return false
         end
 
-        if type(result) == "table" then
+        local freeSpinsAfter = kind == "Normal" and math.floor(toNumber(readValue(readValue(Data, "SpinWheel"), "Free"))) or nil
+        local spinAccepted = type(result) == "table" or result == true
+            or (kind == "Normal" and freeSpinsBefore and freeSpinsAfter and freeSpinsAfter < freeSpinsBefore)
+
+        if spinAccepted then
             local spinSeconds = tonumber(WheelConfig and WheelConfig.SpinSeconds) or 5.5
             if kind ~= "Normal" then
                 spinSeconds = tonumber(PremiumConfig and PremiumConfig.SpinSeconds) or spinSeconds
@@ -3057,10 +3080,10 @@ local function setupRewards()
 
     local function hasIndexUnlock(upgrades, unlockName)
         if not UpgradeTreeUtil or type(UpgradeTreeUtil.HasUnlock) ~= "function" then
-            return true
+            return false
         end
         local ok, unlocked = pcall(UpgradeTreeUtil.HasUnlock, upgrades, unlockName)
-        return not ok or unlocked == true
+        return ok and unlocked == true
     end
 
     local function claimIndexRewards()
@@ -3190,7 +3213,24 @@ local function setupRewards()
             return
         end
 
-        local unlockedZone = math.floor(toNumber(readValue(Data, "UnlockedZone")))
+        local unlockedZone = 0
+        if AreaUtil and type(AreaUtil.Open) == "function" then
+            for id in pairs(ZoneConfig and ZoneConfig.Zones or {}) do
+                local numericId = tonumber(id)
+                if numericId then
+                    local openOk, openArea = pcall(AreaUtil.Open, Data, numericId)
+                    if openOk and (tonumber(openArea) or 0) > 0 then
+                        unlockedZone = math.max(unlockedZone, numericId)
+                    end
+                end
+            end
+        end
+        if unlockedZone <= 0 then
+            unlockedZone = math.max(
+                toNumber(readValue(Data, "UnlockedZone")),
+                toNumber(readValue(Data, "HighestZone"))
+            )
+        end
         if zoneId > unlockedZone then
             notify("Teleport", "That area is locked. Unlock it in-game first.", 3)
             return
@@ -3263,6 +3303,9 @@ local function setupRewards()
     VariantConfig = safeRequire(findChild(GameModules, "VariantConfig"))
     local UpgradeTreeSystem = findChild(Systems, "UpgradeTreeSystem")
     UpgradeTreeUtil = safeRequire(findChild(UpgradeTreeSystem, "UpgradeTreeUtil"))
+    local ZoneSystem = findChild(Systems, "ZoneSystem")
+    local ZoneUtilFolder = findChild(ZoneSystem, "ZoneUtil")
+    AreaUtil = safeRequire(findChild(ZoneUtilFolder, "Areas"))
 
     local PlaytimeClient = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardClient"))
     local TeleportClient = safeRequire(findChild(TeleportSystem, "TeleportClient"))
@@ -3277,9 +3320,7 @@ local function setupRewards()
     buildAreaOptions()
     buildIndexVariants()
 
-        local tab = MainTabs.Rewards
-
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Daily Wheel Spin",
             value = false,
             callback = function(value)
@@ -3289,7 +3330,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Trait Wheel Spin",
             value = false,
             callback = function(value)
@@ -3299,7 +3340,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Style Wheel",
             value = false,
             callback = function(value)
@@ -3309,7 +3350,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Playtime Rewards",
             value = false,
             callback = function(value)
@@ -3317,7 +3358,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateToggle", {
+    uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Index Rewards",
             value = false,
             callback = function(value)
@@ -3325,7 +3366,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateDropdown", {
+    uiCreate(tab, "CreateDropdown", {
             name = "Select Area To Teleport",
             options = AreaOptions,
             value = State.SelectedArea,
@@ -3335,7 +3376,7 @@ local function setupRewards()
             end
         })
 
-        uiCreate(tab, "CreateButton", {
+    uiCreate(tab, "CreateButton", {
             name = "Teleport to Selected Area",
             callback = teleportToSelectedArea
         })
@@ -3356,18 +3397,28 @@ local function setupRewards()
 
     Env.FightChickensRewardsCleanup = cleanup
 
-    log("Ready. Areas listed: %d | Index variants: %d", #AreaOptions, #IndexVariants)
+    log("Configuration loaded: %d teleport destinations and %d index variants detected.", #AreaOptions, #IndexVariants)
     if #IndexVariants == 0 then
         warn("[Rewards] VariantConfig did not load; Index auto-claim cannot scan variants.")
     end
-    notify("Ready", "Enable the reward controls or select an area to teleport.", 4)
 end
 
-setupRewards()
 
-print("[GODS] [GODS👑] Fight Chickens!!! loaded by Ovei")
+
+runFeatureSetup("Equipment", setupEquipment)
+runFeatureSetup("Auto Quest", setupQuest)
+runFeatureSetup("Auto Upgrade Skill Tree", setupUpgrade)
+runFeatureSetup("Farming", setupFarming)
+runFeatureSetup("Rewards & Teleport", setupRewards)
+
+local createdTabCount = 0
+for _, tab in pairs(MainTabs) do
+    if tab then
+        createdTabCount = createdTabCount + 1
+    end
+end
+
+print(string.format("[GODS] [GODS👑] Fight Chickens!!! loaded successfully | Author: Ovei | Tabs created: %d/%d.", createdTabCount, #TabDefinitions))
 if not MainClosed then
-    uiInvoke(function()
-        return MainWindow:Notify({title = "Ready", content = "All feature tabs have been initialized.", duration = 5})
-    end)
+    notifyWindow(MainWindow, "GODS", "Script loaded successfully", string.format("Loaded %d of %d feature tabs.", createdTabCount, #TabDefinitions), 3)
 end
