@@ -97,10 +97,6 @@ local function normalizeUiOptions(options, method)
             Max = tonumber(range[2]) or 100,
             Default = tonumber(options.value) or tonumber(range[1]) or 0
         }
-        if options.suffix and options.suffix ~= "" then
-            local suffix = tostring(options.suffix):gsub("^%s*(.-)%s*$", "%1")
-            normalized.Title = normalized.Title .. " (" .. suffix .. ")"
-        end
     elseif method == "CreateDropdown" then
         normalized.Values = type(options.options) == "table" and options.options or {}
         normalized.Value = options.value
@@ -119,6 +115,7 @@ local function uiCreate(target, method, options)
     if method == "CreateSection" then
         target.ActiveSection = target.WindTab:Section({
             Title = tostring((options and (options.name or options.title)) or target.DefaultSectionName),
+            Desc = options and options.description or nil,
             Opened = true
         })
         return target.ActiveSection
@@ -306,15 +303,16 @@ end)
 
 local MainTabs = {}
 local TabDefinitions = {
-    {Key = "Equipment", Name = "Equipment"},
-    {Key = "Quest", Name = "Auto Quest"},
-    {Key = "Upgrade", Name = "Auto Upgrade Skill Tree"},
-    {Key = "Farming", Name = "Farming"},
-    {Key = "Rewards", Name = "Rewards & Teleport"}
+    {Key = "Equipment", Name = "Equipment", Description = "Equip your strongest melee and traits, then manage selected potions."},
+    {Key = "Quest", Name = "Auto Quest", Description = "Automatically collect rewards from completed quests."},
+    {Key = "Upgrade", Name = "Auto Upgrade Skill Tree", Description = "Purchase eligible Main, Player, and Golden Egg skill-tree upgrades."},
+    {Key = "Farming", Name = "Farming", Description = "Automate chicken farming, combat, movement, and farm-area control."},
+    {Key = "Rewards", Name = "Rewards", Description = "Automate wheel spins and claim available playtime and index rewards."},
+    {Key = "Teleport", Name = "Teleport", Description = "Choose an unlocked world and request teleportation."}
 }
 
 for _, definition in ipairs(TabDefinitions) do
-    local tab = MainWindow:Tab({Title = definition.Name})
+    local tab = MainWindow:Tab({Title = definition.Name, Desc = definition.Description})
     MainTabs[definition.Key] = {
         WindTab = tab,
         ActiveSection = nil,
@@ -322,9 +320,8 @@ for _, definition in ipairs(TabDefinitions) do
     }
 end
 
-local function runFeatureSetup(name, callback)
+local function runFeatureSetup(callback)
     callback()
-    return true
 end
 
 local function setupEquipment()
@@ -834,6 +831,7 @@ local function setupEquipment()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Traits",
+            description = "Automatically equip your strongest owned traits and restore them after a manual unequip.",
             value = false,
             callback = function(value)
                 local ok, err = runGameTask(function()
@@ -845,6 +843,7 @@ local function setupEquipment()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Melee",
+            description = "Automatically equip your strongest owned melee and re-equip it if you remove it manually.",
             value = State.AutoEquipBestMelee,
             callback = function(value)
                 local ok, err = runGameTask(function()
@@ -856,6 +855,7 @@ local function setupEquipment()
 
     uiCreate(tab, "CreateDropdown", {
             name = "Select Potion To Use",
+            description = "Choose one or more potion types that the automation is allowed to use.",
             multiSelect = true,
             options = PotionOptions,
             value = {},
@@ -865,6 +865,7 @@ local function setupEquipment()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Use Selected Potions",
+            description = "Use selected potions when owned, avoiding unnecessary reuse and weaker active boosts.",
             value = false,
             callback = function(value)
                 State.AutoUseSelectedPotions = value == true
@@ -1022,6 +1023,7 @@ local function setupQuest()
 
     uiCreate(tab, "CreateSlider", {
             name = "Quest Check Interval",
+            description = "Sets how often the script checks for completed quests, in seconds.",
             increment = 0.5,
             range = {1, 10},
             value = State.Interval,
@@ -1033,6 +1035,7 @@ local function setupQuest()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Quest",
+            description = "Automatically claims all quest rewards that are ready to collect.",
             value = false,
             callback = function(value)
                 if value == true then
@@ -1369,6 +1372,7 @@ local function setupUpgrade()
 
     uiCreate(Tab, "CreateSlider", {
         name = "Upgrade Interval",
+        description = "Sets the delay between eligible skill-tree purchase attempts, in seconds.",
         increment = 0.1,
         range = {MIN_INTERVAL, MAX_INTERVAL},
         value = State.Interval,
@@ -1380,6 +1384,7 @@ local function setupUpgrade()
 
     uiCreate(Tab, "CreateToggle", {
         name = "Auto Upgrade Skill Tree",
+        description = "Buys eligible Main, Player, and Golden Egg upgrades after checking unlocks, requirements, level limits, and currency.",
         value = false,
         callback = function(value)
             if value then
@@ -2592,9 +2597,13 @@ local function setupFarming()
         warn("[Farming] Enemy death listener could not be initialized:", enemySignalConnection)
     end
 
-    uiCreate(FarmingTab, "CreateSection", {name = "Farming Setup"})
+    uiCreate(FarmingTab, "CreateSection", {
+        name = "Farming Setup",
+        description = "Select an area and configure how the farming character moves."
+    })
     uiCreate(FarmingTab, "CreateDropdown", {
         name = "Farming Area",
+        description = "Choose the unlocked farm area that Auto Farm should target.",
         options = AreaOptions,
         value = State.selectedArea,
         callback = function(value)
@@ -2620,6 +2629,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Check Area Progression",
+        description = "Shows detected world progress and the highest farmable area the script can identify.",
         callback = function()
             local ok, message = runGameTask(function()
                 local data = getPlayerData()
@@ -2649,6 +2659,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Teleport to Selected Area",
+        description = "Travel to the selected farming area if it is unlocked.",
         callback = function()
             local ok, err = runGameTask(function()
                 return travelToSelectedArea("manual")
@@ -2658,6 +2669,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Move Between Chickens",
+        description = "Automatically move toward active chickens while Auto Farm is running.",
         value = true,
         callback = function(value)
             State.tweenToChickens = value == true
@@ -2666,9 +2678,13 @@ local function setupFarming()
             notify("Movement", State.tweenToChickens and "Automatic movement enabled." or "Automatic movement disabled.")
         end
     })
-    uiCreate(FarmingTab, "CreateSection", {name = "Combat and Automation"})
+    uiCreate(FarmingTab, "CreateSection", {
+        name = "Combat and Automation",
+        description = "Configure automatic attacks, rolling, farming, and session limits."
+    })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Swing",
+        description = "Repeats the normal manual slash input without requiring the Auto Attack upgrade.",
         value = false,
         callback = function(value)
             local ok, err = runGameTask(function() return setAutoSwing(value) end)
@@ -2677,6 +2693,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Roll",
+        description = "Enables the game's native automatic weapon rolling option.",
         value = false,
         callback = function(value)
             local ok, err = runGameTask(function() return setAutoRoll(value) end)
@@ -2685,6 +2702,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateSlider", {
         name = "Stop After (Minutes, 0 = Never)",
+        description = "Automatically stop farming after this many minutes. Set to zero for no time limit.",
         increment = 1,
         range = {0, 240},
         value = 0,
@@ -2695,6 +2713,7 @@ local function setupFarming()
     })
     AutoFarmToggle = uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Farm",
+        description = "Farm active chickens in the selected unlocked area and retarget when a chicken is defeated.",
         value = false,
         callback = function(value)
             local ok, result = runGameTask(function()
@@ -2723,6 +2742,7 @@ local function setupFarming()
     })
     uiCreate(FarmingTab, "CreateButton", {
         name = "Stop All Automation",
+        description = "Stops farming, movement, auto swing, and auto roll immediately.",
         callback = function()
             local ok, err = runGameTask(function()
                 setAutoFarm(false)
@@ -2862,7 +2882,8 @@ end
 
 local function setupRewards()
     local tab = MainTabs.Rewards
-    if not tab then
+    local teleportTab = MainTabs.Teleport
+    if not tab or not teleportTab then
         return
     end
 
@@ -2902,8 +2923,9 @@ local function setupRewards()
     local UpgradeTreeUtil
     local AreaUtil
     local IndexVariants = {}
-    local WheelRemoteFunction
+    local WheelNetworker
     local PlaytimeNetworker
+    local IndexNetworker
     local IndexRemoteEvent
     local TeleportNetworker
     local AreaOptions = {}
@@ -2998,18 +3020,20 @@ local function setupRewards()
     end
 
     local function runWheel(kind)
-        if not State.Alive or State.SpinBusy or os.clock() < State.NextSpinAt or not WheelRemoteFunction then
+        if not State.Alive or State.SpinBusy or os.clock() < State.NextSpinAt
+            or not WheelNetworker or type(WheelNetworker.fetch) ~= "function" then
             return false
         end
 
         local wheelData = readValue(Data, "SpinWheel")
-        if kind ~= "Normal" and not wheelIsUnlocked(wheelData) then
+        if not wheelIsUnlocked(wheelData) then
             return false
         end
 
         if kind == "Normal" then
             local freeSpins = math.floor(toNumber(readValue(wheelData, "Free")))
-            if freeSpins < 1 then
+            local ticketCost = tonumber(WheelConfig and WheelConfig.Cost) or 10
+            if freeSpins < 1 and goldenTickets() < ticketCost then
                 return false
             end
         elseif kind == "Trait" then
@@ -3045,12 +3069,13 @@ local function setupRewards()
         end
 
         local freeSpinsBefore = kind == "Normal" and math.floor(toNumber(readValue(wheelData, "Free"))) or nil
+        local ticketsBefore = goldenTickets()
         State.SpinBusy = true
         local ok, result = pcall(function()
             if kind == "Normal" then
-                return WheelRemoteFunction:InvokeServer("Spin")
+                return WheelNetworker:fetch("Spin")
             end
-            return WheelRemoteFunction:InvokeServer("Spin", kind)
+            return WheelNetworker:fetch("Spin", kind)
         end)
         State.SpinBusy = false
 
@@ -3060,9 +3085,13 @@ local function setupRewards()
             return false
         end
 
-        local freeSpinsAfter = kind == "Normal" and math.floor(toNumber(readValue(readValue(Data, "SpinWheel"), "Free"))) or nil
-        local spinAccepted = type(result) == "table" or result == true
-            or (kind == "Normal" and freeSpinsBefore and freeSpinsAfter and freeSpinsAfter < freeSpinsBefore)
+        local updatedWheelData = readValue(Data, "SpinWheel")
+        local freeSpinsAfter = kind == "Normal" and math.floor(toNumber(readValue(updatedWheelData, "Free"))) or nil
+        local ticketsAfter = goldenTickets()
+        local freeSpinConsumed = kind == "Normal" and freeSpinsBefore and freeSpinsAfter
+            and freeSpinsAfter < freeSpinsBefore
+        local ticketConsumed = ticketsAfter < ticketsBefore
+        local spinAccepted = type(result) == "table" or result == true or freeSpinConsumed or ticketConsumed
 
         if spinAccepted then
             local spinSeconds = tonumber(WheelConfig and WheelConfig.SpinSeconds) or 5.5
@@ -3075,7 +3104,7 @@ local function setupRewards()
 
         State.NextSpinAt = os.clock() + 3
         if type(result) == "string" and result ~= "" then
-        else
+            warn("[Rewards] " .. kind .. " wheel was rejected:", result)
         end
         return false
     end
@@ -3190,10 +3219,21 @@ local function setupRewards()
         return ok and unlocked == true
     end
 
+    local function isIndexVariantUnlocked(config, variant, upgrades)
+        local unlockName = config.Unlock
+        if not unlockName and config.Group then
+            unlockName = variant
+        end
+        if not unlockName then
+            return true
+        end
+        return hasIndexUnlock(upgrades, unlockName)
+    end
+
     local function claimIndexRewards()
         if not State.Alive or not State.AutoIndex or State.IndexBusy
-            or not IndexRemoteEvent or not IndexUtil or type(IndexUtil.Claimable) ~= "function"
-            or #IndexVariants == 0 then
+            or not (IndexRemoteEvent or (IndexNetworker and type(IndexNetworker.fire) == "function"))
+            or not IndexUtil or type(IndexUtil.Claimable) ~= "function" or #IndexVariants == 0 then
             return
         end
 
@@ -3207,12 +3247,11 @@ local function setupRewards()
         local milestones = readValue(Data, "IndexMilestones")
         local upgrades = readValue(Data, "Upgrades")
         if type(rolls) ~= "table" or type(weapons) ~= "table"
-            or type(milestones) ~= "table" or type(upgrades) ~= "table" then
+            or type(milestones) ~= "table" then
             return
         end
-
-        if not hasIndexUnlock(upgrades, "Index") then
-            return
+        if type(upgrades) ~= "table" then
+            upgrades = {}
         end
 
         State.IndexBusy = true
@@ -3225,7 +3264,7 @@ local function setupRewards()
 
                 local config = VariantConfig[variant]
                 if type(config) ~= "table" or config.ComingSoon == true
-                    or not hasIndexUnlock(upgrades, config.Unlock or variant) then
+                    or (variant ~= "Base" and not isIndexVariantUnlocked(config, variant, upgrades)) then
                     continue
                 end
 
@@ -3253,9 +3292,17 @@ local function setupRewards()
                     continue
                 end
 
-                local sendOk, sendError = pcall(function()
-                    IndexRemoteEvent:FireServer("Claim", variant)
-                end)
+                local sendOk, sendError = false, "Weapon Index claim remote is unavailable"
+                if IndexRemoteEvent then
+                    sendOk, sendError = pcall(function()
+                        IndexRemoteEvent:FireServer("Claim", variant)
+                    end)
+                end
+                if not sendOk and IndexNetworker and type(IndexNetworker.fire) == "function" then
+                    sendOk, sendError = pcall(function()
+                        IndexNetworker:fire("Claim", variant)
+                    end)
+                end
                 if sendOk then
                     State.IndexPending[variant] = {
                         Claimed = claimed,
@@ -3413,18 +3460,26 @@ local function setupRewards()
     local PlaytimeClient = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardClient"))
     local TeleportClient = safeRequire(findChild(TeleportSystem, "TeleportClient"))
 
+    WheelNetworker = makeNetworker("SpinWheel")
     PlaytimeNetworker = makeNetworker("PlaytimeReward", PlaytimeClient)
+    IndexNetworker = makeNetworker("WeaponIndex")
     TeleportNetworker = makeNetworker("Teleport", TeleportClient)
 
     local RemoteRoot = Packages:WaitForChild("Networker"):WaitForChild("_remotes")
-    WheelRemoteFunction = RemoteRoot:WaitForChild("SpinWheel"):WaitForChild("RemoteFunction")
-    IndexRemoteEvent = RemoteRoot:WaitForChild("WeaponIndex"):WaitForChild("RemoteEvent")
+    local WeaponIndexRemote = RemoteRoot:FindFirstChild("WeaponIndex") or RemoteRoot:WaitForChild("WeaponIndex", 8)
+    IndexRemoteEvent = WeaponIndexRemote and (WeaponIndexRemote:FindFirstChild("RemoteEvent") or WeaponIndexRemote:WaitForChild("RemoteEvent", 8))
 
     buildAreaOptions()
     buildIndexVariants()
+    State.SelectedArea = AreaOptions[1]
 
+    uiCreate(tab, "CreateSection", {
+        name = "Wheel Spins",
+        description = "Use free spins first, then use tickets when the selected wheel allows it."
+    })
     uiCreate(tab, "CreateToggle", {
             name = "Auto Daily Wheel Spin",
+            description = "Uses a free daily spin when available; otherwise spends the normal Golden Ticket cost if affordable.",
             value = false,
             callback = function(value)
                 setToggle("AutoDailyWheel", value, 2, function()
@@ -3435,6 +3490,7 @@ local function setupRewards()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Trait Wheel Spin",
+            description = "Automatically spins the Trait wheel when unlocked and the required Golden Tickets are available.",
             value = false,
             callback = function(value)
                 setToggle("AutoTraitWheel", value, 6, function()
@@ -3445,6 +3501,7 @@ local function setupRewards()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Style Wheel",
+            description = "Automatically spins the Style wheel when unlocked and the required Golden Tickets are available.",
             value = false,
             callback = function(value)
                 setToggle("AutoStyleWheel", value, 6, function()
@@ -3455,6 +3512,7 @@ local function setupRewards()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Playtime Rewards",
+            description = "Checks playtime milestones and claims every reward that is ready and not already claimed.",
             value = false,
             callback = function(value)
                 setToggle("AutoPlaytime", value, 2, claimPlaytimeRewards)
@@ -3463,14 +3521,20 @@ local function setupRewards()
 
     uiCreate(tab, "CreateToggle", {
             name = "Auto Claim Index Rewards",
+            description = "Checks Base, Big, and other unlocked index variants, then claims available milestones.",
             value = false,
             callback = function(value)
                 setToggle("AutoIndex", value, 3, claimIndexRewards)
             end
         })
 
-    uiCreate(tab, "CreateDropdown", {
+    uiCreate(teleportTab, "CreateSection", {
+        name = "Area Teleport",
+        description = "Select a configured world and teleport after checking unlock progress."
+    })
+    uiCreate(teleportTab, "CreateDropdown", {
             name = "Select Area To Teleport",
+            description = "Choose a configured world. Locked worlds remain visible but cannot be entered until unlocked.",
             options = AreaOptions,
             value = State.SelectedArea,
             placeholder = "Select an area",
@@ -3479,8 +3543,9 @@ local function setupRewards()
             end
         })
 
-    uiCreate(tab, "CreateButton", {
+    uiCreate(teleportTab, "CreateButton", {
             name = "Teleport to Selected Area",
+            description = "Requests travel to the selected unlocked world using the game's Teleport client.",
             callback = function()
                 local ok, err = runGameTask(teleportToSelectedArea)
                 if not ok then warn("[Rewards] Teleport action failed:", err) end
@@ -3504,15 +3569,17 @@ local function setupRewards()
     Env.FightChickensRewardsCleanup = cleanup
 
     if #IndexVariants == 0 then
-        warn("[Rewards] VariantConfig did not load; Index auto-claim cannot scan variants.")
+        warn("[Rewards] Variant configuration is unavailable; Index auto-claim cannot scan variants.")
+    elseif not IndexRemoteEvent and not (IndexNetworker and type(IndexNetworker.fire) == "function") then
+        warn("[Rewards] Weapon Index claim client is unavailable; Index auto-claim cannot send claims.")
     end
 end
 
-runFeatureSetup("Equipment", setupEquipment)
-runFeatureSetup("Auto Quest", setupQuest)
-runFeatureSetup("Auto Upgrade Skill Tree", setupUpgrade)
-runFeatureSetup("Farming", setupFarming)
-runFeatureSetup("Rewards & Teleport", setupRewards)
+runFeatureSetup(setupEquipment)
+runFeatureSetup(setupQuest)
+runFeatureSetup(setupUpgrade)
+runFeatureSetup(setupFarming)
+runFeatureSetup(setupRewards)
 
 local createdTabCount = 0
 for _, tab in pairs(MainTabs) do
