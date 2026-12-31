@@ -115,7 +115,6 @@ local function uiCreate(target, method, options)
     if method == "CreateSection" then
         target.ActiveSection = target.WindTab:Section({
             Title = tostring((options and (options.name or options.title)) or target.DefaultSectionName),
-            Desc = options and options.description or nil,
             Opened = true
         })
         return target.ActiveSection
@@ -182,7 +181,6 @@ local function cleanupMain(destroyWindow)
     for _, key in ipairs({
         "FightChickensEquipmentCleanup",
         "FightChickensAutoQuestCleanup",
-        "FightChickensAutoUpgradeCleanup",
         "FightChickensAutoRebirthCleanup",
         "FightChickensFarmCleanup",
         "FightChickensRewardsCleanup"
@@ -207,7 +205,6 @@ local function cleanupMain(destroyWindow)
     for _, key in ipairs({
         "FightChickensEquipmentWindow",
         "FightChickensAutoQuestWindow",
-        "FightChickensAutoUpgradeWindow",
         "FightChickensRewardsWindow"
     }) do
         local oldWindow = Env[key]
@@ -307,7 +304,7 @@ local MainTabs = {}
 local TabDefinitions = {
     {Key = "Equipment", Name = "Equipment", Description = "Manage melee, traits, and potions."},
     {Key = "Quest", Name = "Auto Quest", Description = "Claim completed quest rewards automatically."},
-    {Key = "Upgrade", Name = "Upgrades", Description = "Buy eligible skill upgrades with Coins, Skill Points, and Golden Eggs."},
+    {Key = "Upgrade", Name = "Upgrades", Description = "Auto Upgrade Skill Tree coming soon."},
     {Key = "Rebirth", Name = "Rebirth", Description = "Reset progress when enough Coins are available for rebirth."},
     {Key = "Farming", Name = "Farming", Description = "Automate chicken farming and combat."},
     {Key = "Rewards", Name = "Rewards", Description = "Spin wheels and collect available rewards."},
@@ -323,8 +320,12 @@ for _, definition in ipairs(TabDefinitions) do
     }
 end
 
-local function runFeatureSetup(callback)
-    callback()
+local function runFeatureSetup(name, callback)
+    local ok, err = pcall(callback)
+    if not ok then
+        warn("[GODS] " .. tostring(name) .. " setup failed:", err)
+    end
+    return ok
 end
 
 local function setupEquipment()
@@ -1062,351 +1063,19 @@ local function setupQuest()
 
 end
 
-local function setupUpgrade()
-    local Tab = MainTabs.Upgrade
-    if not Tab then
+local function setupUpgradeAnnouncement()
+    local tab = MainTabs.Upgrade
+    if not tab then
         return
     end
 
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local MIN_INTERVAL = 0.2
-    local MAX_INTERVAL = 5
-    local State = {
-        Running = false,
-        Token = 0,
-        Interval = 1,
-        Cooldowns = {}
-    }
-
-    local function requireSafe(module)
-        if typeof(module) ~= "Instance" or not module:IsA("ModuleScript") then
-            return nil
-        end
-        local ok, result = runGameTask(function()
-            return require(module)
-        end)
-        if ok then
-            return result
-        end
-        warn("[Auto Upgrade Skill Tree] Module load failed:", module:GetFullName(), result)
-        return nil
-    end
-
-    local Modules = ReplicatedStorage:WaitForChild("Modules")
-    local Packages = ReplicatedStorage:WaitForChild("Packages")
-    local Systems = ReplicatedStorage:WaitForChild("Systems")
-    local PlayerDataModule = requireSafe(Modules:WaitForChild("Player"):WaitForChild("PlayerData"))
-    local NetworkerModule = requireSafe(Packages:WaitForChild("Networker"))
-    local UpgradeTreePackage = requireSafe(Packages:WaitForChild("UpgradeTree"))
-    local UpgradeTreeUtil = requireSafe(Systems:WaitForChild("UpgradeTreeSystem"):WaitForChild("UpgradeTreeUtil"))
-    local CurrencyClient = requireSafe(Systems:WaitForChild("CurrencySystem"):WaitForChild("CurrencyClient"))
-    local BossProgress = requireSafe(Systems:WaitForChild("BossSystem"):WaitForChild("BossUtil"):WaitForChild("Progress"))
-    local PlayerData = PlayerDataModule and PlayerDataModule.client
-
-    local function readClientValue(key, fallback)
-        if not PlayerData then
-            return fallback
-        end
-        local ok, entry = pcall(function()
-            return PlayerData[key]
-        end)
-        if not ok or entry == nil then
-            return fallback
-        end
-        if type(entry) == "function" then
-            local valueOk, value = pcall(entry)
-            if valueOk and value ~= nil then
-                return value
-            end
-            return fallback
-        end
-        if typeof(entry) == "Instance" and entry:IsA("ValueBase") then
-            return entry.Value
-        end
-        return entry
-    end
-
-    local function getSave(saveName)
-        local save = readClientValue(saveName, nil)
-        return type(save) == "table" and save or {}
-    end
-
-    local function getLevel(save, key)
-        local ok, level = pcall(UpgradeTreePackage.Level, save, key)
-        return ok and math.max(0, tonumber(level) or 0) or 0
-    end
-
-    local function getMaximum(node)
-        if node.Infinite then
-            return math.huge
-        end
-        local ok, maximum = pcall(UpgradeTreePackage.MaxLevel, node)
-        maximum = ok and tonumber(maximum) or nil
-        return maximum and maximum > 0 and maximum or 1
-    end
-
-    local function isTreeOpen(tree)
-        local ok, isOpen = pcall(UpgradeTreeUtil.IsOpen, tree, getSave)
-        return ok and isOpen == true
-    end
-
-    local function hasRequirements(tree, key, node, save)
-        local levelOk, levelRequired = pcall(UpgradeTreeUtil.LevelNeeded, tree, key)
-        if not levelOk then
-            return false
-        end
-        if levelRequired then
-            local playerLevel = tonumber(readClientValue("Level", 1)) or 1
-            local highestLevel = tonumber(readClientValue("HighestLevel", 0)) or 0
-            if math.max(playerLevel, highestLevel) < levelRequired then
-                return false
-            end
-        end
-
-        local bossOk, bossRequired = pcall(UpgradeTreeUtil.BossNeeded, tree, key)
-        if not bossOk then
-            return false
-        end
-        if bossRequired then
-            if not BossProgress or type(BossProgress.EverBeaten) ~= "function" then
-                return false
-            end
-            local beatenOk, beaten = pcall(BossProgress.EverBeaten, PlayerData, bossRequired)
-            if not beatenOk or not beaten then
-                return false
-            end
-        end
-
-        if type(node.Requires) == "table" then
-            for _, requiredKey in ipairs(node.Requires) do
-                if getLevel(save, requiredKey) < 1 then
-                    return false
-                end
-            end
-        end
-
-        if node.ShowsWith then
-            local doorOk, shut = pcall(UpgradeTreeUtil.DoorShut, node, getSave)
-            if not doorOk or shut then
-                return false
-            end
-        end
-        return true
-    end
-
-    local function createNetworker()
-        if not NetworkerModule or not NetworkerModule.client or type(NetworkerModule.client.new) ~= "function" then
-            return nil
-        end
-        local ok, result = runGameTask(function()
-            return NetworkerModule.client.new("UpgradeTree", {})
-        end)
-        return ok and result or nil
-    end
-
-    local UpgradeNetworker = createNetworker()
-    local upgradeApiReady = UpgradeTreePackage
-        and type(UpgradeTreePackage.Level) == "function"
-        and type(UpgradeTreePackage.MaxLevel) == "function"
-    local treeUtilReady = UpgradeTreeUtil
-        and type(UpgradeTreeUtil.Trees) == "table"
-        and type(UpgradeTreeUtil.IsOpen) == "function"
-        and type(UpgradeTreeUtil.LevelNeeded) == "function"
-        and type(UpgradeTreeUtil.BossNeeded) == "function"
-        and type(UpgradeTreeUtil.Currency) == "function"
-        and type(UpgradeTreeUtil.Price) == "function"
-        and type(UpgradeTreeUtil.DoorShut) == "function"
-    local currencyApiReady = CurrencyClient and type(CurrencyClient.Has) == "function"
-    local networkerApiReady = UpgradeNetworker and type(UpgradeNetworker.fetch) == "function"
-
-    if not PlayerData or not upgradeApiReady or not treeUtilReady or not currencyApiReady or not networkerApiReady then
-        warn("[Auto Upgrade Skill Tree] Required game APIs are unavailable. Upgrade automation was not started.")
-        return
-    end
-
-    local function buildUpgradeList()
-        local list = {}
-        local treeNames = {"Main", "Player", "GoldenEggs"}
-        local supportedCurrencies = {
-            Coins = true,
-            SkillPoints = true,
-            GoldenEggs = true
-        }
-        local treePriority = {Main = 1, Player = 2, GoldenEggs = 3}
-
-        for _, treeName in ipairs(treeNames) do
-            local tree = UpgradeTreeUtil.Trees[treeName]
-            if tree and type(tree.Nodes) == "table" then
-                for key, node in pairs(tree.Nodes) do
-                    if type(node) == "table"
-                        and not node.Opens
-                        and not node.PassNode
-                        and not node.Premium
-                        and not node.Soul
-                        and node.BossGift == nil
-                        and node.CurrencyGift == nil then
-                        local currencyOk, currency = pcall(UpgradeTreeUtil.Currency, tree, key)
-                        if currencyOk and type(currency) == "string" and supportedCurrencies[currency] then
-                            table.insert(list, {
-                                Tree = tree,
-                                Key = key,
-                                Node = node,
-                                Currency = currency
-                            })
-                        end
-                    end
-                end
-            end
-        end
-        table.sort(list, function(a, b)
-            local priorityA = treePriority[a.Tree.Name] or math.huge
-            local priorityB = treePriority[b.Tree.Name] or math.huge
-            if priorityA ~= priorityB then
-                return priorityA < priorityB
-            end
-            return tostring(a.Key) < tostring(b.Key)
-        end)
-        return list
-    end
-
-    local listOk, UpgradeList = runGameTask(buildUpgradeList)
-    if not listOk or type(UpgradeList) ~= "table" then
-        warn("[Auto Upgrade Skill Tree] Could not read upgrade definitions:", UpgradeList)
-        return
-    end
-    if #UpgradeList == 0 then
-        warn("[Auto Upgrade Skill Tree] No eligible Coin, Skill Point, or Golden Egg upgrades were found.")
-        return
-    end
-
-    local function getEntryCooldownKey(entry)
-        return tostring(entry.Tree.Name) .. ":" .. tostring(entry.Key)
-    end
-
-    local function attemptPurchase(entry)
-        local tree = entry.Tree
-        local key = entry.Key
-        local node = entry.Node
-        local cooldownKey = getEntryCooldownKey(entry)
-        local now = os.clock()
-        if now < (State.Cooldowns[cooldownKey] or 0) then
-            return false, false
-        end
-        if not isTreeOpen(tree) then
-            return false, false
-        end
-
-        local save = getSave(tree.Save)
-        local currentLevel = getLevel(save, key)
-        if currentLevel >= getMaximum(node) then
-            return false, false
-        end
-        if not hasRequirements(tree, key, node, save) then
-            return false, false
-        end
-
-        local priceOk, price = pcall(UpgradeTreeUtil.Price, tree, key, save)
-        if not priceOk or price == nil then
-            State.Cooldowns[cooldownKey] = now + 2
-            return false, false
-        end
-        local affordableOk, affordable = pcall(CurrencyClient.Has, entry.Currency, price)
-        if not affordableOk or not affordable then
-            return false, false
-        end
-
-        State.Cooldowns[cooldownKey] = now + 2
-        local requestOk, accepted = pcall(function()
-            return UpgradeNetworker:fetch("Buy", tree.Name, key)
-        end)
-        if not requestOk or not accepted then
-            State.Cooldowns[cooldownKey] = os.clock() + 3
-            return false, true
-        end
-
-        local deadline = os.clock() + 1.5
-        repeat
-            task.wait(0.1)
-            if getLevel(getSave(tree.Save), key) > currentLevel then
-                State.Cooldowns[cooldownKey] = os.clock() + 0.25
-                return true, true
-            end
-        until os.clock() >= deadline
-        State.Cooldowns[cooldownKey] = os.clock() + 3
-        return false, true
-    end
-
-    local function stopAutoUpgrade()
-        State.Running = false
-        State.Token = State.Token + 1
-    end
-
-    local function startAutoUpgrade()
-        if State.Running then
-            return
-        end
-        State.Running = true
-        State.Token = State.Token + 1
-        local token = State.Token
-        task.spawn(function()
-            while State.Running and State.Token == token do
-                local madePurchase = false
-                for _, entry in ipairs(UpgradeList) do
-                    if not State.Running or State.Token ~= token then
-                        break
-                    end
-                    local ok, purchased, attempted = pcall(attemptPurchase, entry)
-                    if not ok then
-                        warn("[Auto Upgrade Skill Tree] Purchase check failed:", entry.Tree.Name, entry.Key, purchased)
-                        State.Cooldowns[getEntryCooldownKey(entry)] = os.clock() + 3
-                    elseif purchased then
-                        madePurchase = true
-                        task.wait(State.Interval)
-                    elseif attempted then
-                        task.wait(math.min(State.Interval, 0.5))
-                    end
-                end
-                if not madePurchase then
-                    task.wait(State.Interval)
-                end
-            end
-        end)
-    end
-
-    uiCreate(Tab, "CreateSlider", {
-        name = "Upgrade Interval",
-        description = "Set the pause between purchases.",
-        increment = 0.1,
-        range = {MIN_INTERVAL, MAX_INTERVAL},
-        value = State.Interval,
-        suffix = " sec",
-        callback = function(value)
-            State.Interval = math.clamp(tonumber(value) or 1, MIN_INTERVAL, MAX_INTERVAL)
-        end
+    uiCreate(tab, "CreateSection", {
+        name = "Coming Soon"
     })
-
-    uiCreate(Tab, "CreateToggle", {
+    uiCreate(tab, "CreateText", {
         name = "Auto Upgrade Skill Tree",
-        description = "Automatically buys upgrades you can afford after checking their requirements.",
-        value = false,
-        callback = function(value)
-            if value then
-                startAutoUpgrade()
-                logRuntimeNotice("Auto Upgrade Skill Tree", "Enabled", "Checking Main, Player, and Golden Egg upgrades with Coins, Skill Points, and Golden Eggs.")
-            else
-                stopAutoUpgrade()
-                logRuntimeNotice("Auto Upgrade Skill Tree", "Disabled", "No further upgrade requests will be sent.")
-            end
-        end
+        text = "Coming Soon"
     })
-
-    local function cleanupAutoUpgrade()
-        stopAutoUpgrade()
-        if Env.FightChickensAutoUpgradeCleanup == cleanupAutoUpgrade then
-            Env.FightChickensAutoUpgradeCleanup = nil
-        end
-    end
-    Env.FightChickensAutoUpgradeCleanup = cleanupAutoUpgrade
 end
 
 local function setupAutoRebirth()
@@ -1651,8 +1320,7 @@ local function setupAutoRebirth()
     end
 
     uiCreate(tab, "CreateSection", {
-        name = "Rebirth Automation",
-        description = "Automatically rebirth when the game confirms it is unlocked and enough Coins are available."
+        name = "Rebirth Automation"
     })
 
     uiCreate(tab, "CreateToggle", {
@@ -2185,7 +1853,7 @@ local function setupFarming()
 
         local zoneId = getUnlockedZone()
         local currentArea = getHighestUnlockedFarmArea(zoneId)
-        if not zoneId or not currentArea or LocalPlayer:GetAttribute("BossFight") ~= nil then
+        if not zoneId or not currentArea or LocalPlayer:GetAttribute("BossFight") == true then
             return nil, false
         end
 
@@ -4160,12 +3828,12 @@ local function setupRewards()
     end
 end
 
-runFeatureSetup(setupEquipment)
-runFeatureSetup(setupQuest)
-runFeatureSetup(setupUpgrade)
-runFeatureSetup(setupAutoRebirth)
-runFeatureSetup(setupFarming)
-runFeatureSetup(setupRewards)
+runFeatureSetup("Equipment", setupEquipment)
+runFeatureSetup("Auto Quest", setupQuest)
+runFeatureSetup("Upgrades Announcement", setupUpgradeAnnouncement)
+runFeatureSetup("Auto Rebirth", setupAutoRebirth)
+runFeatureSetup("Farming", setupFarming)
+runFeatureSetup("Rewards and Teleport", setupRewards)
 
 local createdTabCount = 0
 for _, tab in pairs(MainTabs) do
