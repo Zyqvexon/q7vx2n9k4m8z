@@ -82,11 +82,59 @@ local function runGameTask(callback)
     return table.unpack(result, 1, result.n)
 end
 
+local function normalizeUiOptions(options)
+    local normalized = {}
+    local aliases = {
+        name = "Name",
+        description = "Description",
+        callback = "Callback",
+        value = "Default",
+        options = "Options",
+        multiSelect = "MultiSelect",
+        placeholder = "Placeholder",
+        increment = "Increment",
+        suffix = "Suffix",
+        icon = "Icon"
+    }
+
+    for key, value in pairs(options or {}) do
+        local mapped = aliases[key] or key
+        if mapped ~= "range" then
+            normalized[mapped] = value
+        end
+    end
+
+    if type(options) == "table" and type(options.range) == "table" then
+        normalized.Min = tonumber(options.range[1])
+        normalized.Max = tonumber(options.range[2])
+    end
+
+    return normalized
+end
+
 local function uiCreate(target, method, options)
-    assert(target ~= nil, "Rayfield target is unavailable: " .. tostring(method))
-    local callback = target[method]
-    assert(type(callback) == "function", "Rayfield method unavailable: " .. tostring(method))
-    return callback(target, options)
+    assert(type(target) == "table" and target.GraphiteTab, "Graphite tab is unavailable: " .. tostring(method))
+
+    local normalized = normalizeUiOptions(options)
+    if method == "CreateSection" then
+        target.ActiveSection = target.GraphiteTab:CreateSection(normalized)
+        return target.ActiveSection
+    end
+
+    if not target.ActiveSection then
+        target.ActiveSection = target.GraphiteTab:CreateSection({Name = target.DefaultSectionName})
+    end
+
+    local container = target.ActiveSection
+    if method == "CreateText" then
+        method = "CreateDescription"
+        normalized.Text = normalized.Text or normalized.Name
+        normalized.Name = nil
+    end
+
+    local callback = container[method]
+    assert(type(callback) == "function", "Graphite control is unavailable: " .. tostring(method))
+    return callback(container, normalized)
 end
 
 local function notifyWindow(window, prefix, title, content, duration)
@@ -95,17 +143,13 @@ local function notifyWindow(window, prefix, title, content, duration)
         return false
     end
 
-    local ok, err = pcall(function()
-        window:Notify({
-            title = title,
-            content = content,
-            duration = duration or 3
-        })
-    end)
-    if not ok then
-        warn("[" .. prefix .. "] Notification failed:", err)
-    end
-    return ok
+    window:Notify({
+        Title = tostring(title or prefix),
+        Content = tostring(content or ""),
+        Duration = duration or 3,
+        Type = "Success"
+    })
+    return true
 end
 
 local function runCleanup(key)
@@ -159,10 +203,10 @@ local function cleanupMain()
         if oldWindow and oldWindow ~= MainWindow then
             pcall(function()
                 uiInvoke(function()
-                    if type(oldWindow.Unload) == "function" then
-                        return oldWindow:Unload()
-                    elseif type(oldWindow.Destroy) == "function" then
+                    if type(oldWindow.Destroy) == "function" then
                         return oldWindow:Destroy()
+                    elseif type(oldWindow.Unload) == "function" then
+                        return oldWindow:Unload()
                     end
                 end)
             end)
@@ -171,11 +215,7 @@ local function cleanupMain()
     end
 
     if MainWindow then
-        pcall(function()
-            uiInvoke(function()
-                return MainWindow:Unload()
-            end)
-        end)
+        MainWindow:Destroy()
         if Env.FightChickensMainWindow == MainWindow then
             Env.FightChickensMainWindow = nil
         end
@@ -190,19 +230,12 @@ end
 local previousMainCleanup = Env.FightChickensMainCleanup
 local previousMainWindow = Env.FightChickensMainWindow
 if type(previousMainCleanup) == "function" then
-    local cleanupOk, cleanupError = runGameTask(previousMainCleanup)
-    if not cleanupOk then
-        warn("[GODS] Previous cleanup reported an error:", cleanupError)
-    end
+    previousMainCleanup()
 end
-if previousMainWindow then
-    pcall(function()
-        if type(previousMainWindow.Unload) == "function" then
-            previousMainWindow:Unload()
-        elseif type(previousMainWindow.Destroy) == "function" then
-            previousMainWindow:Destroy()
-        end
-    end)
+if previousMainWindow and type(previousMainWindow.Destroy) == "function" then
+    previousMainWindow:Destroy()
+elseif previousMainWindow and type(previousMainWindow.Unload) == "function" then
+    previousMainWindow:Unload()
 end
 Env.FightChickensMainWindow = nil
 
@@ -219,62 +252,59 @@ end
 Env.FightChickensMainCleanup = cleanupMain
 
 local function createMainWindow()
-    local source = game:HttpGet("https://sirius.menu/gen2")
+    local source = game:HttpGet("https://raw.githubusercontent.com/Zyqvexon/xrjrxjzkea/refs/heads/main/Zv7x-n0r4-k2mz")
     local loader = loadstring(source)
-    assert(type(loader) == "function", "Rayfield Gen2 loader could not be compiled")
+    assert(type(loader) == "function", "Graphite UI library could not be compiled")
 
-    local rayfield = loader()
-    assert(rayfield and type(rayfield.CreateWindow) == "function", "Rayfield Gen2 failed to initialize")
+    local library = loader()
+    assert(library and type(library.CreateWindow) == "function", "Graphite UI library failed to initialize")
 
-    local window = rayfield:CreateWindow({
-        name = "[GODS👑] Fight Chickens!!!",
-        author = "Ovei",
-        subtitle = "by Ovei",
-        theme = "cobalt",
-        sidebarLayout = true,
-        disableScriptSearch = true
+    local window = library:CreateWindow({
+        Title = "[GODS👑] Fight Chickens!!!",
+        Subtitle = "by Ovei",
+        Theme = "Dark",
+        Width = 680,
+        Height = 560,
+        MinSize = Vector2.new(340, 320),
+        MaxSize = Vector2.new(980, 900),
+        SidebarWidth = 154,
+        ConfirmClose = false,
+        DisplayOrder = 100
     })
-    assert(window, "Rayfield Gen2 failed to create the main window")
+    assert(window, "Graphite UI library failed to create the main window")
     return window
 end
 
-local windowOk, createdWindow = pcall(createMainWindow)
-if not windowOk or not createdWindow then
-    warn("[GODS] Rayfield initialization failed:", createdWindow)
-    if Env.FightChickensMainCleanup == cleanupMain then
-        Env.FightChickensMainCleanup = nil
-    end
-    return
-end
-MainWindow = createdWindow
+MainWindow = createMainWindow()
 Env.FightChickensMainWindow = MainWindow
+MainWindow.gui.Destroying:Connect(function()
+    if not MainClosed then
+        cleanupMain()
+    end
+end)
 
 local MainTabs = {}
 local TabDefinitions = {
     {Key = "Equipment", Name = "Equipment"},
     {Key = "Quest", Name = "Auto Quest"},
-    {Key = "Upgrade", Name = "Auto Upgrade"},
+    {Key = "Upgrade", Name = "Auto Upgrade Skill Tree"},
     {Key = "Farming", Name = "Farming"},
     {Key = "Rewards", Name = "Rewards & Teleport"}
 }
 
 for _, definition in ipairs(TabDefinitions) do
-    local ok, tab = pcall(function()
-        return MainWindow:CreateTab({name = definition.Name})
-    end)
-    if ok and tab then
-        MainTabs[definition.Key] = tab
-    else
-        warn("[GODS] Tab creation failed:", definition.Name, tab)
-    end
+    local tab = MainWindow:CreateTab({Name = definition.Name})
+    MainTabs[definition.Key] = {
+        GraphiteTab = tab,
+        ActiveSection = nil,
+        DefaultSectionName = definition.Name
+    }
 end
 
 local function runFeatureSetup(name, callback)
-    local ok, err = xpcall(callback, debug.traceback)
-    if not ok then
-        warn("[GODS] " .. name .. " initialization failed:", err)
-    end
-    return ok
+    callback()
+    print("[GODS] " .. name .. " controls initialized.")
+    return true
 end
 
 local function setupEquipment()
@@ -1285,9 +1315,7 @@ local function setupUpgrade()
         State.Token = State.Token + 1
 
         if updateToggle and AutoUpgradeToggle then
-            pcall(function()
-                uiInvoke(function() return AutoUpgradeToggle:Set(false) end)
-            end)
+            AutoUpgradeToggle:Set(false)
         end
     end
 
@@ -2004,9 +2032,7 @@ local function setupFarming()
             State.farmStartedAt = 0
             setAutoSwing(false)
             if AutoFarmToggle then
-                pcall(function()
-                    uiInvoke(function() return AutoFarmToggle:Set(false) end)
-                end)
+                AutoFarmToggle:Set(false)
             end
         end
 
@@ -2579,7 +2605,7 @@ local function setupFarming()
             if not ok then
                 warn("[Farming] Area selection failed:", moved)
             elseif wasFarming and not moved and AutoFarmToggle then
-                pcall(function() AutoFarmToggle:Set(false) end)
+                AutoFarmToggle:Set(false)
             end
         end
     })
@@ -2680,7 +2706,7 @@ local function setupFarming()
                     pcall(setAutoSwing, false)
                 end)
                 if AutoFarmToggle then
-                    pcall(function() AutoFarmToggle:Set(false) end)
+                    AutoFarmToggle:Set(false)
                 end
                 notify("Auto Farm", message, 6)
             end
@@ -2703,7 +2729,7 @@ local function setupFarming()
             end)
             if not ok then warn("[Farming] Stop All Automation failed:", err) end
             if AutoFarmToggle then
-                pcall(function() AutoFarmToggle:Set(false) end)
+                AutoFarmToggle:Set(false)
             end
         end
     })
