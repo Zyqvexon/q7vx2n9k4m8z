@@ -1333,179 +1333,60 @@ local function setupAutoRebirth()
         return
     end
 
-    repeat task.wait() until game:IsLoaded()
-
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local Players = game:GetService("Players")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local LocalPlayer = Players.LocalPlayer
     local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 
-    local function waitFor(parent, name)
-        local result = parent:WaitForChild(name, 30)
-        if not result then
-            error("[Auto Rebirth] Missing game object: " .. name)
-        end
-        return result
-    end
+    local Remote = ReplicatedStorage
+        :WaitForChild("Packages")
+        :WaitForChild("Networker")
+        :WaitForChild("_remotes")
+        :WaitForChild("Rebirth")
+        :WaitForChild("RemoteFunction")
 
-    local MainHUD = waitFor(PlayerGui, "MainHUD")
-    local RightBar = waitFor(MainHUD, "RightBar")
-    local RebirthButton = waitFor(RightBar, "Rebirth")
-    local Notify = waitFor(RebirthButton, "Notify")
+    local PlayerData = require(
+        ReplicatedStorage:WaitForChild("Modules")
+            :WaitForChild("Player")
+            :WaitForChild("PlayerData")
+    ).client
 
-    local Packages = waitFor(ReplicatedStorage, "Packages")
-    local Networker = waitFor(Packages, "Networker")
-    local Remotes = waitFor(Networker, "_remotes")
-    local RebirthRemote = waitFor(Remotes, "Rebirth")
-    local RemoteFunction = waitFor(RebirthRemote, "RemoteFunction")
-    if not RemoteFunction:IsA("RemoteFunction") then
-        error("[Auto Rebirth] Rebirth remote is not a RemoteFunction.")
-    end
+    local Signals = require(
+        ReplicatedStorage:WaitForChild("Modules")
+            :WaitForChild("Signals")
+            :WaitForChild("ClientSignals")
+    )
 
-    local Modules = waitFor(ReplicatedStorage, "Modules")
-    local PlayerModules = waitFor(Modules, "Player")
-    local PlayerDataModule = require(waitFor(PlayerModules, "PlayerData"))
-    local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local Notify = PlayerGui
+        :WaitForChild("MainHUD")
+        :WaitForChild("RightBar")
+        :WaitForChild("Rebirth")
+        :WaitForChild("Notify")
 
-    for _ = 1, 100 do
-        if PlayerData and type(PlayerData.Rebirths) == "function" then
-            break
-        end
-        task.wait(0.1)
-        PlayerData = PlayerDataModule and PlayerDataModule.client
-    end
-
-    if not PlayerData or type(PlayerData.Rebirths) ~= "function" then
-        error("[Auto Rebirth] PlayerData.Rebirths is unavailable.")
-    end
-
-    local ClientSignals
-    pcall(function()
-        ClientSignals = require(waitFor(waitFor(Modules, "Signals"), "ClientSignals"))
-    end)
-
-    local State = {
-        Alive = true,
-        Enabled = false,
-        Busy = false,
-        Token = 0,
-        RetryAt = 0,
-        PollInterval = 0.25
-    }
+    local Running = true
+    local Enabled = false
+    local Busy = false
+    local LastCount = nil
 
     local function getRebirthCount()
         local ok, value = pcall(PlayerData.Rebirths)
-        if not ok then
-            return nil
-        end
-        return tonumber(value)
+        return ok and tonumber(value) or nil
     end
 
-    local function getReadyAmount()
+    local function getAvailableAmount()
         if not Notify.Visible then
             return 0
         end
 
-        local amount = tonumber(Notify.Text)
-        if not amount then
-            amount = tonumber(tostring(Notify.Text):match("%d+"))
-        end
-        if not amount or amount < 1 then
-            return 0
-        end
-
-        return math.floor(amount)
-    end
-
-    local function restoreAttribute(name, value)
-        pcall(function()
-            LocalPlayer:SetAttribute(name, value)
-        end)
-    end
-
-    local function runRebirth(amount)
-        local before = getRebirthCount()
-        if before == nil or LocalPlayer:GetAttribute("Rebirthing") == true then
-            State.RetryAt = os.clock() + 2
-            State.Busy = false
-            return
-        end
-
-        local previousRebirthing = LocalPlayer:GetAttribute("Rebirthing")
-        local previousCutsceneHold = LocalPlayer:GetAttribute("CutsceneHold")
-
-        local ok, accepted = pcall(function()
-            LocalPlayer:SetAttribute("Rebirthing", true)
-            LocalPlayer:SetAttribute("CutsceneHold", true)
-
-            if ClientSignals and ClientSignals.Rebirthing then
-                pcall(function()
-                    ClientSignals.Rebirthing:Fire()
-                end)
-            end
-
-            return RemoteFunction:InvokeServer("Rebirth", amount)
-        end)
-
-        task.wait(0.5)
-        restoreAttribute("Rebirthing", previousRebirthing)
-        restoreAttribute("CutsceneHold", previousCutsceneHold)
-
-        if not ok or not accepted then
-            State.RetryAt = os.clock() + 5
-            State.Busy = false
-            if not ok then
-                warn("[Auto Rebirth] Request failed:", accepted)
-            end
-            return
-        end
-
-        local deadline = os.clock() + 10
-        local confirmed = false
-
-        repeat
-            task.wait(0.2)
-            local current = getRebirthCount()
-            if current and current > before then
-                confirmed = true
-                break
-            end
-        until os.clock() >= deadline or not State.Alive
-
-        State.RetryAt = os.clock() + (confirmed and 2 or 8)
-        State.Busy = false
-
-        if not confirmed and State.Alive then
-            warn("[Auto Rebirth] Server accepted the request, but the rebirth count did not update. Pausing before retry.")
-        end
+        return math.max(0, math.floor(tonumber(Notify.Text) or 0))
     end
 
     local function start()
-        if State.Enabled then
-            return
-        end
-
-        State.Enabled = true
-        State.Token = State.Token + 1
-        local token = State.Token
-
-        task.spawn(function()
-            while State.Alive and State.Enabled and State.Token == token do
-                if not State.Busy and os.clock() >= State.RetryAt then
-                    local amount = getReadyAmount()
-                    if amount > 0 then
-                        State.Busy = true
-                        task.spawn(runRebirth, amount)
-                    end
-                end
-                task.wait(State.PollInterval)
-            end
-        end)
+        Enabled = true
     end
 
     local function stop()
-        State.Enabled = false
-        State.Token = State.Token + 1
+        Enabled = false
     end
 
     uiCreate(tab, "CreateSection", {
@@ -1514,26 +1395,76 @@ local function setupAutoRebirth()
 
     uiCreate(tab, "CreateToggle", {
         name = "Auto Rebirth",
-        description = "Uses the native ready amount and Rebirth remote.",
+        description = "Uses the game's ready amount and native Rebirth remote.",
         value = false,
         callback = function(value)
             if value == true then
                 start()
+                notifyWindow("Auto Rebirth enabled", "Waiting for the Rebirth notification.", 3)
             else
                 stop()
+                notifyWindow("Auto Rebirth stopped", "Automatic rebirth is disabled.", 3)
             end
         end
     })
 
     local function cleanupAutoRebirth()
-        State.Alive = false
-        stop()
+        Running = false
+        Enabled = false
+        Busy = false
         if Env.FightChickensAutoRebirthCleanup == cleanupAutoRebirth then
             Env.FightChickensAutoRebirthCleanup = nil
         end
     end
 
     Env.FightChickensAutoRebirthCleanup = cleanupAutoRebirth
+
+    task.spawn(function()
+        while Running do
+            if Enabled then
+                local amount = getAvailableAmount()
+                local rebirthCount = getRebirthCount()
+
+                if amount > 0 and rebirthCount ~= nil and not Busy then
+                    Busy = true
+                    LastCount = rebirthCount
+
+                    LocalPlayer:SetAttribute("Rebirthing", true)
+                    LocalPlayer:SetAttribute("CutsceneHold", true)
+
+                    pcall(function()
+                        Signals.Rebirthing:Fire()
+                    end)
+
+                    local success, result = pcall(function()
+                        return Remote:InvokeServer("Rebirth", amount)
+                    end)
+
+                    if success and result then
+                        local deadline = os.clock() + 10
+
+                        repeat
+                            task.wait(0.2)
+                            local current = getRebirthCount()
+
+                            if current and current > LastCount then
+                                break
+                            end
+                        until not Running or os.clock() >= deadline
+                    else
+                        task.wait(3)
+                    end
+
+                    LocalPlayer:SetAttribute("Rebirthing", nil)
+                    LocalPlayer:SetAttribute("CutsceneHold", nil)
+
+                    Busy = false
+                end
+            end
+
+            task.wait(0.5)
+        end
+    end)
 end
 
 local function setupFarming()
