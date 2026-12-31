@@ -1719,7 +1719,15 @@ local function setupFarming()
     local ClientSignals = requireSafe(Modules.Signals.ClientSignals)
     local ZoneConfig = requireSafe(Modules.Game.ZoneConfig)
     local AreaConfig = requireSafe(Modules.Game.AreaConfig)
-    local AreaUtil = requireSafe(Systems:WaitForChild("ZoneSystem"):WaitForChild("ZoneUtil"):WaitForChild("Areas"))
+    local ZoneSystem = Systems:WaitForChild("ZoneSystem")
+    local ZoneUtil = ZoneSystem:WaitForChild("ZoneUtil")
+    local AreaUtil = requireSafe(ZoneUtil:WaitForChild("Areas"))
+    local GateReach = requireSafe(ZoneUtil:WaitForChild("GateReach"))
+    local QuestUtil = requireSafe(Systems:WaitForChild("QuestSystem"):WaitForChild("QuestUtil"))
+    local PlayerStatsModule = requireSafe(Modules.Player.PlayerStats)
+    local PlayerStats = PlayerStatsModule and PlayerStatsModule.client
+    local HugeUtil = requireSafe(Modules.Util.Huge)
+    local GateHint = requireSafe(ZoneSystem:WaitForChild("ZoneController"):WaitForChild("Gates"):WaitForChild("Hint"))
     local Networker = requireSafe(Packages.Networker)
     local TeleportClient = requireSafe(Systems:WaitForChild("TeleportSystem"):WaitForChild("TeleportClient"))
 
@@ -1947,10 +1955,18 @@ local function setupFarming()
         activeAreaParts = nil,
         nextAreaCheck = 0,
         nextAreaReturn = 0,
-        nextSessionCheck = 0
+        nextSessionCheck = 0,
+        autoBreakWalls = false,
+        breakingWall = false,
+        wallTarget = nil,
+        wallStartedAt = 0,
+        nextWallCheck = 0,
+        nextWallProgressCheck = 0,
+        nextWallPositionCheck = 0
     }
 
     local cancelChickenTween
+    local travelToSelectedArea
 
     local function getUnlockedArea(zoneId)
         if AreaUtil and type(AreaUtil.Open) == "function" then
@@ -1993,7 +2009,7 @@ local function setupFarming()
     end
 
     local function resolveSelectedArea()
-        if State.selectedArea == "Highest Unlocked Area" then
+        if State.selectedArea == "Highest Unlocked Area" or State.autoBreakWalls then
             local zoneId = getUnlockedZone()
             local areaId = getHighestUnlockedFarmArea(zoneId)
             return zoneId, areaId, getAreaLabel(zoneId, areaId)
@@ -2114,6 +2130,226 @@ local function setupFarming()
         end
 
         return character, root, humanoid
+    end
+
+    local function parseDamageNumber(value)
+        if type(value) == "number" then
+            return value
+        end
+
+        if type(value) == "string" then
+            return tonumber(value)
+        end
+
+        if HugeUtil and type(HugeUtil.Parse) == "function" then
+            local ok, parsed = pcall(HugeUtil.Parse, value)
+            if ok and type(parsed) == "number" then
+                return parsed
+            end
+        end
+
+        return nil
+    end
+
+    local function meetsWallDamageRequirement(actualDamage, requiredDamage)
+        if actualDamage == nil or requiredDamage == nil then
+            return false
+        end
+
+        if type(actualDamage) ~= "number" then
+            local ok, result = pcall(function()
+                if type(actualDamage.IsGreaterOrEqual) == "function" then
+                    return actualDamage:IsGreaterOrEqual(requiredDamage)
+                end
+                return nil
+            end)
+            if ok and type(result) == "boolean" then
+                return result
+            end
+        end
+
+        local actualNumber = parseDamageNumber(actualDamage)
+        local requiredNumber = parseDamageNumber(requiredDamage)
+        return actualNumber ~= nil and requiredNumber ~= nil and actualNumber >= requiredNumber
+    end
+
+    local function getNextWallPlan()
+        if not AreaUtil or not GateReach or not QuestUtil or not PlayerStats or not GateHint then
+            return nil, false
+        end
+
+        local data = getPlayerData()
+        if not data then
+            return nil, false
+        end
+
+        local zoneId = getUnlockedZone()
+        local currentArea = getHighestUnlockedFarmArea(zoneId)
+        if not zoneId or not currentArea or LocalPlayer:GetAttribute("BossFight") ~= nil then
+            return nil, false
+        end
+
+        local ok, targetArea, gate = pcall(function()
+            return GateReach.Target(data, LocalPlayer, zoneId, currentArea)
+        end)
+        if not ok or not targetArea or not gate or not gate:IsA("BasePart") or not gate:IsDescendantOf(Workspace) then
+            return nil, false
+        end
+
+        local damageOk, actualDamage = pcall(QuestUtil.Damage, data, PlayerStats)
+        local requirementOk, requiredDamage = pcall(GateHint.RecommendedDamage, zoneId, targetArea)
+        if not damageOk or not requirementOk or actualDamage == nil or requiredDamage == nil then
+            return nil, false
+        end
+
+        return {
+            zoneId = zoneId,
+            currentArea = currentArea,
+            areaId = targetArea,
+            gate = gate,
+            actualDamage = actualDamage,
+            requiredDamage = requiredDamage
+        }, meetsWallDamageRequirement(actualDamage, requiredDamage)
+    end
+
+    local function teleportToWallCircle(gate)
+        if not GateReach or type(GateReach.Circle) ~= "function" or not gate or not gate:IsA("BasePart") then
+            return false
+        end
+
+        local _, root, humanoid = getCharacterRoot()
+        if not root or not humanoid then
+            return false
+        end
+
+        local ok, circlePosition, circleDirection = pcall(GateReach.Circle, gate)
+        if not ok or typeof(circlePosition) ~= "Vector3" or typeof(circleDirection) ~= "Vector3" then
+            return false
+        end
+
+        local outward = Vector3.new(circleDirection.X, 0, circleDirection.Z)
+        if outward.Magnitude < 0.01 then
+            return false
+        end
+        outward = outward.Unit
+
+        local standDistance = 10
+        local floorPosition = circlePosition + outward * standDistance
+        local rootHeight = humanoid.HipHeight + root.Size.Y * 0.5 + 0.15
+        local destination = floorPosition + Vector3.new(0, rootHeight, 0)
+        local lookAt = Vector3.new(gate.Position.X, destination.Y, gate.Position.Z)
+
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(destination, lookAt)
+
+        local insideOk, inside = pcall(GateReach.InCircle, gate, root.Position, 0)
+        if insideOk and inside then
+            return true
+        end
+
+        local closerPosition = circlePosition + outward * 4 + Vector3.new(0, rootHeight, 0)
+        root.CFrame = CFrame.lookAt(closerPosition, lookAt)
+        local retryOk, retryInside = pcall(GateReach.InCircle, gate, root.Position, 0)
+        return retryOk and retryInside == true
+    end
+
+    local function beginWallBreak(plan)
+        if not plan or not plan.gate or not teleportToWallCircle(plan.gate) then
+            return false
+        end
+
+        cancelChickenTween()
+        State.breakingWall = true
+        State.wallTarget = plan
+        State.wallStartedAt = os.clock()
+        State.nextWallProgressCheck = State.wallStartedAt + 0.5
+        State.nextWallPositionCheck = State.wallStartedAt + 1.25
+        State.lastChickenTarget = nil
+
+        notify(
+            "Breaking " .. getAreaLabel(plan.zoneId, plan.areaId),
+            "Your damage meets the game's recommended requirement. Staying in the gate circle and attacking.",
+            5
+        )
+        return true
+    end
+
+    local function finishWallBreak(success, now)
+        local plan = State.wallTarget
+        State.breakingWall = false
+        State.wallTarget = nil
+        State.wallStartedAt = 0
+        State.nextWallProgressCheck = 0
+        State.nextWallPositionCheck = 0
+        State.nextWallCheck = now + (success and 1.5 or 20)
+        State.lastChickenTarget = nil
+        cancelChickenTween()
+
+        if success and plan then
+            notify("Wall broken", "Unlocked " .. getAreaLabel(plan.zoneId, plan.areaId) .. ". Moving to your highest unlocked area.", 5)
+            travelToSelectedArea("wall")
+        elseif State.autoFarm then
+            notify("Wall attempt paused", "The wall did not unlock in time. Returning to the highest unlocked area before retrying.", 5)
+            travelToSelectedArea("wall-retry")
+        end
+    end
+
+    local function updateWallBreak(now)
+        local plan = State.wallTarget
+        if not plan then
+            State.breakingWall = false
+            return
+        end
+
+        if now >= State.nextWallProgressCheck then
+            State.nextWallProgressCheck = now + 0.5
+            local openedArea = getUnlockedArea(plan.zoneId)
+            if openedArea >= plan.areaId then
+                finishWallBreak(true, now)
+                return
+            end
+        end
+
+        if now - State.wallStartedAt >= 45 then
+            finishWallBreak(false, now)
+            return
+        end
+
+        if now >= State.nextWallPositionCheck then
+            State.nextWallPositionCheck = now + 1.25
+            local _, root = getCharacterRoot()
+            local inCircle = false
+            if root and plan.gate and plan.gate.Parent and GateReach and type(GateReach.InCircle) == "function" then
+                local ok, result = pcall(GateReach.InCircle, plan.gate, root.Position, 0)
+                inCircle = ok and result == true
+            end
+
+            if not inCircle and plan.gate and plan.gate.Parent then
+                teleportToWallCircle(plan.gate)
+            end
+        end
+    end
+
+    local function updateWallProgression(now)
+        if not State.autoFarm or not State.autoBreakWalls or State.traveling or not State.areaReady then
+            return
+        end
+
+        if State.breakingWall then
+            updateWallBreak(now)
+            return
+        end
+
+        if now < State.nextWallCheck then
+            return
+        end
+        State.nextWallCheck = now + 2.5
+
+        local plan, enoughDamage = getNextWallPlan()
+        if plan and enoughDamage then
+            beginWallBreak(plan)
+        end
     end
 
     local function getTaggedAreaParts(zoneId, areaId)
@@ -2317,6 +2553,10 @@ local function setupFarming()
         if State.autoFarm then
             State.autoFarm = false
             State.farmStartedAt = 0
+            State.breakingWall = false
+            State.wallTarget = nil
+            State.wallStartedAt = 0
+            State.nextWallProgressCheck = 0
             setAutoSwing(false)
             if AutoFarmToggle then
                 AutoFarmToggle:Set(false)
@@ -2326,7 +2566,7 @@ local function setupFarming()
         notify(title, message, 6)
     end
 
-    local function travelToSelectedArea(reason)
+    travelToSelectedArea = function(reason)
         State.travelToken = State.travelToken + 1
         local token = State.travelToken
         State.traveling = false
@@ -2855,6 +3095,10 @@ local function setupFarming()
         else
             State.autoFarm = false
             State.farmStartedAt = 0
+            State.breakingWall = false
+            State.wallTarget = nil
+            State.wallStartedAt = 0
+            State.nextWallProgressCheck = 0
             State.lastChickenTarget = nil
             cancelChickenTween()
             setAutoSwing(false)
@@ -2951,6 +3195,52 @@ local function setupFarming()
         end
     })
     uiCreate(FarmingTab, "CreateSection", {
+        name = "Wall Progression",
+    })
+    local AutoBreakWallsToggle
+    AutoBreakWallsToggle = uiCreate(FarmingTab, "CreateToggle", {
+        name = "Auto Break Walls",
+        description = "When your weapon damage meets the game's recommendation, teleport into the gate circle, attack until the wall opens, then move to the highest unlocked area. Requires Auto Farm.",
+        value = false,
+        callback = function(value)
+            local desired = value == true
+            if desired and (not GateReach or not QuestUtil or not PlayerStats or not GateHint or not AreaUtil) then
+                State.autoBreakWalls = false
+                notify("Auto Break Walls unavailable", "The game's gate or damage modules could not be loaded.", 5)
+                if AutoBreakWallsToggle then
+                    pcall(function() AutoBreakWallsToggle:Set(false) end)
+                end
+                return
+            end
+
+            State.autoBreakWalls = desired
+            State.nextWallCheck = 0
+
+            if not desired and State.breakingWall then
+                State.breakingWall = false
+                State.wallTarget = nil
+                State.wallStartedAt = 0
+                State.nextWallProgressCheck = 0
+                if State.autoFarm then
+                    travelToSelectedArea("wall-disabled")
+                end
+            elseif desired and State.autoFarm then
+                local ok, moved = runGameTask(function()
+                    return travelToSelectedArea("wall-enabled")
+                end)
+                if not ok or moved == false then
+                    State.autoBreakWalls = false
+                    if AutoBreakWallsToggle then
+                        pcall(function() AutoBreakWallsToggle:Set(false) end)
+                    end
+                    notify("Auto Break Walls", "Could not move to the highest unlocked area.", 5)
+                end
+            elseif desired then
+                notify("Auto Break Walls armed", "Turn on Auto Farm to begin checking the next gate.", 4)
+            end
+        end
+    })
+    uiCreate(FarmingTab, "CreateSection", {
         name = "Farming",
     })
     uiCreate(FarmingTab, "CreateToggle", {
@@ -2995,6 +3285,10 @@ local function setupFarming()
                 warn("[Farming] Auto Farm could not start:", message)
                 State.autoFarm = false
                 State.farmStartedAt = 0
+                State.breakingWall = false
+                State.wallTarget = nil
+                State.wallStartedAt = 0
+                State.nextWallProgressCheck = 0
                 State.travelToken = State.travelToken + 1
                 State.traveling = false
                 State.areaReady = false
@@ -3018,6 +3312,10 @@ local function setupFarming()
             local ok, err = runGameTask(function()
                 setAutoFarm(false)
                 State.returnToSelectedArea = false
+                State.breakingWall = false
+                State.wallTarget = nil
+                State.wallStartedAt = 0
+                State.nextWallProgressCheck = 0
                 State.travelToken = State.travelToken + 1
                 State.traveling = false
                 State.areaReady = false
@@ -3052,7 +3350,15 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling then
+        if State.autoFarm and State.autoBreakWalls and State.areaReady and not State.traveling then
+            local wallOk, wallError = pcall(updateWallProgression, now)
+            if not wallOk then
+                warn("[Fight Chickens] Wall progression update failed:", wallError)
+                State.nextWallCheck = now + 3
+            end
+        end
+
+        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall then
             local boundaryOk, boundaryError = pcall(keepPlayerInsideSelectedArea, now)
             if not boundaryOk then
                 warn("[Fight Chickens] Area boundary check failed:", boundaryError)
@@ -3060,7 +3366,7 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling
+        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall
             and now >= State.nextAreaReturn then
             local refreshOk, refreshError = pcall(forcePeriodicAreaReturn, now)
             if not refreshOk then
@@ -3070,7 +3376,7 @@ local function setupFarming()
         end
 
         if State.autoFarm and State.tweenToChickens and State.areaReady
-            and not State.traveling and now >= State.nextChickenCheck then
+            and not State.traveling and not State.breakingWall and now >= State.nextChickenCheck then
             local movementOk, movementError = pcall(updateChickenTween, now)
             if not movementOk then
                 cancelChickenTween()
@@ -3096,6 +3402,11 @@ local function setupFarming()
         State.areaReady = false
         State.activeAreaParts = nil
         State.traveling = false
+        State.breakingWall = false
+        State.wallTarget = nil
+        State.wallStartedAt = 0
+        State.nextWallProgressCheck = 0
+        State.nextWallCheck = os.clock() + 2
         State.nextChickenCheck = os.clock() + 2
 
         if State.returnToSelectedArea then
@@ -3110,6 +3421,11 @@ local function setupFarming()
     Env.FightChickensFarmCleanup = function()
         State.autoFarm = false
         State.autoSwing = false
+        State.autoBreakWalls = false
+        State.breakingWall = false
+        State.wallTarget = nil
+        State.wallStartedAt = 0
+        State.nextWallProgressCheck = 0
         State.returnToSelectedArea = false
         State.areaReady = false
         State.activeAreaParts = nil
