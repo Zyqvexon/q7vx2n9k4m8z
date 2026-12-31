@@ -1593,8 +1593,10 @@ local function setupFarming()
     local BossSystem = Systems:WaitForChild("BossSystem")
     local BossClientFolder = BossSystem:WaitForChild("BossClient")
     local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
-    local BossScreen = requireSafe(BossClientFolder:WaitForChild("Screen"))
-    local BossNetworker = createNetworker("Boss")
+    local BossRemoteEvent = Packages:WaitForChild("Networker")
+        :WaitForChild("_remotes")
+        :WaitForChild("Boss")
+        :WaitForChild("RemoteEvent")
 
     local function notify(title, content)
         logRuntimeNotice("Fight Chickens", title, content)
@@ -2140,25 +2142,13 @@ local function setupFarming()
             return plan.startToken == fightToken
         end
 
-        local button
-        if BossScreen and type(BossScreen.Element) == "function" then
-            local buttonOk, result = pcall(BossScreen.Element, "StartButton")
-            if buttonOk then
-                button = result
-            end
-        end
-
         local started, startError = false, nil
-        if button and button:IsA("GuiButton") and button.Visible and button.Active then
+        if BossRemoteEvent and BossRemoteEvent:IsA("RemoteEvent") then
             started, startError = pcall(function()
-                button:Activate()
-            end)
-        elseif BossNetworker and type(BossNetworker.fire) == "function" then
-            started, startError = pcall(function()
-                BossNetworker:fire("StartLobby")
+                BossRemoteEvent:FireServer("StartLobby")
             end)
         else
-            startError = "The native boss Start button and Boss networker are unavailable."
+            startError = "Packages.Networker._remotes.Boss.RemoteEvent is unavailable."
         end
 
         if started then
@@ -3770,6 +3760,9 @@ local function setupRewards()
         NextSpinAt = 0,
         NextIndexAt = 0,
         IndexPending = {},
+        PlaytimeRetryAt = {},
+        PlaytimeClaimedLocal = {},
+        PlaytimeStartedAt = nil,
         SelectedArea = nil,
         Generations = {}
     }
@@ -3790,7 +3783,7 @@ local function setupRewards()
     local AreaUtil
     local IndexVariants = {}
     local WheelNetworker
-    local PlaytimeNetworker
+    local PlaytimeRemoteFunction
     local IndexNetworker
     local IndexRemoteEvent
     local TeleportNetworker
@@ -3977,23 +3970,38 @@ local function setupRewards()
 
     local function getPlaytimeData()
         local daily = readValue(Data, "DailyRewards")
-        local claimed = readValue(daily, "Claimed")
-        if type(claimed) ~= "table" then
-            claimed = {}
+        local rawClaimed = readValue(daily, "Claimed")
+        local claimed = {}
+
+        if type(rawClaimed) == "table" then
+            for key, value in pairs(rawClaimed) do
+                local index = tonumber(key)
+                if index and value == true then
+                    claimed[math.floor(index)] = true
+                end
+            end
         end
+
+        for index in pairs(State.PlaytimeClaimedLocal) do
+            claimed[index] = true
+        end
+
+        local dailyStartedAt = tonumber(readValue(daily, "StartedAt"))
         local startTime = LocalPlayer:GetAttribute("PlaytimeStart")
         local elapsed = 0
         if type(startTime) == "number" and PlaytimeUtil and type(PlaytimeUtil.Played) == "function" then
             local ok, result = pcall(PlaytimeUtil.Played, startTime)
             if ok then
-                elapsed = tonumber(result) or 0
+                elapsed = math.max(0, tonumber(result) or 0)
             end
         end
-        return claimed, elapsed
+
+        return claimed, elapsed, dailyStartedAt
     end
 
     local function claimPlaytimeRewards()
-        if not State.Alive or State.PlaytimeBusy or not PlaytimeNetworker
+        if not State.Alive or not State.AutoPlaytime or State.PlaytimeBusy
+            or not PlaytimeRemoteFunction or not PlaytimeRemoteFunction:IsA("RemoteFunction")
             or type(PlaytimeConfig) ~= "table" or type(PlaytimeConfig.Rewards) ~= "table"
             or not PlaytimeUtil or type(PlaytimeUtil.Page) ~= "function"
             or type(PlaytimeUtil.PageOpen) ~= "function" then
@@ -4002,40 +4010,55 @@ local function setupRewards()
 
         State.PlaytimeBusy = true
         local ok, err = xpcall(function()
-            local claimed, elapsed = getPlaytimeData()
-            local newlyClaimed = 0
+            local claimed, elapsed, dailyStartedAt = getPlaytimeData()
+            if dailyStartedAt ~= nil and State.PlaytimeStartedAt ~= dailyStartedAt then
+                table.clear(State.PlaytimeRetryAt)
+                table.clear(State.PlaytimeClaimedLocal)
+                State.PlaytimeStartedAt = dailyStartedAt
+            end
 
+            local newlyClaimed = 0
             for index, reward in ipairs(PlaytimeConfig.Rewards) do
                 if not State.Alive or not State.AutoPlaytime then
                     break
                 end
-                if type(reward) ~= "table" or claimed[index] == true then
+
+                if type(reward) ~= "table" or claimed[index] == true
+                    or os.clock() < (State.PlaytimeRetryAt[index] or 0) then
                     continue
                 end
 
-                local requiredSeconds = (tonumber(reward.Minutes) or math.huge) * 60
-                if elapsed < requiredSeconds then
+                local minutes = tonumber(reward.Minutes)
+                if not minutes or elapsed < minutes * 60 then
                     continue
                 end
 
                 local pageOk, page = pcall(PlaytimeUtil.Page, index)
-                if not pageOk then
+                if not pageOk or page == nil then
+                    State.PlaytimeRetryAt[index] = os.clock() + 5
                     continue
                 end
+
                 local openOk, pageOpen = pcall(PlaytimeUtil.PageOpen, page, claimed)
                 if not openOk or pageOpen ~= true then
                     continue
                 end
 
                 local claimOk, result = pcall(function()
-                    return PlaytimeNetworker:fetch("Claim", index)
+                    return PlaytimeRemoteFunction:InvokeServer("Claim", index)
                 end)
+
                 if claimOk and result then
                     claimed[index] = true
+                    State.PlaytimeClaimedLocal[index] = true
+                    State.PlaytimeRetryAt[index] = os.clock() + 30
                     newlyClaimed = newlyClaimed + 1
-                    task.wait(0.2)
-                elseif not claimOk then
-                    warn("[Rewards] Playtime claim failed:", index, result)
+                    task.wait(0.25)
+                else
+                    State.PlaytimeRetryAt[index] = os.clock() + 5
+                    if not claimOk then
+                        warn("[Rewards] Playtime claim failed:", index, result)
+                    end
                 end
             end
 
@@ -4323,15 +4346,15 @@ local function setupRewards()
     local ZoneUtilFolder = findChild(ZoneSystem, "ZoneUtil")
     AreaUtil = safeRequire(findChild(ZoneUtilFolder, "Areas"))
 
-    local PlaytimeClient = safeRequire(findChild(PlaytimeSystem, "PlaytimeRewardClient"))
     local TeleportClient = safeRequire(findChild(TeleportSystem, "TeleportClient"))
 
     WheelNetworker = makeNetworker("SpinWheel")
-    PlaytimeNetworker = makeNetworker("PlaytimeReward", PlaytimeClient)
     IndexNetworker = makeNetworker("WeaponIndex")
     TeleportNetworker = makeNetworker("Teleport", TeleportClient)
 
     local RemoteRoot = Packages:WaitForChild("Networker"):WaitForChild("_remotes")
+    local PlaytimeRewardRemotes = RemoteRoot:FindFirstChild("PlaytimeReward") or RemoteRoot:WaitForChild("PlaytimeReward", 8)
+    PlaytimeRemoteFunction = PlaytimeRewardRemotes and (PlaytimeRewardRemotes:FindFirstChild("RemoteFunction") or PlaytimeRewardRemotes:WaitForChild("RemoteFunction", 8))
     local WeaponIndexRemote = RemoteRoot:FindFirstChild("WeaponIndex") or RemoteRoot:WaitForChild("WeaponIndex", 8)
     IndexRemoteEvent = WeaponIndexRemote and (WeaponIndexRemote:FindFirstChild("RemoteEvent") or WeaponIndexRemote:WaitForChild("RemoteEvent", 8))
 
@@ -4425,12 +4448,18 @@ local function setupRewards()
         State.AutoStyleWheel = false
         State.AutoPlaytime = false
         State.AutoIndex = false
+        table.clear(State.PlaytimeRetryAt)
+        table.clear(State.PlaytimeClaimedLocal)
         if Env.FightChickensRewardsCleanup == cleanup then
             Env.FightChickensRewardsCleanup = nil
         end
     end
 
     Env.FightChickensRewardsCleanup = cleanup
+
+    if not PlaytimeRemoteFunction then
+        warn("[Rewards] PlaytimeReward RemoteFunction is unavailable; Auto Claim Playtime Rewards cannot send claims.")
+    end
 
     if #IndexVariants == 0 then
         warn("[Rewards] Variant configuration is unavailable; Index auto-claim cannot scan variants.")
