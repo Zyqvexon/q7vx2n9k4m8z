@@ -6,7 +6,7 @@ local GuiService = game:GetService("GuiService")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
-local Library = { Version = "0.0.5", Windows = {} }
+local Library = { Version = "0.0.6", Windows = {} }
 local Util, Maid, Anim, Theme = {}, {}, {}, {}
 local Icons, Responsive, Input, Overlay = {}, {}, {}, {}
 local Base, Components, Window = {}, {}, {}
@@ -281,11 +281,11 @@ end
 Theme.Themes = {
 	Dark = palette({
 		Background = 14, Secondary = 20, Component = 26, Hover = 40, Border = 46,
-		Text = 244, SubText = 152, Accent = 255, AccentText = 12, Icon = 214, Disabled = 12,
+		Text = 244, SubText = 168, Accent = 255, AccentText = 12, Icon = 214, Disabled = 12,
 	}),
 	Light = palette({
 		Background = 242, Secondary = 236, Component = 255, Hover = 230, Border = 220,
-		Text = 17, SubText = 98, Accent = 17, AccentText = 255, Icon = 45, Disabled = 255,
+		Text = 17, SubText = 82, Accent = 17, AccentText = 255, Icon = 45, Disabled = 255,
 	}),
 }
 Theme.Name = "Dark"
@@ -375,6 +375,13 @@ local function merge(base, changes, where)
 			error(string.format("[Graphite] %s: '%s' must be a %s", where, key, typeof(default)), 3)
 		end
 		result[key] = value
+	end
+	local function luma(color)
+		return 0.299 * color.R + 0.587 * color.G + 0.114 * color.B
+	end
+	if changes.Accent and not changes.AccentText and math.abs(luma(result.Accent) - luma(result.AccentText)) < 0.4 then
+		local value = luma(result.Accent) > 0.5 and 12 or 255
+		result.AccentText = Color3.fromRGB(value, value, value)
 	end
 	return result
 end
@@ -646,6 +653,42 @@ function Responsive.metrics(mode, compact)
 	return m
 end
 
+local function hoverTint(button, rest)
+	local restyle = Theme.bind(button, { BackgroundColor3 = rest })
+	button.MouseEnter:Connect(function()
+		if not Responsive.touch() then
+			restyle({ BackgroundColor3 = "Hover" }, 0.12)
+		end
+	end)
+	button.MouseLeave:Connect(function()
+		restyle({ BackgroundColor3 = rest }, 0.15)
+	end)
+end
+
+local function hoverFade(button, blocked)
+	local restyle = Theme.bind(button, { BackgroundColor3 = "Hover" })
+	local function show(alpha, token)
+		restyle({ BackgroundColor3 = token or "Hover" })
+		Anim.play(button, { BackgroundTransparency = alpha }, 0.12)
+	end
+	button.MouseEnter:Connect(function()
+		if not Responsive.touch() and not (blocked and blocked()) then
+			show(0)
+		end
+	end)
+	button.MouseLeave:Connect(function()
+		show(1)
+	end)
+	button.MouseButton1Down:Connect(function()
+		if not (blocked and blocked()) then
+			show(0, "Border")
+		end
+	end)
+	button.MouseButton1Up:Connect(function()
+		show(Responsive.touch() and 1 or 0)
+	end)
+end
+
 Input.users = 0
 Input.binds = {}
 Input.overlays = {}
@@ -818,6 +861,7 @@ local function popIn(target)
 		Anim.play(scale, { Scale = 1 }, 0.25, Enum.EasingStyle.Back)
 		return scale
 	end
+	return nil
 end
 
 function Overlay.push(window, options)
@@ -945,7 +989,9 @@ function Overlay.menu(window, items, at)
 			Theme.bind(rule, { BackgroundColor3 = "Border" })
 		else
 			local button = Util.button(list, { Size = UDim2.new(1, 0, 0, m.Control), LayoutOrder = index })
-			Theme.bind(button, { BackgroundColor3 = "Hover" })
+			hoverFade(button, function()
+				return item.Disabled
+			end)
 			Theme.corner(button, 0.75)
 			Util.pad(button, 0, 8)
 			Util.list(button, 8, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
@@ -956,12 +1002,6 @@ function Overlay.menu(window, items, at)
 				order = 2, box = UDim2.new(1, item.Icon and -(m.Icon + 8) or 0, 0, 0), size = m.Small,
 				color = item.Disabled and "SubText" or "Text", wrap = false,
 			})
-			button.MouseEnter:Connect(function()
-				button.BackgroundTransparency = item.Disabled and 1 or 0
-			end)
-			button.MouseLeave:Connect(function()
-				button.BackgroundTransparency = 1
-			end)
 			button.Activated:Connect(function()
 				if not item.Disabled and not overlay.closed then
 					overlay.close()
@@ -980,7 +1020,19 @@ local function textButton(parent, window, label, solid, order, fn)
 		Size = UDim2.fromOffset(0, window.metrics.Control), AutomaticSize = Enum.AutomaticSize.X,
 		LayoutOrder = order, BackgroundTransparency = 0,
 	})
-	Theme.bind(button, { BackgroundColor3 = solid and "Accent" or "Component" })
+	if solid then
+		Theme.bind(button, { BackgroundColor3 = "Accent" })
+		button.MouseEnter:Connect(function()
+			if not Responsive.touch() then
+				Anim.play(button, { BackgroundTransparency = 0.12 }, 0.12)
+			end
+		end)
+		button.MouseLeave:Connect(function()
+			Anim.play(button, { BackgroundTransparency = 0 }, 0.12)
+		end)
+	else
+		hoverTint(button, "Component")
+	end
 	Theme.corner(button, 0.75)
 	Theme.stroke(button, solid and "Accent" or "Border")
 	Util.pad(button, 0, 14)
@@ -1010,7 +1062,10 @@ function Overlay.notify(window, config)
 	window:SetUnread(window.unread + 1)
 
 	local handle = {}
-	local wrap, card
+	local wrap, group
+	local function limit()
+		return math.clamp(math.floor(window:Screen().Y / 110), 1, 4)
+	end
 	function handle.Show()
 		if handle.closed or window.destroyed then
 			return
@@ -1018,9 +1073,14 @@ function Overlay.notify(window, config)
 		window.live = window.live + 1
 		window.noteOrder = window.noteOrder + 1
 		handle.shown = true
+		window:PlaceNotifications()
 		wrap = Util.frame(window.stack, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = window.noteOrder })
-		card = Util.frame(wrap, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 0 })
-		local pop = Util.create("UIScale", { Scale = 0.8, Parent = card })
+		group = Util.create("CanvasGroup", {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+			GroupTransparency = 1, Position = UDim2.fromOffset(40, 0), Parent = wrap,
+		})
+		Util.pad(group, 1, 1, 7, 1)
+		local card = Util.frame(group, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 0 })
 		Theme.bind(card, { BackgroundColor3 = "Component" })
 		Theme.corner(card)
 		Theme.stroke(card)
@@ -1066,7 +1126,7 @@ function Overlay.notify(window, config)
 			end
 			task.delay(duration, handle.Close)
 		end
-		Anim.play(pop, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
+		Anim.play(group, { GroupTransparency = 0, Position = UDim2.fromOffset(0, 0) }, 0.28)
 	end
 	function handle.Close()
 		if handle.closed then
@@ -1080,16 +1140,16 @@ function Overlay.notify(window, config)
 		wrap.Size = UDim2.new(1, 0, 0, wrap.AbsoluteSize.Y)
 		wrap.AutomaticSize = Enum.AutomaticSize.None
 		wrap.ClipsDescendants = true
-		Anim.play(card, { Position = UDim2.new(1, 40, 0, 0) }, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+		Anim.play(group, { GroupTransparency = 1, Position = UDim2.fromOffset(40, 0) }, 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
 		Anim.after(Anim.play(wrap, { Size = UDim2.new(1, 0, 0, 0) }, 0.24), function()
 			wrap:Destroy()
 		end)
-		while #window.queue > 0 and window.live < 4 do
+		while #window.queue > 0 and window.live < limit() do
 			table.remove(window.queue, 1).Show()
 		end
 	end
 
-	if window.live >= 4 then
+	if window.live >= limit() then
 		table.insert(window.queue, handle)
 	else
 		handle.Show()
@@ -1106,14 +1166,19 @@ function Overlay.toast(window, text, duration)
 		AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -10), ZIndex = 800, Parent = window.layer,
 	})
 	window.toast = toast
+	toast.TextWrapped = true
+	Util.create("UISizeConstraint", { MaxSize = Vector2.new(window:Screen().X - 24, math.huge), Parent = toast })
+	local lift = window.stack.AnchorPoint.X == 0.5 and window.stackLayout.AbsoluteContentSize.Y or 0
+	toast.Position = UDim2.new(0.5, 0, 1, -10 - lift)
 	Theme.bind(toast, { BackgroundColor3 = "Accent", TextColor3 = "AccentText", Font = "FontMedium" })
 	Theme.round(toast)
 	Util.pad(toast, 9, 18)
-	Anim.play(toast, { Position = UDim2.new(0.5, 0, 1, -28) }, 0.25)
+	Anim.play(toast, { Position = UDim2.new(0.5, 0, 1, -24 - lift) }, 0.25)
 	task.delay(duration or 2.2, function()
-		if window.toast == toast then
-			window.toast = nil
+		if window.toast ~= toast then
+			return
 		end
+		window.toast = nil
 		Anim.after(Anim.play(toast, { Position = UDim2.new(0.5, 0, 1, 60) }, 0.2), function()
 			toast:Destroy()
 		end)
@@ -1213,10 +1278,13 @@ function Overlay.palette(window)
 	local entries, shown, rows, selected = window:Entries(), {}, {}, 1
 	local height = math.floor(math.min(220, screen.Y * 0.5))
 	local overlay, list
-	local function highlight()
+	local function paintRows()
 		for index, row in ipairs(rows) do
 			row.paint(index == selected and not Responsive.touch())
 		end
+	end
+	local function highlight()
+		paintRows()
 		local top = (selected - 1) * (m.Row + 2)
 		local lowest = math.min(top, math.max(0, top + m.Row - height))
 		list.CanvasPosition = Vector2.new(0, math.clamp(list.CanvasPosition.Y, lowest, top))
@@ -1284,8 +1352,8 @@ function Overlay.palette(window)
 				Util.pad(button, 0, 10)
 				Util.list(button, 10, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 				local icon = Icons.make(button, entry.icon or "arrow-right", m.Icon, "Icon", 1)
-				local name, restyleName = Util.text(button, entry.name, { order = 2, box = UDim2.new(0.6, -(m.Icon + 10), 0, 0), wrap = false, weight = "FontMedium" })
-				local path, restylePath = Util.text(button, entry.path or "", {
+				local _, restyleName = Util.text(button, entry.name, { order = 2, box = UDim2.new(0.6, -(m.Icon + 10), 0, 0), wrap = false, weight = "FontMedium" })
+				local _, restylePath = Util.text(button, entry.path or "", {
 					order = 3, box = UDim2.new(0.4, -10, 0, 0), wrap = false, color = "SubText",
 					size = m.Small, align = Enum.TextXAlignment.Right,
 				})
@@ -1299,6 +1367,13 @@ function Overlay.palette(window)
 						icon:SetToken(active and "AccentText" or "Icon")
 					end,
 				})
+				local position = #shown
+				button.MouseEnter:Connect(function()
+					if not Responsive.touch() then
+						selected = position
+						paintRows()
+					end
+				end)
 				button.Activated:Connect(function()
 					run(entry)
 				end)
@@ -1487,6 +1562,11 @@ function Base.new(container, kind, config, opts)
 			head.MouseButton1Up:Connect(function()
 				self.paintHead(Responsive.touch() and "rest" or "hover")
 			end)
+			head.InputEnded:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.Touch then
+					self.paintHead("rest")
+				end
+			end)
 		end
 
 		if config.ContextMenu then
@@ -1595,6 +1675,9 @@ function Base:SetDescription(text)
 	self.Description = tostring(text)
 	if not self.desc and self.column then
 		self.desc, self.restyleDesc = Util.text(self.column, "", { color = self.descColor or "SubText", order = 2, size = self.Window.metrics.Small })
+		if self.descColor then
+			self.desc.TextTransparency = 0.25
+		end
 		self.Window:Watch(self.desc, function(metrics)
 			self.desc.TextSize = metrics.Small
 		end)
@@ -1647,6 +1730,7 @@ function Components:CreateButton(config)
 		item.restyleTitle({ TextColor3 = "AccentText" })
 		if item.desc then
 			item.restyleDesc({ TextColor3 = "AccentText" })
+			item.desc.TextTransparency = 0.25
 		end
 		if item.icon then
 			item.icon:SetToken("AccentText")
@@ -1877,11 +1961,19 @@ function Components:CreateSlider(config)
 	function item:Get()
 		return self.Value
 	end
+	local held = false
 	Input.dragArea(hit, function()
 		return not item.disabled
 	end, function(position)
+		if not held then
+			held = true
+			Anim.play(knob, { Size = UDim2.fromOffset(knobSize + 4, knobSize + 4) }, 0.1)
+		end
 		local alpha = math.clamp((position.X - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
 		item:Set(low + alpha * (high - low))
+	end, function()
+		held = false
+		Anim.play(knob, { Size = UDim2.fromOffset(knobSize, knobSize) }, 0.15)
 	end)
 	paint()
 	return item
@@ -1890,7 +1982,7 @@ end
 local function miniButton(parent, window, iconName, order, fn)
 	local size = window.metrics.Control
 	local button = Util.button(parent, { Size = UDim2.fromOffset(size, size), LayoutOrder = order, BackgroundTransparency = 0 })
-	Theme.bind(button, { BackgroundColor3 = "Secondary" })
+	hoverTint(button, "Secondary")
 	Theme.corner(button, 0.75)
 	Theme.stroke(button)
 	button.SelectionImageObject = window.focusRing
@@ -2069,7 +2161,7 @@ function Components:CreateDropdown(config)
 	local body = item:Body()
 
 	local header = Util.button(body, { Size = UDim2.new(1, 0, 0, m.Control), BackgroundTransparency = 0, LayoutOrder = 1 })
-	Theme.bind(header, { BackgroundColor3 = "Secondary" })
+	hoverTint(header, "Secondary")
 	Theme.corner(header, 0.75)
 	Theme.stroke(header)
 	header.SelectionImageObject = window.focusRing
@@ -2149,7 +2241,11 @@ function Components:CreateDropdown(config)
 					selected = item.Value == option
 				end
 				local row = Util.button(list, { Size = UDim2.new(1, -6, 0, m.Control), LayoutOrder = count, BackgroundTransparency = selected and 0 or 1 })
-				Theme.bind(row, { BackgroundColor3 = "Accent" })
+				if selected then
+					Theme.bind(row, { BackgroundColor3 = "Accent" })
+				else
+					hoverFade(row)
+				end
 				Theme.corner(row, 0.75)
 				Util.pad(row, 0, 10)
 				row.SelectionImageObject = window.focusRing
@@ -2325,7 +2421,7 @@ function Components:CreateKeybind(config)
 		error("[Graphite] CreateKeybind: Mode must be Press, Toggle or Hold", 2)
 	end
 	local chip = Util.button(item.control, { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 0 })
-	Theme.bind(chip, { BackgroundColor3 = "Secondary" })
+	hoverTint(chip, "Secondary")
 	Theme.corner(chip, 0.75)
 	local _, restyleStroke = Theme.stroke(chip)
 	chip.SelectionImageObject = window.focusRing
@@ -3068,7 +3164,7 @@ end
 function Components:CreateInfoCard(config)
 	local item = Base.new(self, "InfoCard", config, { spec = { Caption = "string" } })
 	local body = item:Body()
-	local value = Util.text(body, "", { weight = "FontBold", size = 28, order = 1 })
+	local value = Util.text(body, "", { weight = "FontBold", size = 24, order = 1 })
 	local caption = Util.text(body, "", { color = "SubText", size = 13, order = 2 })
 	function item:Set(newValue, newCaption)
 		self.Value = newValue
@@ -3233,7 +3329,7 @@ function Components:CreateNavigationMenu(config)
 		self.Items = entries
 		for index, entry in ipairs(entries) do
 			local row = Util.button(body, { Size = UDim2.new(1, 0, 0, m.Control + 4), LayoutOrder = index, BackgroundTransparency = 0 })
-			Theme.bind(row, { BackgroundColor3 = "Secondary" })
+			hoverTint(row, "Secondary")
 			Theme.corner(row, 0.75)
 			Util.pad(row, 0, 10)
 			row.SelectionImageObject = window.focusRing
@@ -3307,16 +3403,12 @@ function Components:CreateDataTable(config)
 		for slot = (page - 1) * pageSize + 1, math.min(page * pageSize, #order) do
 			local index = order[slot]
 			local row = Util.button(rowsHolder, { Size = UDim2.new(1, 0, 0, m.Control), LayoutOrder = slot })
-			Theme.bind(row, { BackgroundColor3 = "Hover" })
+			hoverFade(row, function()
+				return item.disabled
+			end)
 			Theme.corner(row, 0.5)
 			Util.list(row, 0, true)
 			cells(row, data[index], "Font", "Text")
-			row.MouseEnter:Connect(function()
-				row.BackgroundTransparency = 0
-			end)
-			row.MouseLeave:Connect(function()
-				row.BackgroundTransparency = 1
-			end)
 			row.Activated:Connect(function()
 				if not item.disabled then
 					item:Fire(data[index], index)
@@ -3325,7 +3417,7 @@ function Components:CreateDataTable(config)
 			table.insert(drawn, row)
 		end
 		if #order == 0 then
-			table.insert(drawn, Util.text(rowsHolder, "No rows to show", { color = "SubText", align = Enum.TextXAlignment.Center }))
+			table.insert(drawn, (Util.text(rowsHolder, "No rows to show", { color = "SubText", align = Enum.TextXAlignment.Center })))
 		end
 		status.Text = string.format("Page %d of %d, %d rows", page, pages, #order)
 		for index, heading in ipairs(headings) do
@@ -3361,6 +3453,8 @@ function Components:CreateDataTable(config)
 			box = UDim2.fromScale(1, 1), auto = Enum.AutomaticSize.None, wrap = false, weight = "FontBold", size = m.Small,
 		})
 		Util.pad(headings[index], 0, 8)
+		hoverFade(button)
+		Theme.corner(button, 0.75)
 		button.Activated:Connect(function()
 			item:Sort(index, sortColumn == index and not descending)
 		end)
@@ -3573,7 +3667,7 @@ function Components:CreateIconGallery(config)
 		tiles = {}
 		for index, name in ipairs(Icons.Search(box.Text)) do
 			local tile = Util.button(grid, { LayoutOrder = index, BackgroundTransparency = 0 })
-			Theme.bind(tile, { BackgroundColor3 = "Secondary" })
+			hoverTint(tile, "Secondary")
 			Theme.corner(tile, 0.75)
 			local icon = Icons.make(tile, name, 22, "Icon")
 			icon.Frame.AnchorPoint = Vector2.new(0.5, 0)
@@ -3766,12 +3860,25 @@ local function addSub(tab, config, page)
 	Util.pad(button, 0, 12)
 	Util.list(button, 6, true, { VerticalAlignment = Enum.VerticalAlignment.Center })
 	local icon = sub.Icon and Icons.make(button, sub.Icon, 14, "SubText", 1)
-	local label, restyleLabel = Util.text(button, sub.Name, {
+	local _, restyleLabel = Util.text(button, sub.Name, {
 		order = 2, auto = Enum.AutomaticSize.X, box = UDim2.fromScale(0, 1), wrap = false, color = "SubText", weight = "FontMedium", size = m.Small,
 	})
+	button.MouseEnter:Connect(function()
+		if not sub.selected and not Responsive.touch() then
+			Anim.play(button, { BackgroundTransparency = 0 }, 0.1)
+		end
+	end)
+	button.MouseLeave:Connect(function()
+		sub.paint(sub.selected)
+	end)
 	sub.paint = function(active)
-		Anim.play(button, { BackgroundTransparency = active and 0 or 1 }, 0.18)
-		restyle({ BackgroundColor3 = "Accent" })
+		sub.selected = active
+		restyle({ BackgroundColor3 = active and "Accent" or "Hover" })
+		if active then
+			Anim.set(button, { BackgroundTransparency = 0 })
+		else
+			Anim.play(button, { BackgroundTransparency = 1 }, 0.15)
+		end
 		restyleLabel({ TextColor3 = active and "AccentText" or "SubText" })
 		if icon then
 			icon:SetToken(active and "AccentText" or "SubText")
@@ -3839,10 +3946,19 @@ function Window:CreateTab(config)
 		order = 2, box = UDim2.new(1, -(m.Icon + 10), 0, 0), wrap = false, weight = "FontMedium", size = m.Text,
 	})
 
+	local scale = Util.create("UIScale", { Parent = button })
 	tab.paint = function(active)
+		if active and not tab.selected and Anim.on() then
+			scale.Scale = 0.96
+			Anim.play(scale, { Scale = 1 }, 0.25, Enum.EasingStyle.Back)
+		end
 		tab.selected = active
-		Anim.play(button, { BackgroundTransparency = active and 0 or 1 }, 0.18)
-		restyle({ BackgroundColor3 = "Accent" })
+		restyle({ BackgroundColor3 = active and "Accent" or "Hover" })
+		if active then
+			Anim.set(button, { BackgroundTransparency = 0 })
+		else
+			Anim.play(button, { BackgroundTransparency = 1 }, 0.15)
+		end
 		restyleLabel({ TextColor3 = active and "AccentText" or "Text" })
 		icon:SetToken(active and "AccentText" or "Icon")
 	end
@@ -3855,7 +3971,7 @@ function Window:CreateTab(config)
 	button.MouseEnter:Connect(function()
 		if not tab.selected and not Responsive.touch() then
 			restyle({ BackgroundColor3 = "Hover" })
-			button.BackgroundTransparency = 0
+			Anim.play(button, { BackgroundTransparency = 0 }, 0.1)
 		end
 	end)
 	button.MouseLeave:Connect(function()
@@ -3865,7 +3981,7 @@ function Window:CreateTab(config)
 		tab:Select()
 	end)
 	Overlay.tooltip(self, button, tab.Name, function()
-		return not label.Visible
+		return not label.Visible or not label.TextFits
 	end)
 	tab.page = createPage(self, tab.Name)
 	tab.subBar = Util.scroller(self.subHolder, {
@@ -4040,18 +4156,10 @@ end
 local function iconButton(window, parent, iconName, order, tip, fn)
 	local size = window.metrics.Control
 	local button = Util.button(parent, { Size = UDim2.fromOffset(size, size), LayoutOrder = order })
-	Theme.bind(button, { BackgroundColor3 = "Hover" })
+	hoverFade(button)
 	Theme.corner(button, 0.75)
 	button.SelectionImageObject = window.focusRing
 	local glyph = centered(Icons.make(button, iconName, window.metrics.Icon, "Icon"))
-	button.MouseEnter:Connect(function()
-		if not Responsive.touch() then
-			button.BackgroundTransparency = 0
-		end
-	end)
-	button.MouseLeave:Connect(function()
-		button.BackgroundTransparency = 1
-	end)
 	button.Activated:Connect(fn)
 	Overlay.tooltip(window, button, tip)
 	window:Watch(button, function(metrics)
@@ -4136,7 +4244,6 @@ function Window.new(config)
 	self.height = self.height or math.clamp(math.floor(view.Y * 0.6), 420, 540)
 	self.metrics = Responsive.metrics(Responsive.mode(self:Screen(), Responsive.touch()), self.compact)
 	self.appliedCompact = self.compact
-	local m = self.metrics
 
 	local ring = Util.create("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) })
 	Theme.corner(ring)
@@ -4148,7 +4255,7 @@ function Window.new(config)
 	self.stack = Util.frame(self.layer, {
 		Name = "Notifications", AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -12, 1, -12), ZIndex = 700,
 	})
-	self.stackLayout = Util.list(self.stack, 8, false, { VerticalAlignment = Enum.VerticalAlignment.Bottom })
+	self.stackLayout = Util.list(self.stack, 0, false, { VerticalAlignment = Enum.VerticalAlignment.Bottom })
 
 	local main = Util.frame(gui, { Name = "Window", BackgroundTransparency = 0, ClipsDescendants = true, Active = true, ZIndex = 1 })
 	self.main = main
@@ -4173,6 +4280,7 @@ function Window.new(config)
 	end)
 
 	if config.Position then
+		self.moved = true
 		local screen = self:Screen()
 		self.position = Vector2.new(
 			config.Position.X.Scale * screen.X + config.Position.X.Offset,
@@ -4253,6 +4361,7 @@ function Window:BuildTitleBar(config)
 		local origin = Vector2.new(self.main.Position.X.Offset, self.main.Position.Y.Offset)
 		Input.beginDrag(input, function(position)
 			local delta = position - start
+			self.moved = true
 			self.position = self:Clamp(origin + Vector2.new(delta.X, delta.Y), self.size)
 			Anim.set(self.main, { Position = UDim2.fromOffset(self.position.X, self.position.Y) })
 		end)
@@ -4310,7 +4419,7 @@ function Window:BuildBody()
 	self.searchField = field
 	Theme.bind(field, { BackgroundColor3 = "Secondary" })
 	Theme.corner(field, 0.75)
-	Theme.stroke(field)
+	local _, restyleEdge = Theme.stroke(field)
 	local icon = Icons.make(field, "search", 14, "SubText")
 	icon.Frame.AnchorPoint = Vector2.new(0, 0.5)
 	icon.Frame.Position = UDim2.new(0, 8, 0.5, 0)
@@ -4321,6 +4430,12 @@ function Window:BuildBody()
 	})
 	Theme.bind(box, { TextColor3 = "Text", PlaceholderColor3 = "SubText", Font = "Font" })
 	self.searchBox = box
+	box.Focused:Connect(function()
+		restyleEdge({ Color = "Accent" }, 0.12)
+	end)
+	box.FocusLost:Connect(function()
+		restyleEdge({ Color = "Border" }, 0.12)
+	end)
 	box:GetPropertyChangedSignal("Text"):Connect(function()
 		if box.Text ~= "" or self.query ~= "" then
 			self:Filter(box.Text)
@@ -4343,7 +4458,7 @@ function Window:BuildBody()
 		local start = input.Position
 		local origin = Vector2.new(self.main.Position.X.Offset, self.main.Position.Y.Offset)
 		local width, height = self.size.X, self.size.Y
-		self.position = origin
+		self.position, self.moved = origin, true
 		Input.beginDrag(input, function(position)
 			local delta = position - start
 			local screen = self:Screen()
@@ -4473,6 +4588,7 @@ function Window:Geometry()
 		width = math.min(math.clamp(self.width, self.minSize.X, self.maxSize.X), roomX)
 		height = math.min(math.clamp(self.height, self.minSize.Y, self.maxSize.Y), roomY)
 	end
+	local full = math.floor(height)
 	if self.minimized then
 		height = self.metrics.Title
 		if mode == "Phone" then
@@ -4486,9 +4602,20 @@ function Window:Geometry()
 	elseif self.maximized then
 		position = Vector2.new(margin, margin)
 	else
-		position = Vector2.new(math.floor((screen.X - size.X) / 2), math.floor((screen.Y - size.Y) / 2))
+		position = Vector2.new(math.floor((screen.X - size.X) / 2), math.floor((screen.Y - (self.minimized and full or size.Y)) / 2))
 	end
 	return position, size
+end
+
+function Window:PlaceNotifications()
+	local screen, touch = self:Screen(), self.metrics.Touch
+	local width = math.min(touch and 240 or 290, screen.X - 16)
+	local beside = screen.X - self.main.Position.X.Offset - self.size.X >= width + 10
+	local top, middle = touch and beside, touch and not beside
+	self.stack.Size = UDim2.new(0, width, 1, -12)
+	self.stack.AnchorPoint = Vector2.new(middle and 0.5 or 1, top and 0 or 1)
+	self.stack.Position = UDim2.new(middle and 0.5 or 1, middle and 0 or -8, top and 0 or 1, top and 8 or -4)
+	self.stackLayout.VerticalAlignment = top and Enum.VerticalAlignment.Top or Enum.VerticalAlignment.Bottom
 end
 
 function Window:Apply(animate)
@@ -4507,12 +4634,10 @@ function Window:Apply(animate)
 	self:LayoutSidebar()
 	self:LayoutTitle()
 	self.titleRule.Visible = not self.minimized
-	local screen = self:Screen()
-	local touch = self.metrics.Touch
-	self.stack.Size = UDim2.new(0, math.min(touch and 240 or 290, screen.X - 24), 1, -24)
-	self.stack.AnchorPoint = Vector2.new(touch and 0.5 or 1, touch and 0 or 1)
-	self.stack.Position = UDim2.new(touch and 0.5 or 1, touch and 0 or -12, touch and 0 or 1, touch and 4 or -12)
-	self.stackLayout.VerticalAlignment = touch and Enum.VerticalAlignment.Top or Enum.VerticalAlignment.Bottom
+	self:PlaceNotifications()
+	if self.minimized and not animate then
+		self.body.Visible = false
+	end
 	self.grip.Visible = self.resizable and self.metrics.Mode ~= "Phone" and not self.minimized and not self.maximized
 	return tween
 end
@@ -4605,15 +4730,20 @@ function Window:SetMinimized(minimized)
 		return
 	end
 
-	self.position = Vector2.new(self.main.Position.X.Offset, self.main.Position.Y.Offset)
+	if self.moved then
+		self.position = Vector2.new(self.main.Position.X.Offset, self.main.Position.Y.Offset)
+	end
 	self.minimized = minimized
 	if not minimized then
 		self.body.Visible = true
 	end
-	Anim.after(self:Apply(true), function()
-		if self.minimized then
-			self.body.Visible = false
-		end
+	local tween = self:Apply(true)
+	if not minimized then
+		self.titleRule.Visible = false
+	end
+	Anim.after(tween, function()
+		self.body.Visible = not self.minimized
+		self.titleRule.Visible = not self.minimized
 	end)
 end
 
@@ -4816,7 +4946,7 @@ function Window:CreateFloatingMenu(config)
 			Size = UDim2.fromOffset(0, 36), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = index,
 			BackgroundTransparency = 0, Visible = false,
 		})
-		Theme.bind(pill, { BackgroundColor3 = "Component" })
+		hoverTint(pill, "Component")
 		Theme.round(pill)
 		Theme.stroke(pill)
 		Util.pad(pill, 0, 14)
