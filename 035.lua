@@ -303,12 +303,12 @@ end)
 
 local MainTabs = {}
 local TabDefinitions = {
-    {Key = "Equipment", Name = "Equipment", Description = "Equip your strongest melee and traits, then manage selected potions."},
-    {Key = "Quest", Name = "Auto Quest", Description = "Automatically collect rewards from completed quests."},
-    {Key = "Upgrade", Name = "Auto Upgrade Skill Tree", Description = "Purchase eligible Main, Player, and Golden Egg skill-tree upgrades."},
-    {Key = "Farming", Name = "Farming", Description = "Automate chicken farming, combat, movement, and farm-area control."},
-    {Key = "Rewards", Name = "Rewards", Description = "Automate wheel spins and claim available playtime and index rewards."},
-    {Key = "Teleport", Name = "Teleport", Description = "Choose an unlocked world and request teleportation."}
+    {Key = "Equipment", Name = "Equipment", Description = "Manage melee, traits, and potions."},
+    {Key = "Quest", Name = "Auto Quest", Description = "Claim completed quest rewards automatically."},
+    {Key = "Upgrade", Name = "Upgrades", Description = "Buy eligible skill upgrades with Coins, Skill Points, and Golden Eggs."},
+    {Key = "Farming", Name = "Farming", Description = "Automate chicken farming and combat."},
+    {Key = "Rewards", Name = "Rewards", Description = "Spin wheels and collect available rewards."},
+    {Key = "Teleport", Name = "Teleport", Description = "Travel to unlocked worlds."}
 }
 
 for _, definition in ipairs(TabDefinitions) do
@@ -1372,7 +1372,7 @@ local function setupUpgrade()
 
     uiCreate(Tab, "CreateSlider", {
         name = "Upgrade Interval",
-        description = "Sets the delay between eligible skill-tree purchase attempts, in seconds.",
+        description = "Set the pause between purchases.",
         increment = 0.1,
         range = {MIN_INTERVAL, MAX_INTERVAL},
         value = State.Interval,
@@ -1384,7 +1384,7 @@ local function setupUpgrade()
 
     uiCreate(Tab, "CreateToggle", {
         name = "Auto Upgrade Skill Tree",
-        description = "Buys eligible Main, Player, and Golden Egg upgrades after checking unlocks, requirements, level limits, and currency.",
+        description = "Automatically buys upgrades you can afford after checking their requirements.",
         value = false,
         callback = function(value)
             if value then
