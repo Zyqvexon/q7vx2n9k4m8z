@@ -936,6 +936,8 @@ local function setupQuest()
     end
 
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Players = game:GetService("Players")
+    local LocalPlayer = Players.LocalPlayer
     local State = {
         Alive = true,
         Enabled = false,
@@ -945,31 +947,221 @@ local function setupQuest()
         NextAttemptAt = 0,
         FailureCount = 0,
         LastError = nil,
-        Remote = nil
+        QuestClient = nil,
+        QuestUtil = nil,
+        PlayerData = nil,
+        PlayerStats = nil,
+        CurrencyClient = nil,
+        ClaimedWeaponKeys = {},
+        WeaponRetryAt = {},
+        UnavailableWarned = false
     }
 
     local function notify(title, content)
         logRuntimeNotice("Auto Quest", title, content)
     end
 
-    local function getQuestRemote()
-        if State.Remote and State.Remote.Parent then
-            return State.Remote
+    local function requireModule(parent, name)
+        local module = parent and parent:FindFirstChild(name)
+        if not module or not module:IsA("ModuleScript") then
+            return nil
+        end
+        local ok, result = pcall(require, module)
+        return ok and result or nil
+    end
+
+    local function loadQuestApis()
+        if State.QuestClient and State.QuestUtil and State.PlayerData
+            and State.PlayerStats and State.CurrencyClient then
+            return true
         end
 
-        local packages = ReplicatedStorage:FindFirstChild("Packages")
-        local networker = packages and packages:FindFirstChild("Networker")
-        local remotes = networker and networker:FindFirstChild("_remotes")
-        local quest = remotes and remotes:FindFirstChild("Quest")
-        local remote = quest and quest:FindFirstChild("RemoteFunction")
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local systems = ReplicatedStorage:FindFirstChild("Systems")
+        local playerModules = modules and modules:FindFirstChild("Player")
+        local currencySystem = systems and systems:FindFirstChild("CurrencySystem")
+        local questSystem = systems and systems:FindFirstChild("QuestSystem")
 
-        if remote and remote:IsA("RemoteFunction") then
-            State.Remote = remote
-            return remote
+        local playerDataModule = requireModule(playerModules, "PlayerData")
+        local playerStatsModule = requireModule(playerModules, "PlayerStats")
+        local currencyClient = requireModule(currencySystem, "CurrencyClient")
+        local questUtil = requireModule(questSystem, "QuestUtil")
+        local questClient = requireModule(questSystem, "QuestClient")
+
+        local playerData = playerDataModule and playerDataModule.client
+        local playerStats = playerStatsModule and playerStatsModule.client
+
+        if type(questClient) ~= "table"
+            or type(questClient.ClaimAll) ~= "function"
+            or type(questClient.Claim) ~= "function"
+            or type(questUtil) ~= "table"
+            or type(questUtil.IsDone) ~= "function"
+            or type(questUtil.GivesWeapon) ~= "function"
+            or type(playerData) ~= "table"
+            or type(playerStats) ~= "table"
+            or type(currencyClient) ~= "table"
+            or type(currencyClient.Get) ~= "function" then
+            return false
         end
 
-        State.Remote = nil
-        return nil
+        State.QuestClient = questClient
+        State.QuestUtil = questUtil
+        State.PlayerData = playerData
+        State.PlayerStats = playerStats
+        State.CurrencyClient = currencyClient
+        State.UnavailableWarned = false
+        return true
+    end
+
+    local function readAccessor(container, key)
+        if not container then
+            return nil
+        end
+        local ok, value = pcall(function()
+            return container[key]
+        end)
+        if not ok or value == nil then
+            return nil
+        end
+        if type(value) == "function" then
+            local callOk, result = pcall(value)
+            return callOk and result or nil
+        end
+        return value
+    end
+
+    local function buildWeaponClaimables()
+        local questUtil = State.QuestUtil
+        local playerData = State.PlayerData
+        local playerStats = State.PlayerStats
+        local currencyClient = State.CurrencyClient
+        local coinOk, coins = pcall(currencyClient.Get, "Coins")
+        if not coinOk or coins == nil then
+            error("Quest currency data is not ready")
+        end
+
+        local candidates = {}
+        local currentKeys = {}
+
+        local function addCandidate(slot, quest, count, identityPrefix)
+            if type(quest) ~= "table" or type(quest.Rewards) ~= "table" then
+                return
+            end
+
+            local weaponOk, givesWeapon = pcall(questUtil.GivesWeapon, quest.Rewards)
+            if not weaponOk or not givesWeapon then
+                return
+            end
+
+            local doneOk, done = pcall(questUtil.IsDone, quest, playerData, playerStats, count or 0, coins)
+            if not doneOk or not done then
+                return
+            end
+
+            local weaponId = ""
+            for _, reward in ipairs(quest.Rewards) do
+                if type(reward) == "table" and reward.Weapon then
+                    weaponId = tostring(reward.Weapon)
+                    break
+                end
+            end
+
+            local key = table.concat({
+                tostring(identityPrefix or slot),
+                tostring(slot),
+                tostring(quest.Kind or ""),
+                tostring(quest.Target or ""),
+                tostring(quest.Zone or ""),
+                tostring(quest.Area or ""),
+                weaponId
+            }, "|")
+
+            currentKeys[key] = true
+            if not State.ClaimedWeaponKeys[key]
+                and os.clock() >= (State.WeaponRetryAt[key] or 0) then
+                candidates[#candidates + 1] = {
+                    Key = key,
+                    Slot = slot,
+                    Rewards = quest.Rewards
+                }
+            end
+        end
+
+        local quests = playerData.Quests
+        local mainIndex = tonumber(readAccessor(quests, "Main")) or 0
+        local mainEntries = questUtil.Main
+        local mainEntry = type(mainEntries) == "table" and mainEntries[mainIndex] or nil
+        if type(mainEntry) == "table" then
+            addCandidate("Main", mainEntry.quest, 0, "Main:" .. tostring(mainIndex))
+        end
+
+        local hourlySlots = questUtil.HourlySlots
+        if type(hourlySlots) == "table" then
+            for _, slot in ipairs(hourlySlots) do
+                local questOk, quest = pcall(questUtil.HourlyQuest, playerData, slot)
+                if questOk and quest then
+                    local count = tonumber(readAccessor(quests, slot .. "Count")) or 0
+                    addCandidate(slot, quest, count, "Hourly:" .. tostring(slot))
+                end
+            end
+        end
+
+        if readAccessor(playerData, "CompletedTutorial") == true then
+            local starterOk, starterQuest = pcall(questUtil.StarterQuest, playerData)
+            if starterOk and starterQuest then
+                addCandidate("Starter", starterQuest, 0, "Starter")
+            end
+        end
+
+        local rebirthShownOk, rebirthShown = pcall(questUtil.RebirthShown, playerData)
+        if rebirthShownOk and rebirthShown then
+            local rebirthQuestOk, rebirthQuest = pcall(questUtil.RebirthQuest, playerData)
+            if rebirthQuestOk and rebirthQuest then
+                addCandidate("Special", rebirthQuest, 0, "Special")
+            end
+        end
+
+        local sideZone = readAccessor(quests, "SideZone")
+        local sideEntriesOk, sideEntries = pcall(questUtil.SidesIn, sideZone)
+        if sideEntriesOk and type(sideEntries) == "table" then
+            for _, sideEntry in ipairs(sideEntries) do
+                local stateOk, sideState = pcall(questUtil.SideState, sideEntry, playerData)
+                if stateOk and sideState == "Open" then
+                    local keyOk, sideKey = pcall(questUtil.SideKey, sideEntry)
+                    if keyOk and sideKey then
+                        local sideCounts = quests.SideCounts
+                        local count = tonumber(readAccessor(sideCounts, sideKey)) or 0
+                        addCandidate(sideKey, sideEntry.quest, count, "Side:" .. tostring(sideKey))
+                    end
+                end
+            end
+        end
+
+        for key in pairs(State.ClaimedWeaponKeys) do
+            if not currentKeys[key] then
+                State.ClaimedWeaponKeys[key] = nil
+            end
+        end
+        for key in pairs(State.WeaponRetryAt) do
+            if not currentKeys[key] then
+                State.WeaponRetryAt[key] = nil
+            end
+        end
+
+        table.sort(candidates, function(a, b)
+            return a.Key < b.Key
+        end)
+        return candidates
+    end
+
+    local function getClaimPosition()
+        local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local topHud = playerGui and playerGui:FindFirstChild("TopHUD")
+        local questComplete = topHud and topHud:FindFirstChild("QuestComplete")
+        if questComplete and questComplete:IsA("GuiObject") then
+            return questComplete.AbsolutePosition + questComplete.AbsoluteSize / 2
+        end
+        return Vector2.zero
     end
 
     local function claimAvailableQuests()
@@ -978,35 +1170,67 @@ local function setupQuest()
             return
         end
 
-        local remote = getQuestRemote()
-        if not remote then
+        local loadedOk, loaded = runGameTask(loadQuestApis)
+        if not loadedOk or not loaded then
             State.NextAttemptAt = now + 5
+            if not State.UnavailableWarned then
+                State.UnavailableWarned = true
+                warn("[Auto Quest] Native quest APIs are not ready. Claims will retry.")
+            end
             return
         end
 
         State.Busy = true
         State.NextAttemptAt = now + math.max(3, State.Interval)
-        local ok, result = pcall(function()
-            return remote:InvokeServer("ClaimAll")
+        local operationOk, mode, keyOrCount, result = runGameTask(function()
+            local listOk, candidates = pcall(buildWeaponClaimables)
+            if listOk and type(candidates) == "table" and #candidates > 0 then
+                local candidate = candidates[1]
+                local claimResult = State.QuestClient.Claim(
+                    candidate.Slot,
+                    candidate.Rewards,
+                    getClaimPosition()
+                )
+                return "weapon", candidate.Key, claimResult == true
+            end
+
+            if not listOk then
+                warn("[Auto Quest] Weapon-reward scan failed:", candidates)
+            end
+            return "all", State.QuestClient.ClaimAll()
         end)
         State.Busy = false
 
-        if not ok then
+        if not operationOk then
             State.FailureCount = math.min(State.FailureCount + 1, 5)
-            local delay = math.min(30, 3 * (2 ^ State.FailureCount))
-            State.NextAttemptAt = os.clock() + delay
-            local message = tostring(result)
+            State.NextAttemptAt = os.clock() + math.min(30, 3 * (2 ^ State.FailureCount))
+            local message = tostring(mode)
             if message ~= State.LastError then
                 State.LastError = message
-                warn("[Auto Quest] ClaimAll request failed:", message)
+                warn("[Auto Quest] Quest claim failed:", message)
             end
             return
         end
 
-        if type(result) ~= "number" then
+        if mode == "weapon" then
+            if result == true then
+                State.ClaimedWeaponKeys[keyOrCount] = true
+                State.WeaponRetryAt[keyOrCount] = nil
+                State.FailureCount = 0
+                State.LastError = nil
+                State.NextAttemptAt = os.clock() + 2
+            else
+                State.WeaponRetryAt[keyOrCount] = os.clock() + 6
+                State.NextAttemptAt = os.clock() + 3
+            end
+            return
+        end
+
+        local claimed = tonumber(keyOrCount)
+        if not claimed then
             State.FailureCount = math.min(State.FailureCount + 1, 5)
             State.NextAttemptAt = os.clock() + math.min(30, 6 * State.FailureCount)
-            local message = "The ClaimAll remote returned an unexpected response."
+            local message = "The native ClaimAll function returned an unexpected result."
             if State.LastError ~= message then
                 State.LastError = message
                 warn("[Auto Quest]", message)
@@ -1016,14 +1240,8 @@ local function setupQuest()
 
         State.FailureCount = 0
         State.LastError = nil
-
-        local claimed = math.max(0, math.floor(result))
-        if claimed > 0 then
-            notify("Quests claimed", string.format("Claimed %d quest reward(s).", claimed))
-            State.NextAttemptAt = os.clock() + 1.5
-        else
-            State.NextAttemptAt = os.clock() + math.max(3, State.Interval)
-        end
+        claimed = math.max(0, math.floor(claimed))
+        State.NextAttemptAt = os.clock() + (claimed > 0 and 1 or math.max(3, State.Interval))
     end
 
     local function stop()
@@ -1051,7 +1269,7 @@ local function setupQuest()
 
     uiCreate(tab, "CreateSlider", {
         name = "Quest Check Interval",
-        description = "Minimum delay between checks when no quest rewards are ready.",
+        description = "Delay between checks when no completed rewards are available.",
         increment = 1,
         range = {3, 10},
         value = State.Interval,
@@ -1063,7 +1281,7 @@ local function setupQuest()
 
     uiCreate(tab, "CreateToggle", {
         name = "Auto Claim Quest",
-        description = "Automatically claims completed quest rewards using the game's native Quest remote.",
+        description = "Claims completed quests, including weapon rewards, using the game's native claim handlers.",
         value = false,
         callback = function(value)
             if value == true then
@@ -1079,7 +1297,13 @@ local function setupQuest()
     local function cleanup()
         State.Alive = false
         stop()
-        State.Remote = nil
+        State.QuestClient = nil
+        State.QuestUtil = nil
+        State.PlayerData = nil
+        State.PlayerStats = nil
+        State.CurrencyClient = nil
+        table.clear(State.ClaimedWeaponKeys)
+        table.clear(State.WeaponRetryAt)
         if Env.FightChickensAutoQuestCleanup == cleanup then
             Env.FightChickensAutoQuestCleanup = nil
         end
@@ -1121,7 +1345,11 @@ local function setupAutoRebirth()
         PendingRebirthCount = nil,
         PendingStartedAt = 0,
         PendingWarned = false,
-        UnavailableWarned = false
+        UnavailableWarned = false,
+        PreviousRebirthing = nil,
+        PreviousCutsceneHold = nil,
+        OwnsRebirthingAttribute = false,
+        OwnsCutsceneAttribute = false
     }
 
     local function safeRequire(module)
@@ -1142,61 +1370,73 @@ local function setupAutoRebirth()
     local PlayerFolder = Modules and Modules:FindFirstChild("Player")
     local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
     local PlayerData = PlayerDataModule and PlayerDataModule.client
+    local SignalFolder = Modules and Modules:FindFirstChild("Signals")
+    local ClientSignals = safeRequire(SignalFolder and SignalFolder:FindFirstChild("ClientSignals"))
+
     local Packages = ReplicatedStorage:FindFirstChild("Packages")
     local NetworkerPackage = Packages and Packages:FindFirstChild("Networker")
     local RemoteFolder = NetworkerPackage and NetworkerPackage:FindFirstChild("_remotes")
     local RebirthFolder = RemoteFolder and RemoteFolder:FindFirstChild("Rebirth")
     local RebirthRemoteFunction = RebirthFolder and RebirthFolder:FindFirstChild("RemoteFunction")
 
-    State.ApiReady = type(PlayerData) == "table"
-        and type(PlayerData.Rebirths) == "function"
-        and RebirthRemoteFunction ~= nil
-        and RebirthRemoteFunction:IsA("RemoteFunction")
-
     local function readRebirthCount()
-        local ok, value = pcall(PlayerData.Rebirths)
-        if not ok then
+        if type(PlayerData) ~= "table" or type(PlayerData.Rebirths) ~= "function" then
             return nil
         end
-        return tonumber(value)
+        local ok, value = pcall(function()
+            return PlayerData.Rebirths()
+        end)
+        return ok and tonumber(value) or nil
     end
 
-    local function getNativeReadyIndicator()
+    local function getNativeReadyCount()
         local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         local mainHud = playerGui and playerGui:FindFirstChild("MainHUD")
         local rightBar = mainHud and mainHud:FindFirstChild("RightBar")
         local rebirthButton = rightBar and rightBar:FindFirstChild("Rebirth")
         local indicator = rebirthButton and rebirthButton:FindFirstChild("Notify")
-        if not indicator or not indicator:IsA("TextLabel") then
-            return nil
+        if not indicator or not indicator:IsA("TextLabel") or not indicator.Visible then
+            return 0
         end
-        return indicator
+        local amount = tonumber(string.match(indicator.Text or "", "%d+"))
+        if not amount then
+            return 0
+        end
+        return math.max(0, math.floor(amount))
     end
 
-    local function isNativeRebirthReady()
-        local indicator = getNativeReadyIndicator()
-        if not indicator or not indicator.Visible then
-            return false
+    local function restoreRebirthAttributes()
+        if State.OwnsRebirthingAttribute then
+            LocalPlayer:SetAttribute("Rebirthing", State.PreviousRebirthing)
+            State.OwnsRebirthingAttribute = false
         end
-        local count = tonumber(string.match(indicator.Text or "", "%d+"))
-        return count ~= nil and count > 0
+        if State.OwnsCutsceneAttribute then
+            LocalPlayer:SetAttribute("CutsceneHold", State.PreviousCutsceneHold)
+            State.OwnsCutsceneAttribute = false
+        end
+    end
+
+    local function setRebirthAttributes()
+        State.PreviousRebirthing = LocalPlayer:GetAttribute("Rebirthing")
+        State.PreviousCutsceneHold = LocalPlayer:GetAttribute("CutsceneHold")
+        LocalPlayer:SetAttribute("Rebirthing", true)
+        LocalPlayer:SetAttribute("CutsceneHold", true)
+        State.OwnsRebirthingAttribute = true
+        State.OwnsCutsceneAttribute = true
+    end
+
+    local function fireNativeRebirthingSignal()
+        local signal = ClientSignals and ClientSignals.Rebirthing
+        if signal and type(signal.Fire) == "function" then
+            pcall(function()
+                signal:Fire()
+            end)
+        end
     end
 
     local function attemptRebirth()
-        if not State.Alive or not State.Enabled or State.Busy or os.clock() < State.NextAttemptAt then
-            return
-        end
-        if LocalPlayer:GetAttribute("BossFight") == true
-            or LocalPlayer:GetAttribute("Rebirthing") == true then
-            State.NextAttemptAt = os.clock() + 2
-            return
-        end
-        if not State.ApiReady then
-            if not State.UnavailableWarned then
-                State.UnavailableWarned = true
-                warn("[Auto Rebirth] Native Rebirth RemoteFunction or PlayerData API is unavailable.")
-            end
-            State.NextAttemptAt = os.clock() + 10
+        local now = os.clock()
+        if not State.Alive or not State.Enabled or State.Busy or now < State.NextAttemptAt then
             return
         end
 
@@ -1207,60 +1447,79 @@ local function setupAutoRebirth()
                 State.PendingStartedAt = 0
                 State.PendingWarned = false
                 State.NextAttemptAt = os.clock() + 1.5
-            elseif not State.PendingWarned and os.clock() - State.PendingStartedAt >= 25 then
-                State.PendingWarned = true
-                warn("[Auto Rebirth] The server accepted the request, but PlayerData has not confirmed the rebirth yet. Further requests remain paused to prevent duplicate rebirths.")
+                task.delay(1.5, function()
+                    if State.Alive then
+                        restoreRebirthAttributes()
+                    end
+                end)
+            elseif now - State.PendingStartedAt >= 25 then
+                if not State.PendingWarned then
+                    State.PendingWarned = true
+                    warn("[Auto Rebirth] The request was accepted, but the rebirth count did not update. Rebirth is paused briefly to prevent duplicate requests.")
+                end
+                State.PendingRebirthCount = nil
+                State.PendingStartedAt = 0
+                restoreRebirthAttributes()
+                State.NextAttemptAt = now + 12
             end
             return
         end
 
-        if not isNativeRebirthReady() then
-            State.NextAttemptAt = os.clock() + 0.75
+        if LocalPlayer:GetAttribute("BossFight") == true
+            or LocalPlayer:GetAttribute("Rebirthing") == true then
+            State.NextAttemptAt = now + 2
+            return
+        end
+
+        if not RebirthRemoteFunction or not RebirthRemoteFunction:IsA("RemoteFunction") then
+            if not State.UnavailableWarned then
+                State.UnavailableWarned = true
+                warn("[Auto Rebirth] Native Rebirth RemoteFunction is unavailable.")
+            end
+            State.NextAttemptAt = now + 10
+            return
+        end
+
+        local amount = getNativeReadyCount()
+        if amount < 1 then
+            State.NextAttemptAt = now + 0.75
             return
         end
 
         local previousRebirths = readRebirthCount()
         if previousRebirths == nil then
-            State.NextAttemptAt = os.clock() + 5
+            State.NextAttemptAt = now + 5
             return
         end
 
         State.Busy = true
-        State.NextAttemptAt = os.clock() + 6
+        State.NextAttemptAt = now + 5
+        setRebirthAttributes()
+        fireNativeRebirthingSignal()
 
-        local operationOk, acceptedOrError = runGameTask(function()
-            if not isNativeRebirthReady() then
-                return false, "The game's Rebirth ready indicator is no longer active."
-            end
-            local ok, response = pcall(function()
-                return RebirthRemoteFunction:InvokeServer("Rebirth", 1)
-            end)
-            if not ok then
-                return false, "RemoteFunction request failed: " .. tostring(response)
-            end
-            if response ~= true then
-                return false, "The server did not accept the rebirth request."
-            end
-            return true
+        local requestOk, response = runGameTask(function()
+            return RebirthRemoteFunction:InvokeServer("Rebirth", amount)
         end)
 
         State.Busy = false
-        if not operationOk then
-            State.NextAttemptAt = os.clock() + 12
-            warn("[Auto Rebirth] Remote invocation failed:", acceptedOrError)
-        elseif acceptedOrError then
+        if requestOk and response then
             State.PendingRebirthCount = previousRebirths
             State.PendingStartedAt = os.clock()
             State.PendingWarned = false
-            State.NextAttemptAt = os.clock() + 2
+            State.NextAttemptAt = os.clock() + 1
         else
-            State.NextAttemptAt = os.clock() + 6
+            restoreRebirthAttributes()
+            State.NextAttemptAt = os.clock() + (requestOk and 5 or 10)
+            if not requestOk then
+                warn("[Auto Rebirth] Native Rebirth request failed:", response)
+            end
         end
     end
 
     local function stop()
         State.Enabled = false
         State.Token = State.Token + 1
+        restoreRebirthAttributes()
     end
 
     local function start()
@@ -1273,7 +1532,7 @@ local function setupAutoRebirth()
         task.spawn(function()
             while State.Alive and State.Enabled and State.Token == token do
                 attemptRebirth()
-                task.wait(0.5)
+                task.wait(0.35)
             end
         end)
     end
@@ -1284,7 +1543,7 @@ local function setupAutoRebirth()
 
     uiCreate(tab, "CreateToggle", {
         name = "Auto Rebirth",
-        description = "Uses the game's own Rebirth ready indicator and sends one native request at a time. No client-side Coin calculation is performed.",
+        description = "Uses the native ready count and sends the same rebirth amount as the game's own button.",
         value = false,
         callback = function(value)
             if value == true then
@@ -1298,6 +1557,7 @@ local function setupAutoRebirth()
     local function cleanupAutoRebirth()
         State.Alive = false
         stop()
+        restoreRebirthAttributes()
         if Env.FightChickensAutoRebirthCleanup == cleanupAutoRebirth then
             Env.FightChickensAutoRebirthCleanup = nil
         end
