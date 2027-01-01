@@ -200,6 +200,10 @@ local S = {
     FarmTweenTarget = nil,
     FarmTweenGoal = nil,
     FarmTweenConnection = nil,
+    LootTween = nil,
+    LootTweenTarget = nil,
+    LootTweenGoal = nil,
+    LootTweenConnection = nil,
     LastWorkspaceMobScan = 0,
     MobCache = {},
     LootCache = {},
@@ -267,6 +271,25 @@ local function cancelFarmTween()
     end
 end
 
+local function cancelLootTween()
+    local tween = S.LootTween
+    local connection = S.LootTweenConnection
+    S.LootTween = nil
+    S.LootTweenTarget = nil
+    S.LootTweenGoal = nil
+    S.LootTweenConnection = nil
+    if connection then
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    if tween then
+        pcall(function()
+            tween:Cancel()
+        end)
+    end
+end
+
 local function restoreGodMode()
     local humanoid = S.Humanoid
     if S.GodApplied and humanoid and humanoid.Parent and S.GodMaxHealthBefore then
@@ -317,6 +340,7 @@ local function stop(unloadWindow)
 
     S.Running = false
     cancelFarmTween()
+    cancelLootTween()
     restoreGodMode()
 
     if S.Humanoid and S.OriginalWalkSpeed then
@@ -359,6 +383,7 @@ local function bindCharacter(character)
     S.GodMaxHealthBefore = nil
     S.GodApplied = false
     cancelFarmTween()
+    cancelLootTween()
 
     task.spawn(function()
         local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 10)
@@ -391,6 +416,7 @@ trackConnection(LocalPlayer.CharacterRemoving:Connect(function(character)
         S.GodMaxHealthBefore = nil
         S.GodApplied = false
         cancelFarmTween()
+        cancelLootTween()
     end
 end))
 
@@ -500,6 +526,8 @@ end
 local EnemyNameById = {}
 local BossEnemyNameById = {}
 local ConsumableConfig = {}
+local LootNameById = {}
+local LootTypeById = {}
 local normalizeEnemyName
 
 local function loadConsumableDefinitions()
@@ -585,6 +613,31 @@ end
 
 loadEnemyNames()
 loadConsumableDefinitions()
+
+local function loadLootDisplayNames()
+    local configs = ReplicatedStorage:FindFirstChild("Configs")
+    if not configs then
+        return
+    end
+
+    for _, configName in ipairs({ "MaterialConfig", "ConsumableConfig" }) do
+        local module = configs:FindFirstChild(configName)
+        if module and module:IsA("ModuleScript") then
+            local ok, data = pcall(require, module)
+            if ok and type(data) == "table" then
+                for key, definition in pairs(data) do
+                    if type(definition) == "table" and type(definition.Name) == "string" then
+                        local itemId = tostring(definition.Id or key)
+                        LootNameById[itemId] = definition.Name
+                        LootTypeById[itemId] = configName == "MaterialConfig" and "Material" or "Consumable"
+                    end
+                end
+            end
+        end
+    end
+end
+
+loadLootDisplayNames()
 
 local function getModelValue(model, name)
     local attribute = model:GetAttribute(name)
@@ -1017,6 +1070,7 @@ local function getMobApproachCFrame(record)
 end
 
 local function tweenToMob(record)
+    cancelLootTween()
     local root = S.Root
     local goal = getMobApproachCFrame(record)
     if not root or not root.Parent or not goal then
@@ -1090,7 +1144,30 @@ local function getLootContainer(interaction)
     return nil
 end
 
+local function getLootMetadata(item, names)
+    local value = getMetadata(item, names)
+    if value ~= nil or not item then
+        return value
+    end
+
+    for _, descendant in ipairs(item:GetDescendants()) do
+        for _, name in ipairs(names) do
+            local descendantValue = descendant:GetAttribute(name)
+            if descendantValue ~= nil and tostring(descendantValue) ~= "" then
+                return descendantValue
+            end
+        end
+    end
+    return nil
+end
+
 local function getLootDisplayName(item)
+    local itemId = getLootMetadata(item, { "ItemId", "DropId", "LootId", "MaterialId", "ConsumableId" })
+    local configuredName = itemId and LootNameById[tostring(itemId)] or (item and LootNameById[item.Name])
+    if configuredName then
+        return configuredName
+    end
+
     local display = getMetadata(item, { "DisplayName", "ItemName", "Name" })
     if display ~= nil and tostring(display) ~= "" then
         return tostring(display)
@@ -1099,7 +1176,7 @@ local function getLootDisplayName(item)
 end
 
 local function getLootRarity(item)
-    return getMetadata(item, { "Rarity", "Quality", "Tier", "ItemRarity" })
+    return getLootMetadata(item, { "Rarity", "Quality", "Tier", "ItemRarity" })
 end
 
 local function lootPassesFilter(item)
@@ -1123,8 +1200,17 @@ local function lootPassesFilter(item)
         return true
     end
 
-    local terms = { item.Name, displayName }
-    for _, attributeName in ipairs({ "ItemType", "Type", "Category", "ItemCategory" }) do
+    local itemType = getLootMetadata(item, { "ItemType", "Type", "Category", "ItemCategory" })
+    local itemId = getLootMetadata(item, { "ItemId", "DropId", "LootId", "MaterialId", "ConsumableId" })
+    local definitionType = itemId and LootTypeById[tostring(itemId)]
+        or (item and LootTypeById[item.Name])
+    local terms = {
+        item.Name,
+        displayName,
+        tostring(itemType or ""),
+        tostring(itemId or ""),
+    }
+    for _, attributeName in ipairs({ "DisplayName", "EnemyName", "ItemName", "Rarity" }) do
         local value = getMetadata(item, { attributeName })
         if value ~= nil then
             table.insert(terms, tostring(value))
@@ -1132,8 +1218,9 @@ local function lootPassesFilter(item)
     end
 
     local text = string.lower(table.concat(terms, " "))
-    local isRune = string.find(text, "rune", 1, true) ~= nil
-    local isMaterial = string.find(text, "material", 1, true) ~= nil
+    local normalizedType = string.lower(tostring(itemType or definitionType or ""))
+    local isRune = text:find("rune", 1, true) ~= nil
+    local isMaterial = normalizedType == "material" or text:find("material", 1, true) ~= nil
 
     return (CONFIG.PickupRunes and isRune)
         or (CONFIG.PickupMaterials and isMaterial)
@@ -1177,6 +1264,23 @@ local function refreshLootCache()
                     end
                     cache[item] = record
                 end
+            end
+        elseif instance:IsA("Model") or (instance:IsA("BasePart") and not instance:FindFirstAncestorOfClass("Model")) then
+            local item = instance
+            local itemId = getLootMetadata(item, { "ItemId", "DropId", "LootId", "MaterialId", "ConsumableId" })
+            local itemType = getLootMetadata(item, { "ItemType", "Type", "Category", "ItemCategory" })
+            local mappedId = itemId and LootNameById[tostring(itemId)]
+            local mappedName = LootNameById[item.Name]
+            local normalizedType = string.lower(tostring(itemType or ""))
+            local nameText = string.lower(tostring(item.Name or ""))
+            local looksLikeDrop = itemId ~= nil or mappedId ~= nil or mappedName ~= nil
+                or normalizedType == "material" or normalizedType == "consumable"
+                or nameText:find("loot", 1, true) ~= nil
+                or nameText:find("drop", 1, true) ~= nil
+                or nameText:find("rune", 1, true) ~= nil
+                or nameText:find("material", 1, true) ~= nil
+            if looksLikeDrop and item.Parent and not isChestItem(item) then
+                cache[item] = cache[item] or { Object = item }
             end
         end
     end
@@ -1227,9 +1331,141 @@ local function getLootPosition(item)
     return nil
 end
 
+local function getLootInteractionPosition(record)
+    local prompt = record and record.Prompt
+    if prompt and prompt.Parent then
+        local parent = prompt.Parent
+        if parent:IsA("Attachment") then
+            return parent.WorldPosition
+        elseif parent:IsA("BasePart") then
+            return parent.Position
+        elseif parent:IsA("Model") then
+            local ok, pivot = pcall(function()
+                return parent:GetPivot()
+            end)
+            if ok and pivot then
+                return pivot.Position
+            end
+        end
+    end
+
+    local clickDetector = record and record.ClickDetector
+    if clickDetector and clickDetector.Parent then
+        local parent = clickDetector.Parent
+        if parent:IsA("BasePart") then
+            return parent.Position
+        elseif parent:IsA("Model") then
+            local ok, pivot = pcall(function()
+                return parent:GetPivot()
+            end)
+            if ok and pivot then
+                return pivot.Position
+            end
+        end
+    end
+
+    return getLootPosition(record and record.Object)
+end
+
+local function getLootInteractionRange(record)
+    local range = 0
+    local prompt = record and record.Prompt
+    if prompt and prompt.Parent and prompt.Enabled then
+        range = math.max(range, tonumber(prompt.MaxActivationDistance) or 0)
+    end
+
+    local clickDetector = record and record.ClickDetector
+    if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
+        range = math.max(range, tonumber(clickDetector.MaxActivationDistance) or 0)
+    end
+    if range <= 0 and type(firetouchinterest) == "function" then
+        range = 6
+    end
+    return range
+end
+
+local function moveToLoot(record, targetPosition, interactionRange)
+    local root = S.Root
+    if not root or not root.Parent or not targetPosition then
+        return false
+    end
+
+    if (CONFIG.AutoFarm or CONFIG.AutoBossFarm or CONFIG.AutoWorldBoss)
+        and S.CurrentTarget ~= "Idle" and S.CurrentTarget ~= "No enemy in range"
+        and S.CurrentTarget ~= "No boss detected" and S.CurrentTarget ~= "No world boss detected" then
+        return false
+    end
+
+    local horizontal = Vector3.new(root.Position.X - targetPosition.X, 0, root.Position.Z - targetPosition.Z)
+    if horizontal.Magnitude < 0.05 then
+        local look = root.CFrame.LookVector
+        horizontal = Vector3.new(-look.X, 0, -look.Z)
+    end
+    if horizontal.Magnitude < 0.05 then
+        horizontal = Vector3.new(0, 0, 1)
+    else
+        horizontal = horizontal.Unit
+    end
+
+    local standOff = math.clamp((interactionRange > 0 and interactionRange or 8) * 0.65, 2.5, 5)
+    local destination = targetPosition + horizontal * standOff
+    local rootOffset = (S.Humanoid and S.Humanoid.HipHeight or 2) + root.Size.Y * 0.5
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { S.Character, record.Object }
+    params.IgnoreWater = true
+
+    local rayOrigin = Vector3.new(destination.X, targetPosition.Y + 24, destination.Z)
+    local result = Workspace:Raycast(rayOrigin, Vector3.new(0, -100, 0), params)
+    local destinationY = result and (result.Position.Y + rootOffset) or (targetPosition.Y + rootOffset)
+    destination = Vector3.new(destination.X, destinationY, destination.Z)
+    local goal = CFrame.lookAt(destination, Vector3.new(targetPosition.X, destination.Y, targetPosition.Z))
+
+    if S.LootTween and S.LootTweenTarget == record.Object
+        and S.LootTween.PlaybackState == Enum.PlaybackState.Playing
+        and S.LootTweenGoal
+        and (goal.Position - S.LootTweenGoal.Position).Magnitude < 2 then
+        return true
+    end
+
+    cancelLootTween()
+    if CONFIG.FarmMovement == "Teleport" then
+        pcall(function()
+            root.CFrame = goal
+        end)
+        return true
+    end
+
+    local distance = (goal.Position - root.Position).Magnitude
+    if distance <= 1 then
+        return true
+    end
+
+    local duration = math.clamp(distance / math.max(CONFIG.FarmTweenSpeed, 30), 0.15, 3.5)
+    local tween = TweenService:Create(
+        root,
+        TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+        { CFrame = goal }
+    )
+    S.LootTween = tween
+    S.LootTweenTarget = record.Object
+    S.LootTweenGoal = goal
+    S.LootTweenConnection = tween.Completed:Connect(function()
+        if S.LootTween == tween then
+            S.LootTween = nil
+            S.LootTweenTarget = nil
+            S.LootTweenGoal = nil
+            S.LootTweenConnection = nil
+        end
+    end)
+    tween:Play()
+    return true
+end
+
 local function findNearestLoot()
     local root = S.Root
-    if not root then
+    if not root or not root.Parent then
         return nil, math.huge
     end
 
@@ -1238,20 +1474,10 @@ local function findNearestLoot()
     local origin = root.Position
 
     for item, record in pairs(S.LootCache) do
-        local position = getLootPosition(item)
-        if position and lootPassesFilter(item) then
-            local interactionRange = 0
-            local prompt = record.Prompt
-            if prompt and prompt.Parent and prompt.Enabled then
-                interactionRange = math.max(interactionRange, prompt.MaxActivationDistance)
-            end
-            local clickDetector = record.ClickDetector
-            if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
-                interactionRange = math.max(interactionRange, clickDetector.MaxActivationDistance)
-            end
-            local effectiveRange = math.min(CONFIG.LootRange, interactionRange)
+        local position = getLootInteractionPosition(record)
+        if position and item.Parent and lootPassesFilter(item) then
             local distance = (position - origin).Magnitude
-            if effectiveRange > 0 and distance <= effectiveRange and distance <= bestDistance then
+            if distance <= CONFIG.LootRange and distance < bestDistance then
                 bestRecord = record
                 bestDistance = distance
             end
@@ -1266,6 +1492,13 @@ local function runPrompt(prompt)
         return false
     end
 
+    if type(fireproximityprompt) == "function" then
+        local fired = pcall(fireproximityprompt, prompt)
+        if fired then
+            return true
+        end
+    end
+
     local began = pcall(function()
         prompt:InputHoldBegin()
     end)
@@ -1276,7 +1509,7 @@ local function runPrompt(prompt)
     task.spawn(function()
         local holdDuration = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 3)
         if holdDuration > 0 then
-            task.wait(holdDuration)
+            task.wait(holdDuration + 0.05)
         end
         if prompt.Parent then
             pcall(function()
@@ -1287,13 +1520,48 @@ local function runPrompt(prompt)
     return true
 end
 
+local function getLootTouchPart(item)
+    if not item then
+        return nil
+    end
+    if item:IsA("BasePart") then
+        return item
+    end
+    if item:IsA("Model") then
+        if item.PrimaryPart and item.PrimaryPart:IsA("BasePart") then
+            return item.PrimaryPart
+        end
+        return item:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function triggerLootTouch(item)
+    if type(firetouchinterest) ~= "function" then
+        return false
+    end
+    local root = S.Root
+    local target = getLootTouchPart(item)
+    if not root or not root.Parent or not target or not target.Parent then
+        return false
+    end
+
+    local began = pcall(firetouchinterest, root, target, 0)
+    if not began then
+        return false
+    end
+    task.wait()
+    local ended = pcall(firetouchinterest, root, target, 1)
+    return ended
+end
+
 local function tryPickup(record)
     if not record or not record.Object or not record.Object.Parent then
         return
     end
 
     local item = record.Object
-    local position = getLootPosition(item)
+    local position = getLootInteractionPosition(record)
     local root = S.Root
     if not position or not root or not root.Parent then
         return
@@ -1305,20 +1573,36 @@ local function tryPickup(record)
         return
     end
 
-    local distance = (position - root.Position).Magnitude
     local prompt = record.Prompt
     local clickDetector = record.ClickDetector
+    local interactionRange = getLootInteractionRange(record)
+    if interactionRange <= 0 then
+        return
+    end
+
+    local distance = (position - root.Position).Magnitude
+    if distance > math.max(2, interactionRange - 1) then
+        moveToLoot(record, position, interactionRange)
+        return
+    end
+
+    cancelLootTween()
     local usedPrompt = prompt and prompt.Parent and prompt.Enabled
-        and distance <= prompt.MaxActivationDistance and runPrompt(prompt)
+        and distance <= prompt.MaxActivationDistance + 0.5 and runPrompt(prompt)
 
     local usedClick = false
     if not usedPrompt and clickDetector and clickDetector.Parent
         and type(fireclickdetector) == "function"
-        and distance <= clickDetector.MaxActivationDistance then
+        and distance <= clickDetector.MaxActivationDistance + 0.5 then
         usedClick = pcall(fireclickdetector, clickDetector)
     end
 
-    if not usedPrompt and not usedClick then
+    local usedTouch = false
+    if not usedPrompt and not usedClick and type(firetouchinterest) == "function" and distance <= 6 then
+        usedTouch = triggerLootTouch(item)
+    end
+
+    if not usedPrompt and not usedClick and not usedTouch then
         return
     end
 
@@ -2206,14 +2490,14 @@ lootSection:CreateToggle({
 })
 lootSection:CreateToggle({
     Name = "Pickup All",
-    Description = "Ignores the rune/material name filter, but still requires a ProximityPrompt or ClickDetector.",
+    Description = "Includes detected loot drops regardless of item type. Only detected drop objects are targeted.",
     Default = CONFIG.PickupAll,
     Callback = function(value)
         CONFIG.PickupAll = value
     end,
 })
 lootSection:CreateDescription({
-    Text = "Items are collected through their interaction prompt. Pickup All can also activate other prompt-based interactions, so leave it off unless you have checked the nearby objects.",
+    Text = "Auto Loot approaches detected drops, then uses their prompt, click interaction, or touch pickup when supported. Pickup All includes every detected drop object.",
 })
 
 lootSection:CreateDropdown({
@@ -2761,6 +3045,7 @@ task.spawn(function()
             end
 
             if targetRoot and targetRoot.Parent then
+                cancelLootTween()
                 cancelFarmTween()
                 local distance = (targetRoot.Position - root.Position).Magnitude
                 facePosition(targetRoot.Position)
@@ -2769,6 +3054,7 @@ task.spawn(function()
                     attemptedAttack = true
                 end
             elseif chestRecord then
+                cancelLootTween()
                 local chestPart = getChestRootPart(chestRecord.Object)
                 local interactionRange = getChestInteractionRange(chestRecord)
                 S.CurrentTarget = "Chest: " .. getLootDisplayName(chestRecord.Object)
@@ -2893,7 +3179,11 @@ task.spawn(function()
             local record = findNearestLoot()
             if record then
                 tryPickup(record)
+            else
+                cancelLootTween()
             end
+        else
+            cancelLootTween()
         end
         task.wait(math.max(CONFIG.LootDelay, 0.25))
     end
