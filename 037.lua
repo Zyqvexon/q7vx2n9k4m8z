@@ -60,6 +60,7 @@ local CONFIG = {
     AutoBossFarm = false,
     AutoWorldBoss = false,
     PrioritizeBosses = true,
+    BossEnemies = {},
     PrioritizeRareEnemies = false,
 
     AutoLoot = true,
@@ -121,6 +122,7 @@ local function saveConfig()
     end
     data.LootItems = listFromMap(CONFIG.LootItems)
     data.PotionItems = listFromMap(CONFIG.PotionItems)
+    data.BossEnemies = listFromMap(CONFIG.BossEnemies)
 
     local ok, encoded = pcall(function()
         return HttpService:JSONEncode(data)
@@ -156,7 +158,7 @@ local function loadConfig()
     for key, value in pairs(data) do
         local current = CONFIG[key]
         if current ~= nil and type(current) == type(value)
-            and key ~= "FarmMobs" and key ~= "TargetPlayerIds" and key ~= "LootItems" and key ~= "PotionItems" then
+            and key ~= "FarmMobs" and key ~= "TargetPlayerIds" and key ~= "LootItems" and key ~= "PotionItems" and key ~= "BossEnemies" then
             CONFIG[key] = value
         end
     end
@@ -176,6 +178,10 @@ local function loadConfig()
     CONFIG.PotionItems = {}
     for _, name in ipairs(type(data.PotionItems) == "table" and data.PotionItems or {}) do
         CONFIG.PotionItems[tostring(name)] = true
+    end
+    CONFIG.BossEnemies = {}
+    for _, enemyId in ipairs(type(data.BossEnemies) == "table" and data.BossEnemies or {}) do
+        CONFIG.BossEnemies[tostring(enemyId)] = true
     end
     return true, "Configuration loaded"
 end
@@ -208,6 +214,11 @@ local S = {
     PlayerOptionMap = {},
     LootItemDropdown = nil,
     PotionDropdown = nil,
+    PotionOptionToId = {},
+    BossDropdown = nil,
+    BossOptionMap = {},
+    BossOptionSignature = nil,
+    AutoAssignLabel = nil,
     LootOptionSignature = nil,
     PotionOptionSignature = nil,
     LootBillboards = {},
@@ -221,6 +232,7 @@ local S = {
     CurrentTarget = "Idle",
     TargetHumanoid = nil,
     LastPotionUse = 0,
+    PotionBusy = false,
     LastEquipCheck = 0,
     StatusLabel = nil,
     TargetLabel = nil,
@@ -229,6 +241,7 @@ local S = {
 
 local Window
 local refreshMobDropdown
+local refreshBossDropdown
 
 local function trackConnection(connection)
     table.insert(S.Connections, connection)
@@ -485,8 +498,32 @@ local function findNearestPlayer(range, selectedOnly)
 end
 
 local EnemyNameById = {}
+local BossEnemyNameById = {}
+local ConsumableConfig = {}
+local normalizeEnemyName
 
-local function normalizeEnemyName(value)
+local function loadConsumableDefinitions()
+    local configs = ReplicatedStorage:FindFirstChild("Configs")
+    local module = configs and configs:FindFirstChild("ConsumableConfig")
+    if not module or not module:IsA("ModuleScript") then
+        return
+    end
+    local ok, data = pcall(require, module)
+    if not ok or type(data) ~= "table" then
+        return
+    end
+    ConsumableConfig = data
+    for itemId, item in pairs(data) do
+        if type(item) == "table" and item.Actor == "BossRune" and type(item.EnemyIds) == "string" then
+            local bossName = normalizeEnemyName(item.Name) or tostring(itemId)
+            bossName = bossName:gsub("%s+[Rr]une$", "")
+            BossEnemyNameById[item.EnemyIds] = bossName
+            EnemyNameById[item.EnemyIds] = bossName
+        end
+    end
+end
+
+normalizeEnemyName = function(value)
     if type(value) ~= "string" then
         return nil
     end
@@ -547,6 +584,7 @@ local function loadEnemyNames()
 end
 
 loadEnemyNames()
+loadConsumableDefinitions()
 
 local function getModelValue(model, name)
     local attribute = model:GetAttribute(name)
@@ -561,25 +599,31 @@ local function getModelValue(model, name)
 end
 
 local function getMobSelectionKey(model, actor)
-    for _, name in ipairs({ "EnemyId", "EnemyID", "EnemyKey", "ConfigId", "ConfigID", "MonsterId", "MonsterID", "Id", "ID" }) do
-        local value = getModelValue(model, name)
-        if value and value:match("^%d+_%d+_%d+$") then
-            return value
-        end
+    local sources = { model }
+    if actor then
+        table.insert(sources, actor)
     end
-
-    local actorId = model:FindFirstChild("ActorId")
-    if actorId and actorId:IsA("StringValue") then
-        local value = actorId.Value
-        if value and value:match("^%d+_%d+_%d+$") then
-            return value
+    local idNames = { "EnemyId", "EnemyID", "EnemyKey", "ConfigId", "ConfigID", "MonsterId", "MonsterID", "Id", "ID" }
+    for _, source in ipairs(sources) do
+        for _, name in ipairs(idNames) do
+            local value = getModelValue(source, name)
+            if value and value:match("^%d+_%d+_%d+$") then
+                return value
+            end
+        end
+        local actorId = source:FindFirstChild("ActorId")
+        if actorId and actorId:IsA("StringValue") then
+            local value = actorId.Value
+            if value and value:match("^%d+_%d+_%d+$") then
+                return value
+            end
         end
     end
 
     if model.Name ~= "" and model.Name ~= "Model" and model.Name ~= "Enemy" and model.Name ~= "NPC" then
         return model.Name
     end
-    return actor.Name
+    return actor and actor.Name or model.Name
 end
 
 local function getMobHumanoid(model)
@@ -617,7 +661,66 @@ local function getClientActorFolders()
     return folders
 end
 
-local function addMobRecord(cache, seenModels, model, actorName)
+local function getLocalPlayerActor()
+    local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+    local runtime = playerScripts and playerScripts:FindFirstChild("Runtime")
+    local actors = runtime and runtime:FindFirstChild("Actors")
+    return actors and actors:FindFirstChild("Player_" .. tostring(LocalPlayer.UserId))
+end
+
+local function invokeLocalPlayerFunction(functionName, ...)
+    local actor = getLocalPlayerActor()
+    local functions = actor and actor:FindFirstChild("Functions")
+    local bindable = functions and functions:FindFirstChild(functionName)
+    if not bindable or not bindable:IsA("BindableFunction") then
+        return nil
+    end
+    local args = table.pack(...)
+    local ok, result = pcall(function()
+        return bindable:Invoke(table.unpack(args, 1, args.n))
+    end)
+    if ok then
+        return result
+    end
+    return nil
+end
+
+local function getPlayerDataValue(valueName)
+    return invokeLocalPlayerFunction("GetValue", valueName)
+end
+
+local function invokePlayerRemote(functionName, ...)
+    local runtime = ReplicatedStorage:FindFirstChild("Runtime")
+    local actors = runtime and runtime:FindFirstChild("Actors")
+    local actor = actors and actors:FindFirstChild("Player_" .. tostring(LocalPlayer.UserId))
+    local functions = actor and actor:FindFirstChild("Functions")
+    local remote = functions and functions:FindFirstChild(functionName)
+    if not remote or not remote:IsA("RemoteFunction") then
+        return false, "Game remote unavailable: " .. tostring(functionName)
+    end
+    local args = table.pack(...)
+    local ok, first, second = pcall(function()
+        return remote:InvokeServer(table.unpack(args, 1, args.n))
+    end)
+    if not ok then
+        return false, tostring(first)
+    end
+    return true, first, second
+end
+
+local function getAutoAssignState()
+    local state = getPlayerDataValue("AutoAssignPoints")
+    if type(state) == "table" then
+        if state.Selected ~= nil then
+            return state.Selected == true
+        end
+    elseif type(state) == "boolean" then
+        return state
+    end
+    return nil
+end
+
+local function addMobRecord(cache, seenModels, model, actorName, actor)
     if not model or not model:IsA("Model") or not model.Parent or seenModels[model] then
         return false
     end
@@ -629,11 +732,12 @@ local function addMobRecord(cache, seenModels, model, actorName)
     end
 
     seenModels[model] = true
-    local key = getMobSelectionKey(model, { Name = actorName or model.Name })
+    local key = getMobSelectionKey(model, actor)
     cache[key] = cache[key] or {}
     table.insert(cache[key], {
         Key = key,
         ActorId = actorName or model.Name,
+        Actor = actor,
         Model = model,
         Humanoid = humanoid,
         Root = root,
@@ -661,7 +765,7 @@ local function refreshMobCache()
             if actor.Name:match("^Enemy_") then
                 local subject = actor:FindFirstChild("ActorSubject", true)
                 local model = subject and subject:IsA("ObjectValue") and subject.Value
-                addMobRecord(cache, seenModels, model, actor.Name)
+                addMobRecord(cache, seenModels, model, actor.Name, actor)
             end
         end
     end
@@ -685,6 +789,9 @@ local function refreshMobCache()
 end
 
 local function getMobDisplayName(key, records)
+    if BossEnemyNameById[key] then
+        return BossEnemyNameById[key]
+    end
     for _, record in ipairs(records or {}) do
         local model = record.Model
         if model and model.Parent then
@@ -774,6 +881,9 @@ local function isWorldBossRecord(record)
 end
 
 local function isBossRecord(record)
+    if record and BossEnemyNameById[record.Key] then
+        return true
+    end
     local model = record and record.Model
     local flag = getMetadata(model, { "IsBoss", "Boss" })
     if flag == true or tostring(flag):lower() == "true" or tostring(flag):lower() == "boss" then
@@ -835,9 +945,11 @@ local function findNearestMob(range, mode)
                     local worldBoss = isWorldBossRecord(record)
                     local boss = isBossRecord(record) or worldBoss
                     local rare = isRareRecord(record)
+                    local selectedBosses = next(CONFIG.BossEnemies) ~= nil
                     local matchesMode = mode == nil
-                        or (mode == "boss" and boss)
+                        or (mode == "boss" and boss and (not selectedBosses or CONFIG.BossEnemies[record.Key]))
                         or (mode == "worldboss" and worldBoss)
+                        or (mode == "anyboss" and (worldBoss or (boss and (not selectedBosses or CONFIG.BossEnemies[record.Key]))))
                     if matchesMode then
                         local distance = (targetRoot.Position - origin).Magnitude
                         local priority = 0
@@ -1542,21 +1654,77 @@ local function equipBestWeapon()
     end
 end
 
-local function isPotionTool(tool)
-    local itemType = getMetadata(tool, { "ItemType", "Type", "Category" })
-    local text = string.lower(tool.Name .. " " .. tostring(itemType or ""))
-    return text:find("potion", 1, true) ~= nil
+local function getConsumableDefinition(itemId)
+    return ConsumableConfig[tostring(itemId)]
+end
+
+local function getConsumableDisplayName(itemId)
+    local definition = getConsumableDefinition(itemId)
+    return definition and normalizeEnemyName(definition.Name) or tostring(itemId)
+end
+
+local function getOwnedConsumables()
+    local owned = {}
+    local function addSlots(slots)
+        if type(slots) ~= "table" then
+            return
+        end
+        for index, slot in ipairs(slots) do
+            if type(slot) == "table" and slot.ItemType == "Consumable" and slot.ItemId ~= nil then
+                local id = tostring(slot.ItemId)
+                local definition = getConsumableDefinition(id)
+                if definition and definition.Actor ~= "BossRune" then
+                    local count = math.max(0, tonumber(slot.ItemCount) or 1)
+                    if count > 0 then
+                        local entry = owned[id] or { Id = id, Name = getConsumableDisplayName(id), Count = 0, BagSlotId = nil, ToolSlotId = nil }
+                        entry.Count = entry.Count + count
+                        if slot.SlotType == "BagSlots" or entry.BagSlotId == nil then
+                            if slot.SlotId ~= nil then
+                                entry.BagSlotId = tonumber(slot.SlotId) or slot.SlotId
+                            elseif entry.BagSlotId == nil then
+                                entry.BagSlotId = index
+                            end
+                        end
+                        if slot.SlotType == "ToolSlots" and slot.SlotId ~= nil then
+                            entry.ToolSlotId = tonumber(slot.SlotId) or slot.SlotId
+                        end
+                        owned[id] = entry
+                    end
+                end
+            end
+        end
+    end
+    addSlots(getPlayerDataValue("BagSlots"))
+    addSlots(getPlayerDataValue("ToolSlots"))
+
+    for _, tool in ipairs(getAllTools()) do
+        local id = tool:GetAttribute("ConsumableId")
+        if id ~= nil then
+            id = tostring(id)
+            local definition = getConsumableDefinition(id)
+            if definition and definition.Actor ~= "BossRune" then
+                local entry = owned[id] or { Id = id, Name = getConsumableDisplayName(id), Count = 0 }
+                entry.Count = math.max(entry.Count, tonumber(tool:GetAttribute("ItemCount")) or 1)
+                owned[id] = entry
+            end
+        end
+    end
+    return owned
 end
 
 local function refreshPotionDropdown()
     if not S.PotionDropdown then
         return
     end
+    local owned = getOwnedConsumables()
     local options = {}
-    for _, tool in ipairs(getAllTools()) do
-        if isPotionTool(tool) then
-            table.insert(options, tool.Name)
-        end
+    local optionToId = {}
+    local idByName = {}
+    for id, entry in pairs(owned) do
+        local option = string.format("%s  x%d  [%s]", entry.Name, entry.Count, id)
+        optionToId[option] = id
+        idByName[entry.Name] = id
+        table.insert(options, option)
     end
     table.sort(options)
     local signature = table.concat(options, "\1")
@@ -1564,18 +1732,78 @@ local function refreshPotionDropdown()
         return
     end
     S.PotionOptionSignature = signature
-    local selected = {}
-    for name in pairs(CONFIG.PotionItems) do
-        if table.find(options, name) then
-            table.insert(selected, name)
+    S.PotionOptionToId = optionToId
+
+    local legacySelections = {}
+    for key, enabled in pairs(CONFIG.PotionItems) do
+        if enabled and not owned[key] and idByName[key] then
+            table.insert(legacySelections, key)
         end
     end
+    for _, key in ipairs(legacySelections) do
+        CONFIG.PotionItems[idByName[key]] = true
+        CONFIG.PotionItems[key] = nil
+    end
+
+    local selected = {}
+    for option, id in pairs(optionToId) do
+        if CONFIG.PotionItems[id] then
+            table.insert(selected, option)
+        end
+    end
+    table.sort(selected)
     S.PotionDropdown:SetOptions(options)
     S.PotionDropdown:Set(selected, true)
 end
 
+local function getPotionTool(itemId)
+    for _, tool in ipairs(getAllTools()) do
+        if tostring(tool:GetAttribute("ConsumableId") or "") == tostring(itemId) then
+            return tool
+        end
+    end
+    return nil
+end
+
+local function movePotionToToolSlot(itemId)
+    local bagSlots = getPlayerDataValue("BagSlots")
+    local toolSlots = getPlayerDataValue("ToolSlots")
+    if type(bagSlots) ~= "table" or type(toolSlots) ~= "table" then
+        return false
+    end
+
+    local bagSlotId
+    for index, slot in ipairs(bagSlots) do
+        if type(slot) == "table" and slot.ItemType == "Consumable" and tostring(slot.ItemId) == tostring(itemId) then
+            bagSlotId = tonumber(slot.SlotId) or index
+            break
+        end
+    end
+    if not bagSlotId then
+        return false
+    end
+
+    local emptyToolSlotId
+    for index, slot in ipairs(toolSlots) do
+        if type(slot) == "table" and slot.ItemId == nil then
+            emptyToolSlotId = tonumber(slot.SlotId) or index
+            break
+        end
+    end
+    if not emptyToolSlotId then
+        return false
+    end
+
+    local ok = invokePlayerRemote("MoveItem", "BagSlots", bagSlotId, "ToolSlots", emptyToolSlotId)
+    if not ok then
+        return false
+    end
+    task.wait(0.25)
+    return getPotionTool(itemId) ~= nil
+end
+
 local function useSelectedPotions()
-    if not CONFIG.AutoUsePotions or os.clock() - S.LastPotionUse < CONFIG.PotionInterval then
+    if not CONFIG.AutoUsePotions or S.PotionBusy or os.clock() - S.LastPotionUse < CONFIG.PotionInterval then
         return
     end
     local humanoid = S.Humanoid
@@ -1583,28 +1811,65 @@ local function useSelectedPotions()
     if not humanoid or humanoid.Health <= 0 or not backpack then
         return
     end
-    for _, tool in ipairs(getAllTools()) do
-        if CONFIG.PotionItems[tool.Name] and isPotionTool(tool) and tool.Parent == backpack then
-            local previous = getEquippedTool()
-            local equipped = pcall(function()
-                humanoid:EquipTool(tool)
-            end)
-            if equipped then
-                task.wait(0.15)
-                local activated = tool.Parent == S.Character and pcall(function()
-                    tool:Activate()
-                end)
-                if previous and previous.Parent and previous ~= tool then
-                    pcall(function()
-                        humanoid:EquipTool(previous)
-                    end)
-                end
-                if activated then
-                    S.LastPotionUse = os.clock()
+
+    S.PotionBusy = true
+    task.spawn(function()
+        pcall(function()
+            for itemId, enabled in pairs(CONFIG.PotionItems) do
+                if not S.Running or not CONFIG.AutoUsePotions then
                     return
                 end
+                if enabled then
+                    local tool = getPotionTool(itemId)
+                    if not tool then
+                        movePotionToToolSlot(itemId)
+                        tool = getPotionTool(itemId)
+                    end
+                    if tool and tool.Parent then
+                        local previous = getEquippedTool()
+                        local equipped = tool.Parent == S.Character
+                        if not equipped then
+                            equipped = pcall(function()
+                                humanoid:EquipTool(tool)
+                            end)
+                            if equipped then
+                                task.wait(0.15)
+                            end
+                        end
+                        if equipped and tool.Parent == S.Character and S.Running and CONFIG.AutoUsePotions then
+                            local activated = pcall(function()
+                                tool:Activate()
+                            end)
+                            if activated then
+                                S.LastPotionUse = os.clock()
+                                task.wait(1)
+                            end
+                        end
+                        if previous and previous.Parent and previous ~= tool and previous.Parent ~= S.Character then
+                            pcall(function()
+                                humanoid:EquipTool(previous)
+                            end)
+                        end
+                        if S.LastPotionUse > 0 and os.clock() - S.LastPotionUse < 1.5 then
+                            return
+                        end
+                    end
+                end
             end
-        end
+        end)
+        S.PotionBusy = false
+    end)
+end
+
+local function refreshAutoAssignStatus()
+    if not S.AutoAssignLabel then
+        return
+    end
+    local enabled = getAutoAssignState()
+    if enabled == nil then
+        S.AutoAssignLabel:Set("Auto Assign status: unavailable")
+    else
+        S.AutoAssignLabel:Set("Auto Assign status: " .. (enabled and "Enabled" or "Disabled"))
     end
 end
 
@@ -1640,6 +1905,7 @@ local visualTab = Window:CreateTab({ Name = "Visuals", Icon = "grid" })
 local dashboardTab = Window:CreateTab({ Name = "Dashboard", Icon = "home" })
 local bossTab = Window:CreateTab({ Name = "Bosses", Icon = "grid" })
 local equipmentTab = Window:CreateTab({ Name = "Equipment", Icon = "user" })
+local progressionTab = Window:CreateTab({ Name = "Progression", Icon = "trophy" })
 
 local combatSection = combatTab:CreateSection({ Name = "Combat Settings" })
 combatSection:CreateToggle({
@@ -1788,7 +2054,7 @@ farmSection:CreateButton({
 local bossSection = bossTab:CreateSection({ Name = "Boss Farming" })
 bossSection:CreateToggle({
     Name = "Auto Boss Farm",
-    Description = "Targets enemies identified by boss names or boss attributes.",
+    Description = "Targets bosses recognized from the game's Boss Rune enemy IDs, model names, or boss flags.",
     Default = CONFIG.AutoBossFarm,
     Callback = function(value)
         CONFIG.AutoBossFarm = value
@@ -1796,7 +2062,7 @@ bossSection:CreateToggle({
 })
 bossSection:CreateToggle({
     Name = "Auto World Boss",
-    Description = "Targets enemies identified as world bosses by names or attributes.",
+    Description = "Targets enemies marked or named as world bosses by the live game model.",
     Default = CONFIG.AutoWorldBoss,
     Callback = function(value)
         CONFIG.AutoWorldBoss = value
@@ -1817,8 +2083,24 @@ bossSection:CreateToggle({
         CONFIG.PrioritizeRareEnemies = value
     end,
 })
+S.BossDropdown = bossSection:CreateMultiDropdown({
+    Name = "Bosses to Target",
+    Options = {},
+    Default = {},
+    Searchable = true,
+    Placeholder = "All detected bosses",
+    Callback = function(values)
+        CONFIG.BossEnemies = {}
+        for _, option in ipairs(values) do
+            local enemyId = S.BossOptionMap[option]
+            if enemyId then
+                CONFIG.BossEnemies[enemyId] = true
+            end
+        end
+    end,
+})
 bossSection:CreateDescription({
-    Text = "Boss detection depends on model names or attributes such as IsBoss and IsWorldBoss. If this game stores boss identity only in private config IDs, its mapping must be added before those targets can be recognized.",
+    Text = "Boss Farm uses enemy IDs from the game's Boss Rune config plus live boss tags. Selecting no boss IDs targets every recognized boss. World Boss still requires a world-boss name or model flag.",
 })
 
 local playerSection = playersTab:CreateSection({ Name = "Player Targeting" })
@@ -2079,11 +2361,14 @@ S.PotionDropdown = equipmentSection:CreateMultiDropdown({
     Options = {},
     Default = {},
     Searchable = true,
-    Placeholder = "Select potion tools",
+    Placeholder = "Select owned potions",
     Callback = function(values)
         CONFIG.PotionItems = {}
-        for _, name in ipairs(values) do
-            CONFIG.PotionItems[name] = true
+        for _, option in ipairs(values) do
+            local itemId = S.PotionOptionToId[option]
+            if itemId then
+                CONFIG.PotionItems[itemId] = true
+            end
         end
     end,
 })
@@ -2099,7 +2384,44 @@ equipmentSection:CreateSlider({
     end,
 })
 equipmentSection:CreateDescription({
-    Text = "Weapon ranking and potion use work only when the game exposes usable Tool objects and readable item stats. Traits require the game's trait inventory schema and equip remote, which are not present in this script.",
+    Text = "Potion choices are populated from owned BagSlots and ToolSlots using the game's ConsumableConfig. Selected potions are moved into an empty tool slot when needed, then activated through their normal Tool behavior.",
+})
+
+local progressionSection = progressionTab:CreateSection({ Name = "Stat Point Allocation" })
+local initialAutoAssign = getAutoAssignState()
+local autoAssignInitializing = true
+S.AutoAssignLabel = progressionSection:CreateLabel({
+    Text = initialAutoAssign == nil and "Auto Assign status: Checking" or ("Auto Assign status: " .. (initialAutoAssign and "Enabled" or "Disabled"))
+})
+progressionSection:CreateToggle({
+    Name = "Auto Assign Points",
+    Description = "Uses the game's native ToggleAutoAssignPoints function. It distributes new stat points according to the game's own assignment rules.",
+    Default = initialAutoAssign == true,
+    Callback = function(enabled)
+        if autoAssignInitializing then
+            return
+        end
+        local current = getAutoAssignState()
+        if current ~= nil and current == enabled then
+            refreshAutoAssignStatus()
+            return
+        end
+        local ok, result = invokePlayerRemote("ToggleAutoAssignPoints")
+        if not ok then
+            Window:Toast("Auto Assign failed: " .. tostring(result), 3)
+        end
+        task.delay(0.35, refreshAutoAssignStatus)
+    end,
+})
+autoAssignInitializing = false
+progressionSection:CreateButton({
+    Name = "Refresh Auto Assign Status",
+    Callback = function()
+        refreshAutoAssignStatus()
+    end,
+})
+progressionSection:CreateDescription({
+    Text = "Left Points are the unspent stat points. The game's assignment categories are AttackPoints, HealthPoints, and LoadPoints. This control does not trigger Rebirth.",
 })
 
 local advancedSection = equipmentTab:CreateSection({ Name = "Game-Dependent Systems" })
@@ -2209,6 +2531,51 @@ local function refreshLootItemDropdown()
     end
     S.LootItemDropdown:SetOptions(names)
     S.LootItemDropdown:Set(selected, true)
+end
+
+refreshBossDropdown = function(force)
+    if not S.BossDropdown then
+        return
+    end
+    local selectedIds = {}
+    for enemyId, enabled in pairs(CONFIG.BossEnemies) do
+        if enabled then
+            selectedIds[enemyId] = true
+        end
+    end
+    for _, option in ipairs(S.BossDropdown:Get()) do
+        local enemyId = S.BossOptionMap[option]
+        if enemyId then
+            selectedIds[enemyId] = true
+        end
+    end
+
+    local options = {}
+    local optionMap = {}
+    for enemyId, bossName in pairs(BossEnemyNameById) do
+        local option = string.format("%s  [%s]", bossName, enemyId)
+        optionMap[option] = enemyId
+        table.insert(options, option)
+    end
+    table.sort(options)
+    local signature = table.concat(options, "\1")
+    if not force and signature == S.BossOptionSignature then
+        return
+    end
+    S.BossOptionSignature = signature
+    S.BossOptionMap = optionMap
+
+    local selection = {}
+    CONFIG.BossEnemies = {}
+    for _, option in ipairs(options) do
+        local enemyId = optionMap[option]
+        if selectedIds[enemyId] then
+            table.insert(selection, option)
+            CONFIG.BossEnemies[enemyId] = true
+        end
+    end
+    S.BossDropdown:SetOptions(options)
+    S.BossDropdown:Set(selection, true)
 end
 
 refreshMobDropdown = function(force)
@@ -2342,10 +2709,12 @@ end
 
 refreshMobCache()
 refreshMobDropdown()
+refreshBossDropdown(true)
 refreshPlayerDropdown()
 refreshLootCache()
 refreshLootItemDropdown()
 refreshPotionDropdown()
+refreshAutoAssignStatus()
 
 trackConnection(Players.PlayerAdded:Connect(function()
     task.defer(refreshPlayerDropdown)
@@ -2356,6 +2725,7 @@ end))
 
 task.spawn(function()
     local lastIdleCleanup = 0
+    local lastAutoAssignCheck = 0
 
     while S.Running do
         local root = S.Root
@@ -2425,7 +2795,8 @@ task.spawn(function()
                     tryOpenChest(chestRecord)
                 end
             elseif CONFIG.AutoWorldBoss or CONFIG.AutoBossFarm or CONFIG.AutoFarm then
-                local mode = CONFIG.AutoWorldBoss and "worldboss" or (CONFIG.AutoBossFarm and "boss" or nil)
+                local mode = CONFIG.AutoWorldBoss and CONFIG.AutoBossFarm and "anyboss"
+                    or (CONFIG.AutoWorldBoss and "worldboss" or (CONFIG.AutoBossFarm and "boss" or nil))
                 local mob, distance = findNearestMob(CONFIG.FarmRange, mode)
                 if mob and mob.Root and mob.Root.Parent then
                     local displayName = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
@@ -2453,7 +2824,8 @@ task.spawn(function()
                     end
                 else
                     cancelFarmTween()
-                    S.CurrentTarget = mode == "worldboss" and "No world boss detected" or (mode == "boss" and "No boss detected" or "No enemy in range")
+                    S.CurrentTarget = (mode == "worldboss" and "No world boss detected")
+                        or ((mode == "boss" or mode == "anyboss") and "No boss detected" or "No enemy in range")
                 end
             else
                 cancelFarmTween()
@@ -2489,6 +2861,10 @@ task.spawn(function()
         end
 
         updateDashboard()
+        if os.clock() - lastAutoAssignCheck >= 2 then
+            lastAutoAssignCheck = os.clock()
+            refreshAutoAssignStatus()
+        end
         task.wait(math.clamp(CONFIG.AttackInterval, 0.05, 0.75))
     end
 end)
@@ -2497,6 +2873,7 @@ task.spawn(function()
     while S.Running do
         refreshMobCache()
         refreshMobDropdown()
+        refreshBossDropdown()
 
         if CONFIG.AutoLoot or CONFIG.LootESP or CONFIG.LootESPLabels or CONFIG.AutoChest then
             refreshLootCache()
@@ -2506,7 +2883,7 @@ task.spawn(function()
             S.ChestCache = {}
         end
 
-        task.wait(0.75)
+        task.wait(1.25)
     end
 end)
 
