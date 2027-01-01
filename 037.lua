@@ -251,6 +251,11 @@ local S = {
     LootTweenGoal = nil,
     LootTweenConnection = nil,
     LastWorkspaceMobScan = 0,
+    WorkspaceCandidates = setmetatable({}, { __mode = "k" }),
+    WorkspaceCandidatesSeeded = false,
+    LootMetadataCache = setmetatable({}, { __mode = "k" }),
+    LastDashboardUpdate = 0,
+    LastPotionDropdownRefresh = 0,
     MobCache = {},
     LootCache = {},
     LootAttempts = {},
@@ -296,6 +301,41 @@ local refreshBossDropdown
 local function trackConnection(connection)
     table.insert(S.Connections, connection)
     return connection
+end
+
+local function addWorkspaceCandidate(instance)
+    if instance:IsA("ProximityPrompt") or instance:IsA("ClickDetector") or instance:IsA("Model") then
+        S.WorkspaceCandidates[instance] = true
+    elseif instance:IsA("BasePart") and not instance:FindFirstAncestorOfClass("Model") then
+        S.WorkspaceCandidates[instance] = true
+    end
+end
+
+trackConnection(Workspace.DescendantAdded:Connect(addWorkspaceCandidate))
+trackConnection(Workspace.DescendantRemoving:Connect(function(instance)
+    S.WorkspaceCandidates[instance] = nil
+    S.LootMetadataCache[instance] = nil
+end))
+
+local function seedWorkspaceCandidates()
+    if S.WorkspaceCandidatesSeeded then
+        return
+    end
+    S.WorkspaceCandidatesSeeded = true
+    local stack = Workspace:GetChildren()
+    local scanned = 0
+    while #stack > 0 do
+        local instance = table.remove(stack)
+        addWorkspaceCandidate(instance)
+        scanned = scanned + 1
+        for _, child in ipairs(instance:GetChildren()) do
+            stack[#stack + 1] = child
+        end
+        if scanned % 350 == 0 then
+            task.wait()
+        end
+    end
+    table.clear(stack)
 end
 
 local function cancelFarmTween()
@@ -869,14 +909,18 @@ local function refreshMobCache()
         end
     end
 
-    if os.clock() - S.LastWorkspaceMobScan >= 1.5 then
+    if os.clock() - S.LastWorkspaceMobScan >= 2.5 then
         S.LastWorkspaceMobScan = os.clock()
-        for _, instance in ipairs(Workspace:GetDescendants()) do
-            if instance:IsA("Model") then
+        for instance in pairs(S.WorkspaceCandidates) do
+            if instance.Parent and instance:IsA("Model") then
                 local actorId = instance:FindFirstChild("ActorId")
                 local actorValue = actorId and actorId:IsA("StringValue") and actorId.Value
-                local configuredId = getModelValue(instance, "EnemyId") or getModelValue(instance, "EnemyID") or getModelValue(instance, "ConfigId")
-                if (actorValue and actorValue:match("^Enemy_")) or (configuredId and configuredId:match("^%d+_%d+_%d+$")) then
+                local configuredId = instance:GetAttribute("EnemyId") or instance:GetAttribute("EnemyID")
+                    or instance:GetAttribute("ConfigId") or instance:GetAttribute("ConfigID")
+                if configuredId == nil then
+                    configuredId = getModelValue(instance, "EnemyId") or getModelValue(instance, "EnemyID") or getModelValue(instance, "ConfigId")
+                end
+                if (actorValue and actorValue:match("^Enemy_")) or (configuredId and tostring(configuredId):match("^%d+_%d+_%d+$")) then
                     addMobRecord(cache, seenModels, instance, actorValue or instance.Name)
                 end
             end
@@ -1020,6 +1064,16 @@ local function isRareRecord(record)
     return flag == true or tostring(flag):lower() == "true"
 end
 
+local function refreshMobTraits(record, now)
+    if record.TraitsAt and now - record.TraitsAt < 1 then
+        return
+    end
+    record.WorldBoss = isWorldBossRecord(record)
+    record.Boss = isBossRecord(record) or record.WorldBoss
+    record.Rare = isRareRecord(record)
+    record.TraitsAt = now
+end
+
 local function findNearestMob(range, mode)
     local root = S.Root
     if not root or not root.Parent then
@@ -1041,9 +1095,11 @@ local function findNearestMob(range, mode)
                 local targetRoot = record.Root
                 local alive = not humanoid or humanoid.Health > 0
                 if model and model.Parent and alive and targetRoot and targetRoot.Parent then
-                    local worldBoss = isWorldBossRecord(record)
-                    local boss = isBossRecord(record) or worldBoss
-                    local rare = isRareRecord(record)
+                    local now = os.clock()
+                    refreshMobTraits(record, now)
+                    local worldBoss = record.WorldBoss
+                    local boss = record.Boss
+                    local rare = record.Rare
                     local selectedBosses = next(CONFIG.BossEnemies) ~= nil
                     local matchesMode = mode == nil
                         or (mode == "boss" and boss and (not selectedBosses or CONFIG.BossEnemies[record.Key]))
@@ -1190,18 +1246,51 @@ local function getLootContainer(interaction)
     return nil
 end
 
+local LootMetadataNames = {
+    ItemId = true, DropId = true, LootId = true, MaterialId = true, ConsumableId = true,
+    DisplayName = true, ItemName = true, Name = true, Rarity = true, Quality = true,
+    Tier = true, ItemRarity = true, ItemType = true, Type = true, Category = true,
+    ItemCategory = true, EnemyName = true, IsChest = true, Chest = true,
+    ChestType = true, ChestName = true,
+}
+
 local function getLootMetadata(item, names)
-    local value = getMetadata(item, names)
-    if value ~= nil or not item then
-        return value
+    if not item then
+        return nil
     end
 
-    for _, descendant in ipairs(item:GetDescendants()) do
-        for _, name in ipairs(names) do
-            local descendantValue = descendant:GetAttribute(name)
-            if descendantValue ~= nil and tostring(descendantValue) ~= "" then
-                return descendantValue
+    local now = os.clock()
+    local cached = S.LootMetadataCache[item]
+    if not cached or now - cached.Time >= 1.25 then
+        local values = {}
+        local directAttributes = item:GetAttributes()
+        for name, value in pairs(directAttributes) do
+            if LootMetadataNames[name] and value ~= nil and tostring(value) ~= "" then
+                values[name] = value
             end
+        end
+
+        for _, descendant in ipairs(item:GetDescendants()) do
+            if descendant:IsA("ValueBase") and LootMetadataNames[descendant.Name] and values[descendant.Name] == nil then
+                local value = descendant.Value
+                if value ~= nil and tostring(value) ~= "" then
+                    values[descendant.Name] = value
+                end
+            end
+            for name, value in pairs(descendant:GetAttributes()) do
+                if LootMetadataNames[name] and values[name] == nil and value ~= nil and tostring(value) ~= "" then
+                    values[name] = value
+                end
+            end
+        end
+        cached = { Time = now, Values = values }
+        S.LootMetadataCache[item] = cached
+    end
+
+    for _, name in ipairs(names) do
+        local value = cached.Values[name]
+        if value ~= nil and tostring(value) ~= "" then
+            return value
         end
     end
     return nil
@@ -1257,7 +1346,7 @@ local function lootPassesFilter(item)
         tostring(itemId or ""),
     }
     for _, attributeName in ipairs({ "DisplayName", "EnemyName", "ItemName", "Rarity" }) do
-        local value = getMetadata(item, { attributeName })
+        local value = getLootMetadata(item, { attributeName })
         if value ~= nil then
             table.insert(terms, tostring(value))
         end
@@ -1289,44 +1378,54 @@ local function refreshLootCache()
     local cache = {}
     local chestCache = {}
 
-    for _, instance in ipairs(Workspace:GetDescendants()) do
-        if instance:IsA("ProximityPrompt") or instance:IsA("ClickDetector") then
-            local item = getLootContainer(instance)
-            if item and item.Parent then
-                if isChestItem(item) then
-                    local record = chestCache[item] or { Object = item }
-                    if instance:IsA("ProximityPrompt") then
-                        record.Prompt = instance
+    for instance in pairs(S.WorkspaceCandidates) do
+        if instance.Parent then
+            if instance:IsA("ProximityPrompt") or instance:IsA("ClickDetector") then
+                local item = getLootContainer(instance)
+                if item and item.Parent then
+                    if isChestItem(item) then
+                        local record = chestCache[item] or { Object = item }
+                        if instance:IsA("ProximityPrompt") then
+                            record.Prompt = instance
+                        else
+                            record.ClickDetector = instance
+                        end
+                        chestCache[item] = record
                     else
-                        record.ClickDetector = instance
+                        local record = cache[item] or { Object = item }
+                        if instance:IsA("ProximityPrompt") then
+                            record.Prompt = instance
+                        else
+                            record.ClickDetector = instance
+                        end
+                        cache[item] = record
                     end
-                    chestCache[item] = record
-                else
-                    local record = cache[item] or { Object = item }
-                    if instance:IsA("ProximityPrompt") then
-                        record.Prompt = instance
-                    else
-                        record.ClickDetector = instance
-                    end
-                    cache[item] = record
                 end
-            end
-        elseif instance:IsA("Model") or (instance:IsA("BasePart") and not instance:FindFirstAncestorOfClass("Model")) then
-            local item = instance
-            local itemId = getLootMetadata(item, { "ItemId", "DropId", "LootId", "MaterialId", "ConsumableId" })
-            local itemType = getLootMetadata(item, { "ItemType", "Type", "Category", "ItemCategory" })
-            local mappedId = itemId and LootNameById[tostring(itemId)]
-            local mappedName = LootNameById[item.Name]
-            local normalizedType = string.lower(tostring(itemType or ""))
-            local nameText = string.lower(tostring(item.Name or ""))
-            local looksLikeDrop = itemId ~= nil or mappedId ~= nil or mappedName ~= nil
-                or normalizedType == "material" or normalizedType == "consumable"
-                or nameText:find("loot", 1, true) ~= nil
-                or nameText:find("drop", 1, true) ~= nil
-                or nameText:find("rune", 1, true) ~= nil
-                or nameText:find("material", 1, true) ~= nil
-            if looksLikeDrop and item.Parent and not isChestItem(item) then
-                cache[item] = cache[item] or { Object = item }
+            elseif instance:IsA("Model") or (instance:IsA("BasePart") and not instance:FindFirstAncestorOfClass("Model")) then
+                local item = instance
+                local nameText = string.lower(item.Name)
+                local looksLikeNamedDrop = nameText:find("loot", 1, true) ~= nil
+                    or nameText:find("drop", 1, true) ~= nil
+                    or nameText:find("rune", 1, true) ~= nil
+                    or nameText:find("material", 1, true) ~= nil
+                local attributes = item:GetAttributes()
+                local directItemId = attributes.ItemId or attributes.DropId or attributes.LootId
+                    or attributes.MaterialId or attributes.ConsumableId
+                local directItemType = attributes.ItemType or attributes.Type or attributes.Category or attributes.ItemCategory
+                local mappedObjectName = LootNameById[item.Name] ~= nil
+                if looksLikeNamedDrop or mappedObjectName or directItemId ~= nil or directItemType ~= nil then
+                    local itemId = getLootMetadata(item, { "ItemId", "DropId", "LootId", "MaterialId", "ConsumableId" })
+                    local itemType = getLootMetadata(item, { "ItemType", "Type", "Category", "ItemCategory" })
+                    local mappedId = itemId and LootNameById[tostring(itemId)]
+                    local mappedName = LootNameById[item.Name]
+                    local normalizedType = string.lower(tostring(itemType or ""))
+                    local looksLikeDrop = itemId ~= nil or mappedId ~= nil or mappedName ~= nil
+                        or normalizedType == "material" or normalizedType == "consumable"
+                        or looksLikeNamedDrop
+                    if looksLikeDrop and not isChestItem(item) then
+                        cache[item] = cache[item] or { Object = item }
+                    end
+                end
             end
         end
     end
@@ -1843,6 +1942,10 @@ local function updateLootESP()
             end
             S.LootBillboards[item] = nil
         end
+    end
+
+    if not CONFIG.LootESP and not CONFIG.LootESPLabels then
+        return
     end
 
     for item in pairs(S.LootCache) do
@@ -3015,6 +3118,11 @@ local function updateDashboard()
     if not S.StatusLabel then
         return
     end
+    local now = os.clock()
+    if now - S.LastDashboardUpdate < 0.5 then
+        return
+    end
+    S.LastDashboardUpdate = now
     local active = {}
     if CONFIG.AutoAttack then table.insert(active, "Attack") end
     if CONFIG.AutoFarm then table.insert(active, "Farm") end
@@ -3042,6 +3150,7 @@ local function updateDashboard()
     S.StatsLabel:Set(string.format("Defeated: %d  |  Loot collected: %d  |  Session: %02d:%02d:%02d", S.Kills, S.LootCollected, hours, minutes, seconds))
 end
 
+seedWorkspaceCandidates()
 refreshMobCache()
 refreshMobDropdown()
 refreshBossDropdown(true)
@@ -3193,7 +3302,10 @@ task.spawn(function()
                     equipBestWeapon()
                 end
                 useSelectedPotions()
-                refreshPotionDropdown()
+                if now - S.LastPotionDropdownRefresh >= 8 then
+                    S.LastPotionDropdownRefresh = now
+                    refreshPotionDropdown()
+                end
             end
         end
 
@@ -3220,7 +3332,7 @@ task.spawn(function()
             S.ChestCache = {}
         end
 
-        task.wait(1.25)
+        task.wait(1.75)
     end
 end)
 
