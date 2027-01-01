@@ -88,7 +88,6 @@ local CONFIG = {
     GodMode = false,
 }
 
-
 local CONFIG_PATH = "BloxLoot_Config.json"
 
 local function listFromMap(map)
@@ -729,7 +728,6 @@ local function getMobOptionLabel(key, records)
     return string.format("%s  [%s]", name, tostring(key))
 end
 
-
 local function getMetadata(instance, names)
     if not instance then
         return nil
@@ -1130,17 +1128,18 @@ local function findNearestLoot()
     for item, record in pairs(S.LootCache) do
         local position = getLootPosition(item)
         if position and lootPassesFilter(item) then
-            local effectiveRange = CONFIG.LootRange
+            local interactionRange = 0
             local prompt = record.Prompt
-            if prompt and prompt.Parent then
-                effectiveRange = math.min(effectiveRange, prompt.MaxActivationDistance)
+            if prompt and prompt.Parent and prompt.Enabled then
+                interactionRange = math.max(interactionRange, prompt.MaxActivationDistance)
             end
             local clickDetector = record.ClickDetector
-            if clickDetector and clickDetector.Parent then
-                effectiveRange = math.min(effectiveRange, clickDetector.MaxActivationDistance)
+            if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
+                interactionRange = math.max(interactionRange, clickDetector.MaxActivationDistance)
             end
+            local effectiveRange = math.min(CONFIG.LootRange, interactionRange)
             local distance = (position - origin).Magnitude
-            if distance <= effectiveRange and distance <= bestDistance then
+            if effectiveRange > 0 and distance <= effectiveRange and distance <= bestDistance then
                 bestRecord = record
                 bestDistance = distance
             end
@@ -1150,43 +1149,72 @@ local function findNearestLoot()
     return bestRecord, bestDistance
 end
 
+local function runPrompt(prompt)
+    if not prompt or not prompt.Parent or not prompt.Enabled then
+        return false
+    end
+
+    local began = pcall(function()
+        prompt:InputHoldBegin()
+    end)
+    if not began then
+        return false
+    end
+
+    task.spawn(function()
+        local holdDuration = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 3)
+        if holdDuration > 0 then
+            task.wait(holdDuration)
+        end
+        if prompt.Parent then
+            pcall(function()
+                prompt:InputHoldEnd()
+            end)
+        end
+    end)
+    return true
+end
+
 local function tryPickup(record)
     if not record or not record.Object or not record.Object.Parent then
         return
     end
 
+    local item = record.Object
+    local position = getLootPosition(item)
+    local root = S.Root
+    if not position or not root or not root.Parent then
+        return
+    end
+
     local now = os.clock()
-    local lastAttempt = S.LootAttempts[record.Object]
+    local lastAttempt = S.LootAttempts[item]
     if lastAttempt and now - lastAttempt < math.max(CONFIG.LootDelay, 0.25) then
         return
     end
-    S.LootAttempts[record.Object] = now
-    S.PendingLoot[record.Object] = {
-        Time = now,
-        Name = getLootDisplayName(record.Object),
-    }
 
+    local distance = (position - root.Position).Magnitude
     local prompt = record.Prompt
-    if prompt and prompt.Parent and prompt.Enabled then
-        task.spawn(function()
-            local holdDuration = math.clamp(prompt.HoldDuration, 0, 3)
-            pcall(function()
-                prompt:InputHoldBegin()
-                if holdDuration > 0 then
-                    task.wait(holdDuration)
-                end
-                prompt:InputHoldEnd()
-            end)
-        end)
+    local clickDetector = record.ClickDetector
+    local usedPrompt = prompt and prompt.Parent and prompt.Enabled
+        and distance <= prompt.MaxActivationDistance and runPrompt(prompt)
+
+    local usedClick = false
+    if not usedPrompt and clickDetector and clickDetector.Parent
+        and type(fireclickdetector) == "function"
+        and distance <= clickDetector.MaxActivationDistance then
+        usedClick = pcall(fireclickdetector, clickDetector)
+    end
+
+    if not usedPrompt and not usedClick then
         return
     end
 
-    local clickDetector = record.ClickDetector
-    if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
-        pcall(fireclickdetector, clickDetector)
-    else
-        S.PendingLoot[record.Object] = nil
-    end
+    S.LootAttempts[item] = now
+    S.PendingLoot[item] = {
+        Time = now,
+        Name = getLootDisplayName(item),
+    }
 end
 
 local function getChestRootPart(item)
@@ -1203,15 +1231,16 @@ local function getChestRootPart(item)
 end
 
 local function getChestInteractionRange(record)
+    local range = 0
     local prompt = record and record.Prompt
-    if prompt and prompt.Parent then
-        return prompt.MaxActivationDistance
+    if prompt and prompt.Parent and prompt.Enabled then
+        range = math.max(range, prompt.MaxActivationDistance)
     end
     local clickDetector = record and record.ClickDetector
-    if clickDetector and clickDetector.Parent then
-        return clickDetector.MaxActivationDistance
+    if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
+        range = math.max(range, clickDetector.MaxActivationDistance)
     end
-    return 10
+    return range > 0 and range or 10
 end
 
 local function findNearestChest()
@@ -1263,22 +1292,16 @@ local function tryOpenChest(record)
     if distance > CONFIG.ChestRange or distance > interactionRange then
         return
     end
-    S.ChestAttempts[record.Object] = now
-
-    if prompt and prompt.Parent and prompt.Enabled then
-        task.spawn(function()
-            pcall(function()
-                prompt:InputHoldBegin()
-                if prompt.HoldDuration > 0 then
-                    task.wait(math.clamp(prompt.HoldDuration, 0, 3))
-                end
-                prompt:InputHoldEnd()
-            end)
-        end)
-        return
+    local usedPrompt = prompt and prompt.Parent and prompt.Enabled
+        and distance <= prompt.MaxActivationDistance and runPrompt(prompt)
+    local usedClick = false
+    if not usedPrompt and clickDetector and clickDetector.Parent
+        and type(fireclickdetector) == "function"
+        and distance <= clickDetector.MaxActivationDistance then
+        usedClick = pcall(fireclickdetector, clickDetector)
     end
-    if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
-        pcall(fireclickdetector, clickDetector)
+    if usedPrompt or usedClick then
+        S.ChestAttempts[record.Object] = now
     end
 end
 
@@ -1321,7 +1344,6 @@ local function updatePlayerESP()
         end
     end
 end
-
 
 local function getLootAdornee(item)
     if item and item:IsA("BasePart") then
@@ -1446,7 +1468,6 @@ local function applyGodMode()
     end
 end
 
-
 local function getToolStat(tool, names)
     if not tool then
         return nil
@@ -1565,27 +1586,31 @@ local function useSelectedPotions()
     for _, tool in ipairs(getAllTools()) do
         if CONFIG.PotionItems[tool.Name] and isPotionTool(tool) and tool.Parent == backpack then
             local previous = getEquippedTool()
-            local activated = pcall(function()
+            local equipped = pcall(function()
                 humanoid:EquipTool(tool)
-                task.wait(0.15)
-                tool:Activate()
             end)
-            if previous and previous.Parent and previous ~= tool then
-                pcall(function()
-                    humanoid:EquipTool(previous)
+            if equipped then
+                task.wait(0.15)
+                local activated = tool.Parent == S.Character and pcall(function()
+                    tool:Activate()
                 end)
-            end
-            if activated then
-                S.LastPotionUse = os.clock()
-                return
+                if previous and previous.Parent and previous ~= tool then
+                    pcall(function()
+                        humanoid:EquipTool(previous)
+                    end)
+                end
+                if activated then
+                    S.LastPotionUse = os.clock()
+                    return
+                end
             end
         end
     end
 end
 
 Window = Library:CreateWindow({
-    Title = "Blox Loot",
-    Subtitle = "Combat  /  Farm  /  Loot",
+    Title = "[V13] Blox Loot",
+    Subtitle = "By Ovei",
     Icon = "home",
     Width = 680,
     Height = 440,
@@ -2082,9 +2107,6 @@ advancedSection:CreateDescription({
     Text = "Auto Equip Best Traits — not wired: trait storage and equip remote are not present in the supplied source.",
 })
 advancedSection:CreateDescription({
-    Text = "Auto Rebirth — not wired: rebirth requirements and server remote are not present in the supplied source.",
-})
-advancedSection:CreateDescription({
     Text = "Auto Quest Claim — not wired: quest state and claim remote are not present in the supplied source.",
 })
 
@@ -2145,7 +2167,7 @@ local configSection = dashboardTab:CreateSection({ Name = "Configuration" })
 configSection:CreateButton({
     Name = "Save Configuration",
     Callback = function()
-        local ok, message = saveConfig()
+        local _, message = saveConfig()
         Window:Toast(message, 3)
     end,
 })
@@ -2157,7 +2179,6 @@ configSection:CreateButton({
         Window:Toast(message .. (ok and " — restart recommended" or ""), 3)
     end,
 })
-
 
 local function refreshLootItemDropdown()
     if not S.LootItemDropdown then
@@ -2257,7 +2278,10 @@ local function refreshPlayerDropdown()
     end
     table.sort(options)
 
-    local selectedBefore = S.PlayerDropdown:Get()
+    local selectedBefore = {}
+    for _, option in ipairs(S.PlayerDropdown:Get()) do
+        table.insert(selectedBefore, option)
+    end
     if #selectedBefore == 0 then
         for option, player in pairs(optionMap) do
             if CONFIG.TargetPlayerIds[player.UserId] then
@@ -2284,7 +2308,6 @@ local function refreshPlayerDropdown()
         end
     end
 end
-
 
 local function updateDashboard()
     if not S.StatusLabel then
@@ -2436,8 +2459,17 @@ task.spawn(function()
                 cancelFarmTween()
             end
 
-            if CONFIG.AutoAttack and tool and not attemptedAttack and not CONFIG.AutoFarm and not CONFIG.AutoBossFarm and not CONFIG.AutoWorldBoss then
-                activateTool()
+            if CONFIG.AutoAttack and tool and not attemptedAttack
+                and not targetRoot and not chestRecord
+                and not CONFIG.AutoFarm and not CONFIG.AutoBossFarm and not CONFIG.AutoWorldBoss then
+                local mob, distance = findNearestMob(CONFIG.AttackRange)
+                if mob and mob.Root and mob.Root.Parent and distance <= CONFIG.AttackRange then
+                    S.CurrentTarget = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
+                    S.TargetHumanoid = mob.Humanoid
+                    facePosition(mob.Root.Position)
+                    activateTool()
+                    attemptedAttack = true
+                end
             end
 
             local now = os.clock()
@@ -2507,4 +2539,4 @@ task.spawn(function()
     end
 end)
 
-Window:Toast("Blox Loot loaded", 3)
+Window:Toast("[V13] Blox Loot loaded", 3)
