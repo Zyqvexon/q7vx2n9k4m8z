@@ -250,6 +250,8 @@ local S = {
     LootTweenTarget = nil,
     LootTweenGoal = nil,
     LootTweenConnection = nil,
+    LootPriorityActive = false,
+    LootPriorityLabel = nil,
     LastWorkspaceMobScan = 0,
     WorkspaceCandidates = setmetatable({}, { __mode = "k" }),
     WorkspaceCandidatesSeeded = false,
@@ -425,6 +427,8 @@ local function stop(unloadWindow)
     end
 
     S.Running = false
+    S.LootPriorityActive = false
+    S.LootPriorityLabel = nil
     cancelFarmTween()
     cancelLootTween()
     restoreGodMode()
@@ -468,6 +472,8 @@ local function bindCharacter(character)
     S.OriginalWalkSpeed = nil
     S.GodMaxHealthBefore = nil
     S.GodApplied = false
+    S.LootPriorityActive = false
+    S.LootPriorityLabel = nil
     cancelFarmTween()
     cancelLootTween()
 
@@ -501,6 +507,8 @@ trackConnection(LocalPlayer.CharacterRemoving:Connect(function(character)
         S.OriginalWalkSpeed = nil
         S.GodMaxHealthBefore = nil
         S.GodApplied = false
+        S.LootPriorityActive = false
+            S.LootPriorityLabel = nil
         cancelFarmTween()
         cancelLootTween()
     end
@@ -1531,13 +1539,8 @@ end
 
 local function moveToLoot(record, targetPosition, interactionRange)
     local root = S.Root
-    if not root or not root.Parent or not targetPosition then
-        return false
-    end
-
-    if (CONFIG.AutoFarm or CONFIG.AutoBossFarm or CONFIG.AutoWorldBoss)
-        and S.CurrentTarget ~= "Idle" and S.CurrentTarget ~= "No enemy in range"
-        and S.CurrentTarget ~= "No boss detected" and S.CurrentTarget ~= "No world boss detected" then
+    if not S.Running or not S.LootPriorityActive or not root or not root.Parent
+        or not targetPosition or not record or not record.Object or not record.Object.Parent then
         return false
     end
 
@@ -1552,7 +1555,7 @@ local function moveToLoot(record, targetPosition, interactionRange)
         horizontal = horizontal.Unit
     end
 
-    local standOff = math.clamp((interactionRange > 0 and interactionRange or 8) * 0.65, 2.5, 5)
+    local standOff = math.clamp((interactionRange > 0 and interactionRange or 6) * 0.45, 1, 4)
     local destination = targetPosition + horizontal * standOff
     local rootOffset = (S.Humanoid and S.Humanoid.HipHeight or 2) + root.Size.Y * 0.5
 
@@ -1571,23 +1574,17 @@ local function moveToLoot(record, targetPosition, interactionRange)
         and S.LootTween.PlaybackState == Enum.PlaybackState.Playing
         and S.LootTweenGoal
         and (goal.Position - S.LootTweenGoal.Position).Magnitude < 2 then
-        return true
+        return true, S.LootTween
     end
 
+    cancelFarmTween()
     cancelLootTween()
-    if CONFIG.FarmMovement == "Teleport" then
-        pcall(function()
-            root.CFrame = goal
-        end)
-        return true
-    end
-
     local distance = (goal.Position - root.Position).Magnitude
     if distance <= 1 then
-        return true
+        return true, nil
     end
 
-    local duration = math.clamp(distance / math.max(CONFIG.FarmTweenSpeed, 30), 0.15, 3.5)
+    local duration = math.clamp(distance / math.max(CONFIG.FarmTweenSpeed, 30), 0.15, 5)
     local tween = TweenService:Create(
         root,
         TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
@@ -1605,10 +1602,10 @@ local function moveToLoot(record, targetPosition, interactionRange)
         end
     end)
     tween:Play()
-    return true
+    return true, tween
 end
 
-local function findNearestLoot()
+local function findNearestLoot(excluded)
     local root = S.Root
     if not root or not root.Parent then
         return nil, math.huge
@@ -1617,14 +1614,21 @@ local function findNearestLoot()
     local bestRecord
     local bestDistance = CONFIG.LootRange
     local origin = root.Position
+    local now = os.clock()
+    local retryDelay = math.max(CONFIG.LootDelay, 1)
 
     for item, record in pairs(S.LootCache) do
-        local position = getLootInteractionPosition(record)
-        if position and item.Parent and lootPassesFilter(item) then
-            local distance = (position - origin).Magnitude
-            if distance <= CONFIG.LootRange and distance < bestDistance then
-                bestRecord = record
-                bestDistance = distance
+        local lastAttempt = S.LootAttempts[item]
+        if item.Parent and not (excluded and excluded[item])
+            and (not lastAttempt or now - lastAttempt >= retryDelay)
+            and getLootInteractionRange(record) > 0 and lootPassesFilter(item) then
+            local position = getLootInteractionPosition(record)
+            if position then
+                local distance = (position - origin).Magnitude
+                if distance <= CONFIG.LootRange and distance < bestDistance then
+                    bestRecord = record
+                    bestDistance = distance
+                end
             end
         end
     end
@@ -1651,17 +1655,15 @@ local function runPrompt(prompt)
         return false
     end
 
-    task.spawn(function()
-        local holdDuration = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 3)
-        if holdDuration > 0 then
-            task.wait(holdDuration + 0.05)
-        end
-        if prompt.Parent then
-            pcall(function()
-                prompt:InputHoldEnd()
-            end)
-        end
-    end)
+    local holdDuration = math.clamp(tonumber(prompt.HoldDuration) or 0, 0, 3)
+    if holdDuration > 0 then
+        task.wait(holdDuration + 0.05)
+    end
+    if prompt.Parent then
+        pcall(function()
+            prompt:InputHoldEnd()
+        end)
+    end
     return true
 end
 
@@ -1701,34 +1703,96 @@ local function triggerLootTouch(item)
 end
 
 local function tryPickup(record)
-    if not record or not record.Object or not record.Object.Parent then
-        return
+    if not S.Running or not S.LootPriorityActive or not record
+        or not record.Object or not record.Object.Parent then
+        return false
     end
 
     local item = record.Object
-    local position = getLootInteractionPosition(record)
     local root = S.Root
-    if not position or not root or not root.Parent then
-        return
-    end
-
-    local now = os.clock()
-    local lastAttempt = S.LootAttempts[item]
-    if lastAttempt and now - lastAttempt < math.max(CONFIG.LootDelay, 0.25) then
-        return
+    local interactionRange = getLootInteractionRange(record)
+    if not root or not root.Parent or interactionRange <= 0 then
+        return false
     end
 
     local prompt = record.Prompt
     local clickDetector = record.ClickDetector
-    local interactionRange = getLootInteractionRange(record)
-    if interactionRange <= 0 then
-        return
+    local function getActivationRange()
+        local range = 0
+        if prompt and prompt.Parent and prompt.Enabled then
+            range = math.max(range, tonumber(prompt.MaxActivationDistance) or 0)
+        end
+        if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
+            range = math.max(range, tonumber(clickDetector.MaxActivationDistance) or 0)
+        end
+        if range <= 0 and type(firetouchinterest) == "function" then
+            range = 6
+        end
+        return range
     end
 
+    local position = getLootInteractionPosition(record)
+    if not position then
+        return false
+    end
+
+    local activationRange = getActivationRange()
     local distance = (position - root.Position).Magnitude
-    if distance > math.max(2, interactionRange - 1) then
-        moveToLoot(record, position, interactionRange)
-        return
+    if distance > math.max(1.5, activationRange - 0.5) then
+        local moved, tween = moveToLoot(record, position, activationRange)
+        if not moved then
+            return false
+        end
+
+        if tween then
+            local deadline = os.clock() + 5.5
+            while S.Running and CONFIG.AutoLoot and S.LootPriorityActive
+                and item.Parent and root.Parent and tween.PlaybackState == Enum.PlaybackState.Playing
+                and os.clock() < deadline do
+                task.wait(0.05)
+            end
+            if tween.PlaybackState == Enum.PlaybackState.Playing then
+                cancelLootTween()
+                return false
+            end
+        end
+    end
+
+    if not S.Running or not CONFIG.AutoLoot or not S.LootPriorityActive
+        or not item.Parent or not root.Parent then
+        cancelLootTween()
+        return not item.Parent
+    end
+
+    position = getLootInteractionPosition(record)
+    if not position then
+        return false
+    end
+
+    distance = (position - root.Position).Magnitude
+    activationRange = getActivationRange()
+    if distance > activationRange + 0.5 then
+        local moved, retryTween = moveToLoot(record, position, activationRange)
+        if not moved then
+            return false
+        end
+        if retryTween then
+            local deadline = os.clock() + 5.5
+            while S.Running and CONFIG.AutoLoot and S.LootPriorityActive
+                and item.Parent and root.Parent and retryTween.PlaybackState == Enum.PlaybackState.Playing
+                and os.clock() < deadline do
+                task.wait(0.05)
+            end
+            if retryTween.PlaybackState == Enum.PlaybackState.Playing then
+                cancelLootTween()
+                return false
+            end
+        end
+        if not item.Parent or not root.Parent then
+            return not item.Parent
+        end
+        position = getLootInteractionPosition(record)
+        distance = position and (position - root.Position).Magnitude or math.huge
     end
 
     cancelLootTween()
@@ -1748,15 +1812,24 @@ local function tryPickup(record)
         usedTouch = triggerLootTouch(item)
     end
 
+    local now = os.clock()
+    S.LootAttempts[item] = now
     if not usedPrompt and not usedClick and not usedTouch then
-        return
+        return false
     end
 
-    S.LootAttempts[item] = now
     S.PendingLoot[item] = {
         Time = now,
         Name = getLootDisplayName(item),
     }
+
+    local confirmUntil = now + 1.25
+    while S.Running and CONFIG.AutoLoot and item.Parent
+        and item:IsDescendantOf(Workspace) and os.clock() < confirmUntil do
+        task.wait(0.08)
+    end
+
+    return not item.Parent or not item:IsDescendantOf(Workspace) or usedPrompt or usedClick or usedTouch
 end
 
 local function getChestRootPart(item)
@@ -2648,7 +2721,7 @@ lootSection:CreateToggle({
     end,
 })
 lootSection:CreateDescription({
-    Text = "Auto Loot approaches detected drops, then uses their prompt, click interaction, or touch pickup when supported. Pickup All includes every detected drop object.",
+    Text = "Auto Loot pauses Auto Farm and combat movement, approaches detected drops, and activates their prompt, click interaction, or touch pickup when supported. It collects eligible nearby drops before farming resumes. Pickup All includes every detected drop object.",
 })
 
 lootSection:CreateDropdown({
@@ -3176,121 +3249,126 @@ task.spawn(function()
         local humanoid = S.Humanoid
         local tool = getEquippedTool()
         S.TargetHumanoid = nil
-        S.CurrentTarget = "Idle"
+        S.CurrentTarget = S.LootPriorityActive and (S.LootPriorityLabel or "Collecting Loot") or "Idle"
+        local now = os.clock()
 
         if root and root.Parent and humanoid and humanoid.Health > 0 then
-            local targetRoot
-            local attemptedAttack = false
-            local chestRecord
-            local chestDistance = math.huge
-            if CONFIG.AutoChest then
-                chestRecord, chestDistance = findNearestChest()
-            end
-
-            if CONFIG.AutoTargetPlayers then
-                local player, selectedRoot = findNearestPlayer(CONFIG.PlayerRange, true)
-                targetRoot = selectedRoot
-                if player then
-                    S.CurrentTarget = player.Name .. " (Player)"
-                    S.TargetHumanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-                end
-            end
-            if not targetRoot and CONFIG.KillAuraPlayers then
-                local player, auraRoot = findNearestPlayer(CONFIG.KillAuraRange, false)
-                targetRoot = auraRoot
-                if player then
-                    S.CurrentTarget = player.Name .. " (Player)"
-                    S.TargetHumanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-                end
-            end
-
-            if targetRoot and targetRoot.Parent then
-                cancelLootTween()
+            if S.LootPriorityActive then
                 cancelFarmTween()
-                local distance = (targetRoot.Position - root.Position).Magnitude
-                facePosition(targetRoot.Position)
-                if CONFIG.AutoAttack and tool and distance <= CONFIG.AttackRange then
-                    activateTool()
-                    attemptedAttack = true
+            else
+                local targetRoot
+                local attemptedAttack = false
+                local chestRecord
+                local chestDistance = math.huge
+                if CONFIG.AutoChest then
+                    chestRecord, chestDistance = findNearestChest()
                 end
-            elseif chestRecord then
-                cancelLootTween()
-                local chestPart = getChestRootPart(chestRecord.Object)
-                local interactionRange = getChestInteractionRange(chestRecord)
-                S.CurrentTarget = "Chest: " .. getLootDisplayName(chestRecord.Object)
-                attemptedAttack = true
-                if chestPart and chestDistance > math.max(1.5, interactionRange - 1) then
-                    local chestTarget = {
-                        Model = chestRecord.Object,
-                        Root = chestPart,
-                        Humanoid = nil,
-                    }
-                    if CONFIG.FarmMovement == "Teleport" then
-                        cancelFarmTween()
-                        local destination = getMobApproachCFrame(chestTarget)
-                        if destination then
-                            pcall(function()
-                                root.CFrame = destination
-                            end)
-                        end
-                    else
-                        tweenToMob(chestTarget)
+
+                if CONFIG.AutoTargetPlayers then
+                    local player, selectedRoot = findNearestPlayer(CONFIG.PlayerRange, true)
+                    targetRoot = selectedRoot
+                    if player then
+                        S.CurrentTarget = player.Name .. " (Player)"
+                        S.TargetHumanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
                     end
-                else
-                    cancelFarmTween()
-                    tryOpenChest(chestRecord)
                 end
-            elseif CONFIG.AutoWorldBoss or CONFIG.AutoBossFarm or CONFIG.AutoFarm then
-                local mode = CONFIG.AutoWorldBoss and CONFIG.AutoBossFarm and "anyboss"
-                    or (CONFIG.AutoWorldBoss and "worldboss" or (CONFIG.AutoBossFarm and "boss" or nil))
-                local mob, distance = findNearestMob(CONFIG.FarmRange, mode)
-                if mob and mob.Root and mob.Root.Parent then
-                    local displayName = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
-                    S.CurrentTarget = displayName
-                    S.TargetHumanoid = mob.Humanoid
-                    if distance > CONFIG.FarmEngageDistance then
+                if not targetRoot and CONFIG.KillAuraPlayers then
+                    local player, auraRoot = findNearestPlayer(CONFIG.KillAuraRange, false)
+                    targetRoot = auraRoot
+                    if player then
+                        S.CurrentTarget = player.Name .. " (Player)"
+                        S.TargetHumanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+                    end
+                end
+
+                if targetRoot and targetRoot.Parent then
+                    cancelLootTween()
+                    cancelFarmTween()
+                    local distance = (targetRoot.Position - root.Position).Magnitude
+                    facePosition(targetRoot.Position)
+                    if CONFIG.AutoAttack and tool and distance <= CONFIG.AttackRange then
+                        activateTool()
+                        attemptedAttack = true
+                    end
+                elseif chestRecord then
+                    cancelLootTween()
+                    local chestPart = getChestRootPart(chestRecord.Object)
+                    local interactionRange = getChestInteractionRange(chestRecord)
+                    S.CurrentTarget = "Chest: " .. getLootDisplayName(chestRecord.Object)
+                    attemptedAttack = true
+                    if chestPart and chestDistance > math.max(1.5, interactionRange - 1) then
+                        local chestTarget = {
+                            Model = chestRecord.Object,
+                            Root = chestPart,
+                            Humanoid = nil,
+                        }
                         if CONFIG.FarmMovement == "Teleport" then
                             cancelFarmTween()
-                            local destination = getMobApproachCFrame(mob)
+                            local destination = getMobApproachCFrame(chestTarget)
                             if destination then
                                 pcall(function()
                                     root.CFrame = destination
                                 end)
                             end
                         else
-                            tweenToMob(mob)
+                            tweenToMob(chestTarget)
                         end
                     else
                         cancelFarmTween()
-                        facePosition(mob.Root.Position)
-                        if CONFIG.AutoAttack and tool and distance <= CONFIG.AttackRange then
-                            activateTool()
-                            attemptedAttack = true
+                        tryOpenChest(chestRecord)
+                    end
+                elseif CONFIG.AutoWorldBoss or CONFIG.AutoBossFarm or CONFIG.AutoFarm then
+                    local mode = CONFIG.AutoWorldBoss and CONFIG.AutoBossFarm and "anyboss"
+                        or (CONFIG.AutoWorldBoss and "worldboss" or (CONFIG.AutoBossFarm and "boss" or nil))
+                    local mob, distance = findNearestMob(CONFIG.FarmRange, mode)
+                    if mob and mob.Root and mob.Root.Parent then
+                        local displayName = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
+                        S.CurrentTarget = displayName
+                        S.TargetHumanoid = mob.Humanoid
+                        if distance > CONFIG.FarmEngageDistance then
+                            if CONFIG.FarmMovement == "Teleport" then
+                                cancelFarmTween()
+                                local destination = getMobApproachCFrame(mob)
+                                if destination then
+                                    pcall(function()
+                                        root.CFrame = destination
+                                    end)
+                                end
+                            else
+                                tweenToMob(mob)
+                            end
+                        else
+                            cancelFarmTween()
+                            facePosition(mob.Root.Position)
+                            if CONFIG.AutoAttack and tool and distance <= CONFIG.AttackRange then
+                                activateTool()
+                                attemptedAttack = true
+                            end
                         end
+                    else
+                        cancelFarmTween()
+                        S.CurrentTarget = (mode == "worldboss" and "No world boss detected")
+                            or ((mode == "boss" or mode == "anyboss") and "No boss detected" or "No enemy in range")
                     end
                 else
                     cancelFarmTween()
-                    S.CurrentTarget = (mode == "worldboss" and "No world boss detected")
-                        or ((mode == "boss" or mode == "anyboss") and "No boss detected" or "No enemy in range")
                 end
-            else
-                cancelFarmTween()
+
+                if CONFIG.AutoAttack and tool and not attemptedAttack
+                    and not targetRoot and not chestRecord
+                    and not CONFIG.AutoFarm and not CONFIG.AutoBossFarm and not CONFIG.AutoWorldBoss then
+                    local mob, distance = findNearestMob(CONFIG.AttackRange)
+                    if mob and mob.Root and mob.Root.Parent and distance <= CONFIG.AttackRange then
+                        S.CurrentTarget = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
+                        S.TargetHumanoid = mob.Humanoid
+                        facePosition(mob.Root.Position)
+                        activateTool()
+                        attemptedAttack = true
+                    end
+                end
+
             end
 
-            if CONFIG.AutoAttack and tool and not attemptedAttack
-                and not targetRoot and not chestRecord
-                and not CONFIG.AutoFarm and not CONFIG.AutoBossFarm and not CONFIG.AutoWorldBoss then
-                local mob, distance = findNearestMob(CONFIG.AttackRange)
-                if mob and mob.Root and mob.Root.Parent and distance <= CONFIG.AttackRange then
-                    S.CurrentTarget = getMobDisplayName(mob.Key, { mob }) or mob.Model.Name
-                    S.TargetHumanoid = mob.Humanoid
-                    facePosition(mob.Root.Position)
-                    activateTool()
-                    attemptedAttack = true
-                end
-            end
-
-            local now = os.clock()
             if CONFIG.NoAnimLock and now - lastIdleCleanup >= 0.30 then
                 stopIdleAnimations()
                 lastIdleCleanup = now
@@ -3338,14 +3416,32 @@ end)
 
 task.spawn(function()
     while S.Running do
-        if CONFIG.AutoLoot and S.Root then
+        if CONFIG.AutoLoot and S.Root and not S.LootPriorityActive then
             local record = findNearestLoot()
-            if record then
-                tryPickup(record)
+            if record and record.Object and record.Object.Parent then
+                S.LootPriorityActive = true
+                cancelFarmTween()
+                local visited = {}
+                pcall(function()
+                    while S.Running and CONFIG.AutoLoot and record and record.Object and record.Object.Parent do
+                        local item = record.Object
+                        visited[item] = true
+                        S.LootPriorityLabel = "Loot: " .. getLootDisplayName(item)
+                        cancelLootTween()
+                        local ok, collected = pcall(tryPickup, record)
+                        if not ok or not collected then
+                            S.LootAttempts[item] = os.clock()
+                        end
+                        cancelLootTween()
+                        record = findNearestLoot(visited)
+                    end
+                end)
+                S.LootPriorityActive = false
+                S.LootPriorityLabel = nil
             else
                 cancelLootTween()
             end
-        else
+        elseif not CONFIG.AutoLoot or not S.Root then
             cancelLootTween()
         end
         task.wait(math.max(CONFIG.LootDelay, 0.25))
