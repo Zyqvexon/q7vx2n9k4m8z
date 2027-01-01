@@ -188,6 +188,52 @@ end
 
 loadConfig()
 
+local function sanitizeConfig()
+    local bounds = {
+        AttackInterval = { 0.05, 0.50, 0.12 },
+        AttackRange = { 5, 30, 12 },
+        PlayerRange = { 10, 300, 150 },
+        KillAuraRange = { 5, 200, 40 },
+        FarmRange = { 50, 1000, 500 },
+        FarmTweenSpeed = { 20, 250, 100 },
+        FarmStandOff = { 1.5, 8, 2.5 },
+        FarmEngageDistance = { 3, 10, 3.5 },
+        LootRange = { 10, 300, 80 },
+        LootDelay = { 0.25, 2, 0.30 },
+        ChestRange = { 10, 300, 100 },
+        ChestDelay = { 0.25, 2, 0.4 },
+        PotionInterval = { 3, 60, 8 },
+        WalkSpeed = { 16, 120, 25 },
+    }
+
+    for key, range in pairs(bounds) do
+        local value = tonumber(CONFIG[key])
+        if not value or value ~= value then
+            value = range[3]
+        end
+        CONFIG[key] = math.clamp(value, range[1], range[2])
+    end
+
+    if CONFIG.FarmMovement ~= "Tween" and CONFIG.FarmMovement ~= "Teleport" then
+        CONFIG.FarmMovement = "Tween"
+    end
+
+    local rarities = {
+        Any = true,
+        Common = true,
+        Uncommon = true,
+        Rare = true,
+        Epic = true,
+        Legendary = true,
+        Mythic = true,
+    }
+    if not rarities[CONFIG.LootMinRarity] then
+        CONFIG.LootMinRarity = "Any"
+    end
+end
+
+sanitizeConfig()
+
 local S = {
     Running = true,
     Character = nil,
@@ -343,7 +389,7 @@ local function stop(unloadWindow)
     cancelLootTween()
     restoreGodMode()
 
-    if S.Humanoid and S.OriginalWalkSpeed then
+    if S.Humanoid and S.OriginalWalkSpeed ~= nil then
         pcall(function()
             S.Humanoid.WalkSpeed = S.OriginalWalkSpeed
         end)
@@ -1168,7 +1214,7 @@ local function getLootDisplayName(item)
         return configuredName
     end
 
-    local display = getMetadata(item, { "DisplayName", "ItemName", "Name" })
+    local display = getLootMetadata(item, { "DisplayName", "ItemName", "Name" })
     if display ~= nil and tostring(display) ~= "" then
         return tostring(display)
     end
@@ -1230,11 +1276,11 @@ local function isChestItem(item)
     if not item then
         return false
     end
-    local flag = getMetadata(item, { "IsChest", "Chest" })
+    local flag = getLootMetadata(item, { "IsChest", "Chest" })
     if flag == true or tostring(flag):lower() == "true" then
         return true
     end
-    local chestType = getMetadata(item, { "ChestType", "ChestName" })
+    local chestType = getLootMetadata(item, { "ChestType", "ChestName" })
     local text = string.lower(table.concat({ item.Name, tostring(flag or ""), tostring(chestType or "") }, " "))
     return text:find("chest", 1, true) ~= nil
 end
@@ -1493,8 +1539,8 @@ local function runPrompt(prompt)
     end
 
     if type(fireproximityprompt) == "function" then
-        local fired = pcall(fireproximityprompt, prompt)
-        if fired then
+        local fired, result = pcall(fireproximityprompt, prompt)
+        if fired and result ~= false then
             return true
         end
     end
@@ -1594,7 +1640,8 @@ local function tryPickup(record)
     if not usedPrompt and clickDetector and clickDetector.Parent
         and type(fireclickdetector) == "function"
         and distance <= clickDetector.MaxActivationDistance + 0.5 then
-        usedClick = pcall(fireclickdetector, clickDetector)
+        local clicked, result = pcall(fireclickdetector, clickDetector)
+        usedClick = clicked and result ~= false
     end
 
     local usedTouch = false
@@ -1694,7 +1741,8 @@ local function tryOpenChest(record)
     if not usedPrompt and clickDetector and clickDetector.Parent
         and type(fireclickdetector) == "function"
         and distance <= clickDetector.MaxActivationDistance then
-        usedClick = pcall(fireclickdetector, clickDetector)
+        local clicked, result = pcall(fireclickdetector, clickDetector)
+        usedClick = clicked and result ~= false
     end
     if usedPrompt or usedClick then
         S.ChestAttempts[record.Object] = now
@@ -1944,7 +1992,7 @@ end
 
 local function getConsumableDisplayName(itemId)
     local definition = getConsumableDefinition(itemId)
-    return definition and normalizeEnemyName(definition.Name) or tostring(itemId)
+    return definition and tostring(definition.Name or itemId) or tostring(itemId)
 end
 
 local function getOwnedConsumables()
@@ -1953,7 +2001,7 @@ local function getOwnedConsumables()
         if type(slots) ~= "table" then
             return
         end
-        for index, slot in ipairs(slots) do
+        for index, slot in pairs(slots) do
             if type(slot) == "table" and slot.ItemType == "Consumable" and slot.ItemId ~= nil then
                 local id = tostring(slot.ItemId)
                 local definition = getConsumableDefinition(id)
@@ -2057,7 +2105,7 @@ local function movePotionToToolSlot(itemId)
     end
 
     local bagSlotId
-    for index, slot in ipairs(bagSlots) do
+    for index, slot in pairs(bagSlots) do
         if type(slot) == "table" and slot.ItemType == "Consumable" and tostring(slot.ItemId) == tostring(itemId) then
             bagSlotId = tonumber(slot.SlotId) or index
             break
@@ -2068,7 +2116,7 @@ local function movePotionToToolSlot(itemId)
     end
 
     local emptyToolSlotId
-    for index, slot in ipairs(toolSlots) do
+    for index, slot in pairs(toolSlots) do
         if type(slot) == "table" and slot.ItemId == nil then
             emptyToolSlotId = tonumber(slot.SlotId) or index
             break
@@ -2246,7 +2294,7 @@ farmSection:CreateToggle({
 farmSection:CreateDropdown({
     Name = "Farm Movement",
     Options = { "Tween", "Teleport" },
-    Default = "Tween",
+    Default = CONFIG.FarmMovement,
     Callback = function(value)
         CONFIG.FarmMovement = value
         if value ~= "Tween" then
@@ -2765,6 +2813,9 @@ dashboardSection:CreateButton({
         applyWalkSpeed()
         applyGodMode()
         cancelFarmTween()
+        cancelLootTween()
+        S.CurrentTarget = "Idle"
+        S.TargetHumanoid = nil
         Window:Toast("Automation stopped", 2)
     end,
 })
