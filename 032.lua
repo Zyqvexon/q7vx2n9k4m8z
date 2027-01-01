@@ -80,6 +80,7 @@ local lastStatus = "All automations are off."
 local statusParagraph
 local scriptStartedAt = os.clock()
 local creatureRemoteBusy = false
+local sellTravelInProgress = false
 local spearShopBusy = false
 local lastTrainingTapAt = 0
 local creatureEquipChangeRevision = 0
@@ -347,6 +348,72 @@ local function tryAutoTapTrainBonus()
     return "Tapped the free training bonus bubble.", 0.5
 end
 
+local function getCreatureSellPad()
+    local map = Workspace:FindFirstChild("Map")
+    local stall = map and map:FindFirstChild("SellStall")
+    local pad = stall and stall:FindFirstChild("SellPad")
+    if pad and pad:IsA("BasePart") then
+        return pad
+    end
+    return nil
+end
+
+local function getCreatureSellPadRadius(pad)
+    local scale = 0.84
+    local padGui = pad:FindFirstChild("PadGui")
+    local edge = padGui and padGui:FindFirstChild("Edge")
+    if edge and edge:IsA("GuiObject") then
+        local configuredScale = edge.Size.X.Scale
+        if configuredScale > 0 then
+            scale = configuredScale
+        end
+    end
+    return math.min(pad.Size.X, pad.Size.Z) * scale * 0.5 + 1.1
+end
+
+local function isInsideCreatureSellPad(root, pad)
+    if not root or not pad or not pad.Parent then
+        return false
+    end
+    local offset = root.Position - pad.Position
+    local horizontalDistance = Vector2.new(offset.X, offset.Z).Magnitude
+    return horizontalDistance <= getCreatureSellPadRadius(pad)
+        and offset.Y > -2
+        and offset.Y < 8
+end
+
+local function teleportToCreatureSellPad()
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not character or not humanoid or humanoid.Health <= 0 or not root then
+        return false, false, "Waiting for your character."
+    end
+
+    local pad = getCreatureSellPad()
+    if not pad then
+        return false, false, "Waiting for the creature Sell Pad to load."
+    end
+
+    if isInsideCreatureSellPad(root, pad) then
+        return true, false
+    end
+
+    local floorY = pad.Position.Y + pad.Size.Y * 0.5
+    local targetPosition = Vector3.new(
+        pad.Position.X,
+        floorY + humanoid.HipHeight + root.Size.Y * 0.5 + 0.08,
+        pad.Position.Z
+    )
+    local targetRootCFrame = CFrame.new(targetPosition) * (root.CFrame - root.Position)
+    local pivotToRoot = character:GetPivot():ToObjectSpace(root.CFrame)
+
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    character:PivotTo(targetRootCFrame * pivotToRoot:Inverse())
+    return true, true
+end
+
 local function tryAutoSellAllCreatures()
     if isThrowBusy() then
         return nil, 2
@@ -354,7 +421,7 @@ local function tryAutoSellAllCreatures()
     if player:GetAttribute("DataLoaded") ~= true then
         return nil, 5
     end
-    if creatureRemoteBusy then
+    if creatureRemoteBusy or sellTravelInProgress then
         return nil, 2
     end
 
@@ -363,45 +430,79 @@ local function tryAutoSellAllCreatures()
         return "Creature inventory service unavailable.", 10
     end
 
-    creatureRemoteBusy = true
-    local ok, result = invokeRemote(remote, "SellAll", false, nil)
-
-    if ok and type(result) == "table" and result.busy == true then
-        creatureRemoteBusy = false
-        return nil, 4
-    end
-
-    if ok and type(result) == "table" and result.needConfirm then
-        if not featureEnabled.AutoSellAllCreatures then
-            creatureRemoteBusy = false
+    sellTravelInProgress = true
+    local callOk, message, delaySeconds = pcall(function()
+        if stopped or not featureEnabled.AutoSellAllCreatures then
             return nil, 2
         end
-        local confirmationCount = result.count or 0
-        task.wait(0.1)
-        ok, result = invokeRemote(remote, "SellAll", true, confirmationCount)
-    end
+
+        local reachedPad, didTeleport, movementReason = teleportToCreatureSellPad()
+        if not reachedPad then
+            return movementReason or "Waiting for the creature Sell Pad.", 6
+        end
+
+        if didTeleport then
+            setStatus("Moved to the Sell Pad; waiting for its proximity check.")
+            task.wait(0.45)
+        end
+
+        if stopped or not featureEnabled.AutoSellAllCreatures then
+            return nil, 2
+        end
+
+        local root = characterRoot()
+        local pad = getCreatureSellPad()
+        if not isInsideCreatureSellPad(root, pad) then
+            return "Waiting until you are inside the creature Sell Pad.", 3
+        end
+
+        creatureRemoteBusy = true
+        local ok, result = invokeRemote(remote, "SellAll", false, nil)
+
+        if ok and type(result) == "table" and result.busy == true then
+            return nil, 4
+        end
+
+        if ok and type(result) == "table" and result.needConfirm then
+            if not featureEnabled.AutoSellAllCreatures then
+                return nil, 2
+            end
+            local confirmationCount = tonumber(result.count) or 0
+            task.wait(0.1)
+            if stopped or not featureEnabled.AutoSellAllCreatures then
+                return nil, 2
+            end
+            ok, result = invokeRemote(remote, "SellAll", true, confirmationCount)
+        end
+
+        if not ok then
+            return "Auto Sell All failed: " .. tostring(result), 15
+        end
+        if type(result) ~= "table" then
+            return "Auto Sell All received an unexpected response.", 15
+        end
+        if result.busy == true then
+            return nil, 5
+        end
+        if result.ok == true then
+            local count = tonumber(result.count) or 0
+            local total = tonumber(result.total) or 0
+            return ("Sold %d eligible creature(s) for %s."):format(count, tostring(total)), 12
+        end
+
+        local reason = result.msg or result.reason
+        if reason and tostring(reason) ~= "" then
+            return "Auto Sell All: " .. tostring(reason), 20
+        end
+        return "No eligible creatures were found.", 20
+    end)
 
     creatureRemoteBusy = false
-    if not ok then
-        return "Auto Sell All failed: " .. tostring(result), 15
+    sellTravelInProgress = false
+    if not callOk then
+        return "Auto Sell All failed: " .. tostring(message), 15
     end
-    if type(result) ~= "table" then
-        return "Auto Sell All received an unexpected response.", 15
-    end
-    if result.busy == true then
-        return nil, 5
-    end
-    if result.ok == true then
-        local count = tonumber(result.count) or 0
-        local total = tonumber(result.total) or 0
-        return ("Sold %d eligible creature(s) for %s."):format(count, tostring(total)), 12
-    end
-
-    local reason = result.msg or result.reason
-    if reason and tostring(reason) ~= "" then
-        return "Auto Sell All: " .. tostring(reason), 20
-    end
-    return "No eligible creatures were found.", 20
+    return message, delaySeconds
 end
 
 local function tryAutoEquipBestCreatures()
@@ -415,7 +516,7 @@ local function tryAutoEquipBestCreatures()
     if type(carriedUid) == "string" and carriedUid ~= "" then
         return nil, 1
     end
-    if creatureRemoteBusy then
+    if creatureRemoteBusy or sellTravelInProgress then
         return nil, 1.5
     end
 
@@ -653,11 +754,13 @@ local function tryAutoClaimPlaytimeRewards()
 end
 
 local throwEnabled = false
+local throwSessionGeneration = 0
 local autoThrowToggle
 local throwMeterStartedAt
 local throwMeterToken = 0
 local throwFiredForMeter = false
 local throwLastTeleportAt = 0
+local throwLastUpdateAt = 0
 local throwLastPromptCheckAt = 0
 local throwLastSkipCheckAt = 0
 local throwLastSkipAttemptAt = 0
@@ -683,7 +786,6 @@ end)
 
 local meterHalfPeriod = tonumber(throwConfig and throwConfig.MeterHalfPeriod) or 1.05
 local throwReleaseDelay = math.max(0.05, meterHalfPeriod - 0.02)
-local throwLineZ = tonumber(mapConfig and mapConfig.ThrowLineZ) or 0
 local fieldDirection = mapConfig and mapConfig.FieldDirection or Vector3.new(0, 0, -1)
 if typeof(fieldDirection) ~= "Vector3" or fieldDirection.Magnitude < 0.001 then
     fieldDirection = Vector3.new(0, 0, -1)
@@ -722,7 +824,8 @@ local function getThrowZone()
 end
 
 local function isThrowCharacterBusy()
-    return player:GetAttribute("IsThrowing") == true
+    return sellTravelInProgress
+        or player:GetAttribute("IsThrowing") == true
         or player:GetAttribute("InThrowCinematic") == true
         or player:GetAttribute("IsTraining") == true
         or player:GetAttribute("AutoTrainActive") == true
@@ -759,9 +862,13 @@ local function hasEquippedThrowSpear(character)
     return character ~= nil and character:FindFirstChild("EquippedSpear") ~= nil
 end
 
-local function isNearThrowLine(root)
-    return math.abs(root.Position.Z - throwLineZ) < 30
-        and math.abs(root.Position.X) < 60
+local function isAtThrowLine(root, zone)
+    if not root or not zone or not zone:IsA("BasePart") then
+        return false
+    end
+    local offset = root.Position - zone.Position
+    return offset.X * offset.X + offset.Z * offset.Z <= 25
+        and math.abs(offset.Y) <= 8
 end
 
 local function teleportToThrowLine(force)
@@ -804,11 +911,12 @@ local function teleportToThrowLine(force)
 end
 
 local function teleportAfterInternalLineClaim()
+    local session = throwSessionGeneration
     task.spawn(function()
         task.wait(0.2)
         local lastReason = "Waiting for the throw line."
         for attempt = 1, 5 do
-            if stopped or not throwEnabled then
+            if stopped or not throwEnabled or session ~= throwSessionGeneration then
                 return
             end
             local moved, reason = teleportToThrowLine(true)
@@ -832,7 +940,7 @@ local function teleportAfterInternalLineClaim()
                 task.wait(0.25)
             end
         end
-        if not stopped and throwEnabled then
+        if not stopped and throwEnabled and session == throwSessionGeneration then
             setStatus(lastReason)
         end
     end)
@@ -1073,12 +1181,13 @@ local function tryTapVisibleSkip()
 
     throwLastSkipAttemptAt = os.clock()
     skipClickInFlight = true
+    local session = throwSessionGeneration
 
     task.spawn(function()
         local clicked, method = sendGuiTap(clickPosition)
         task.wait(0.35)
 
-        if not stopped then
+        if not stopped and throwEnabled and session == throwSessionGeneration then
             local promptStillVisible = skipKind == "AnywhereSkip" and skipButton
                 and skipButton.Parent and isGuiTreeVisible(skipButton)
             if clicked then
@@ -1269,8 +1378,23 @@ local function autoClaimHatchRewardAndContinue()
         end
 
         activeClaimInFlight = true
+        local session = throwSessionGeneration
         local ok, err = pcall(handle.Claim, "line")
         activeClaimInFlight = false
+        if stopped then
+            return true
+        end
+        if session ~= throwSessionGeneration or not throwEnabled then
+            if ok then
+                handledClaimHandles[handle] = true
+                activeClaimHandle = nil
+                activeClaimCapturedAt = 0
+                activeClaimRetryAt = 0
+            else
+                activeClaimRetryAt = os.clock() + 0.8
+            end
+            return true
+        end
         if ok then
             handledClaimHandles[handle] = true
             activeClaimHandle = nil
@@ -1305,10 +1429,11 @@ local function autoClaimHatchRewardAndContinue()
         local position = Vector2.new(viewport.X * 0.5, viewport.Y * 0.44)
         quickPreviewInFlight = true
         quickPreviewNextAttemptAt = os.clock() + 0.9
+        local session = throwSessionGeneration
         task.spawn(function()
             local clicked, method = sendGuiTap(position)
             task.wait(0.35)
-            if not stopped and throwEnabled then
+            if not stopped and throwEnabled and session == throwSessionGeneration then
                 setStatus(clicked and "Accepted the hatch preview." or ("Hatch preview input failed: " .. tostring(method)))
             end
             quickPreviewInFlight = false
@@ -1420,26 +1545,42 @@ local function updateAutoThrowLoop()
         setStatus("Waiting for your character.")
         return
     end
-    if not hasEquippedThrowSpear(character) then
-        setStatus("Equip a spear before starting Auto Throw Spear.")
-        return
-    end
     if isThrowInventoryFull() then
         setStatus("Backpack full; sell creatures before throwing again.")
         return
     end
-    if not isNearThrowLine(root) then
+    local zone = getThrowZone()
+    if not zone then
+        setStatus("Waiting for the throw line to load.")
+        return
+    end
+    if not isAtThrowLine(root, zone) then
         local moved, reason = teleportToThrowLine(false)
         if not moved and reason then
             setStatus(reason)
         end
         return
     end
+    if not hasEquippedThrowSpear(character) then
+        setStatus("Equip a spear before starting Auto Throw Spear.")
+        return
+    end
     setStatus("At the throw line; waiting for the next setup.")
 end
 
 local function setAutoThrowEnabled(value)
-    throwEnabled = value == true
+    local shouldEnable = value == true
+    if shouldEnable == throwEnabled then
+        if shouldEnable then
+            installInternalClaimHook()
+            applyAutoEggSelection()
+            updateAutoThrowLoop()
+        end
+        return true
+    end
+
+    throwSessionGeneration = throwSessionGeneration + 1
+    throwEnabled = shouldEnable
     resetThrowMeter()
 
     if throwEnabled then
@@ -1454,6 +1595,17 @@ local function setAutoThrowEnabled(value)
             setStatus("Virtual touch/key input is unavailable in this executor")
             return false
         end
+
+        throwLastTeleportAt = os.clock() - 3
+        throwLastUpdateAt = 0
+        throwLastPromptCheckAt = 0
+        throwLastSkipCheckAt = 0
+        throwLastSkipAttemptAt = 0
+        throwLastEggPatchCheckAt = 0
+        quickPreviewNextAttemptAt = 0
+        activeClaimRetryAt = 0
+        installInternalClaimHook()
+        applyAutoEggSelection()
         setStatus("Finding throw line")
         if player:GetAttribute("ThrowMode") == "aiming"
             and player:GetAttribute("ThrowMeterActive") == true then
@@ -1494,7 +1646,8 @@ local function updateAutoThrowHeartbeat()
         autoClaimHatchRewardAndContinue()
     end
 
-    if now - throwLastTeleportAt >= 0.5 then
+    if now - throwLastUpdateAt >= 0.5 then
+        throwLastUpdateAt = now
         updateAutoThrowLoop()
     end
 end
@@ -1677,7 +1830,8 @@ table.insert(automationConnections, player.CharacterAdded:Connect(function()
     end
     if throwEnabled then
         resetThrowMeter()
-        throwLastTeleportAt = 0
+        throwLastTeleportAt = os.clock() - 3
+        throwLastUpdateAt = 0
         setStatus("Character loaded; preparing the next throw.")
     end
 end))
