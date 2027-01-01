@@ -62,7 +62,6 @@ end)
 local stopped = false
 local featureEnabled = {
     AutoSpin = false,
-    AutoSellAllCreatures = false,
     AutoTapTrainBonus = false,
     AutoThrowSpear = false,
     AutoUpgradeMachine = false,
@@ -79,8 +78,6 @@ local automationConnections = {}
 local lastStatus = "All automations are off."
 local statusParagraph
 local scriptStartedAt = os.clock()
-local creatureRemoteBusy = false
-local sellTravelInProgress = false
 local spearShopBusy = false
 local lastTrainingTapAt = 0
 local creatureEquipChangeRevision = 0
@@ -282,228 +279,49 @@ local function tryAutoTapTrainBonus()
     local hitButton = bubble and bubble:FindFirstChild("Hit")
 
     if not trainingGui or trainingGui.Enabled ~= true
+        or not bubble or not bubble.Visible
         or not hitButton or not hitButton:IsA("GuiButton") then
-        return nil, 2
+        return nil, 1
     end
 
-    local visible = hitButton.Visible and hitButton.Active and bubble.Visible
-    if not visible then
+    if not hitButton.Visible or not hitButton.Active then
         return nil, 0.5
     end
     if os.clock() - lastTrainingTapAt < 0.45 then
         return nil, 0.25
     end
 
-    lastTrainingTapAt = os.clock()
-
-    local absolutePosition = hitButton.AbsolutePosition
-    local absoluteSize = hitButton.AbsoluteSize
-    local x = math.floor(absolutePosition.X + absoluteSize.X * 0.5)
-    local y = math.floor(absolutePosition.Y + absoluteSize.Y * 0.5)
-
-    local inputSent = false
-    local managerOk, inputManager = pcall(function()
-        return game:GetService("VirtualInputManager")
-    end)
-    if managerOk and inputManager then
-        local downOk = pcall(function()
-            inputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
-        end)
-        if downOk then
-            task.wait(0.035)
-            local upOk = pcall(function()
-                inputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
-            end)
-            inputSent = upOk
-        end
+    local getSignalConnections = rawget(environment, "getconnections") or getconnections
+    if type(getSignalConnections) ~= "function" then
+        return "Internal training-bubble input is unavailable in this executor.", 3
     end
 
-    if not inputSent then
-        local userOk, virtualUser = pcall(function()
-            return game:GetService("VirtualUser")
-        end)
-        local camera = Workspace.CurrentCamera
-        if userOk and virtualUser and camera then
-            pcall(function()
-                virtualUser:CaptureController()
-            end)
-            local point = Vector2.new(x, y)
-            local downOk = pcall(function()
-                virtualUser:Button1Down(point, camera.CFrame)
-            end)
-            if downOk then
-                task.wait(0.035)
-                local upOk = pcall(function()
-                    virtualUser:Button1Up(point, camera.CFrame)
-                end)
-                inputSent = upOk
+    local connectionsOk, signalConnections = pcall(getSignalConnections, hitButton.Activated)
+    if not connectionsOk or type(signalConnections) ~= "table" then
+        return "Could not access the game's internal training-bubble action.", 3
+    end
+
+    local handlerFound = false
+    for _, connection in ipairs(signalConnections) do
+        if connection and connection.Enabled ~= false then
+            local callback = connection.Function or connection.func
+            if type(callback) == "function" then
+                handlerFound = true
+                lastTrainingTapAt = os.clock()
+                local invoked = pcall(callback, nil, true)
+                if invoked then
+                    return "Collected the training bonus using the game's internal action.", 0.5
+                end
             end
         end
     end
 
-    if not inputSent then
-        return "Auto Tap Train Bonus could not send a tap; executor input support is unavailable.", 2
+    if not handlerFound then
+        return "The game's internal training-bubble handler was not found.", 3
     end
-
-    return "Tapped the free training bonus bubble.", 0.5
+    return "The internal training-bubble action could not be invoked.", 2
 end
 
-local function getCreatureSellPad()
-    local map = Workspace:FindFirstChild("Map")
-    local stall = map and map:FindFirstChild("SellStall")
-    local pad = stall and stall:FindFirstChild("SellPad")
-    if pad and pad:IsA("BasePart") then
-        return pad
-    end
-    return nil
-end
-
-local function getCreatureSellPadRadius(pad)
-    local scale = 0.84
-    local padGui = pad:FindFirstChild("PadGui")
-    local edge = padGui and padGui:FindFirstChild("Edge")
-    if edge and edge:IsA("GuiObject") then
-        local configuredScale = edge.Size.X.Scale
-        if configuredScale > 0 then
-            scale = configuredScale
-        end
-    end
-    return math.min(pad.Size.X, pad.Size.Z) * scale * 0.5 + 1.1
-end
-
-local function isInsideCreatureSellPad(root, pad)
-    if not root or not pad or not pad.Parent then
-        return false
-    end
-    local offset = root.Position - pad.Position
-    local horizontalDistance = Vector2.new(offset.X, offset.Z).Magnitude
-    return horizontalDistance <= getCreatureSellPadRadius(pad)
-        and offset.Y > -2
-        and offset.Y < 8
-end
-
-local function teleportToCreatureSellPad()
-    local character = player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-    if not character or not humanoid or humanoid.Health <= 0 or not root then
-        return false, false, "Waiting for your character."
-    end
-
-    local pad = getCreatureSellPad()
-    if not pad then
-        return false, false, "Waiting for the creature Sell Pad to load."
-    end
-
-    if isInsideCreatureSellPad(root, pad) then
-        return true, false
-    end
-
-    local floorY = pad.Position.Y + pad.Size.Y * 0.5
-    local targetPosition = Vector3.new(
-        pad.Position.X,
-        floorY + humanoid.HipHeight + root.Size.Y * 0.5 + 0.08,
-        pad.Position.Z
-    )
-    local targetRootCFrame = CFrame.new(targetPosition) * (root.CFrame - root.Position)
-    local pivotToRoot = character:GetPivot():ToObjectSpace(root.CFrame)
-
-    root.AssemblyLinearVelocity = Vector3.zero
-    root.AssemblyAngularVelocity = Vector3.zero
-    character:PivotTo(targetRootCFrame * pivotToRoot:Inverse())
-    return true, true
-end
-
-local function tryAutoSellAllCreatures()
-    if isThrowBusy() then
-        return nil, 2
-    end
-    if player:GetAttribute("DataLoaded") ~= true then
-        return nil, 5
-    end
-    if creatureRemoteBusy or sellTravelInProgress then
-        return nil, 2
-    end
-
-    local remote = getRemote("BeaconTundra")
-    if not remote then
-        return "Creature inventory service unavailable.", 10
-    end
-
-    sellTravelInProgress = true
-    local callOk, message, delaySeconds = pcall(function()
-        if stopped or not featureEnabled.AutoSellAllCreatures then
-            return nil, 2
-        end
-
-        local reachedPad, didTeleport, movementReason = teleportToCreatureSellPad()
-        if not reachedPad then
-            return movementReason or "Waiting for the creature Sell Pad.", 6
-        end
-
-        if didTeleport then
-            setStatus("Moved to the Sell Pad; waiting for its proximity check.")
-            task.wait(0.45)
-        end
-
-        if stopped or not featureEnabled.AutoSellAllCreatures then
-            return nil, 2
-        end
-
-        local root = characterRoot()
-        local pad = getCreatureSellPad()
-        if not isInsideCreatureSellPad(root, pad) then
-            return "Waiting until you are inside the creature Sell Pad.", 3
-        end
-
-        creatureRemoteBusy = true
-        local ok, result = invokeRemote(remote, "SellAll", false, nil)
-
-        if ok and type(result) == "table" and result.busy == true then
-            return nil, 4
-        end
-
-        if ok and type(result) == "table" and result.needConfirm then
-            if not featureEnabled.AutoSellAllCreatures then
-                return nil, 2
-            end
-            local confirmationCount = tonumber(result.count) or 0
-            task.wait(0.1)
-            if stopped or not featureEnabled.AutoSellAllCreatures then
-                return nil, 2
-            end
-            ok, result = invokeRemote(remote, "SellAll", true, confirmationCount)
-        end
-
-        if not ok then
-            return "Auto Sell All failed: " .. tostring(result), 15
-        end
-        if type(result) ~= "table" then
-            return "Auto Sell All received an unexpected response.", 15
-        end
-        if result.busy == true then
-            return nil, 5
-        end
-        if result.ok == true then
-            local count = tonumber(result.count) or 0
-            local total = tonumber(result.total) or 0
-            return ("Sold %d eligible creature(s) for %s."):format(count, tostring(total)), 12
-        end
-
-        local reason = result.msg or result.reason
-        if reason and tostring(reason) ~= "" then
-            return "Auto Sell All: " .. tostring(reason), 20
-        end
-        return "No eligible creatures were found.", 20
-    end)
-
-    creatureRemoteBusy = false
-    sellTravelInProgress = false
-    if not callOk then
-        return "Auto Sell All failed: " .. tostring(message), 15
-    end
-    return message, delaySeconds
-end
 
 local function tryAutoEquipBestCreatures()
     if isThrowBusy() then
@@ -516,18 +334,13 @@ local function tryAutoEquipBestCreatures()
     if type(carriedUid) == "string" and carriedUid ~= "" then
         return nil, 1
     end
-    if creatureRemoteBusy or sellTravelInProgress then
-        return nil, 1.5
-    end
 
     local remote = getRemote("BeaconTundra")
     if not remote then
         return "Creature inventory service unavailable.", 10
     end
 
-    creatureRemoteBusy = true
     local ok, result = invokeRemote(remote, "EquipBest")
-    creatureRemoteBusy = false
 
     if not ok then
         return "Auto Equip Best Creatures failed: " .. tostring(result), 12
@@ -824,8 +637,7 @@ local function getThrowZone()
 end
 
 local function isThrowCharacterBusy()
-    return sellTravelInProgress
-        or player:GetAttribute("IsThrowing") == true
+    return player:GetAttribute("IsThrowing") == true
         or player:GetAttribute("InThrowCinematic") == true
         or player:GetAttribute("IsTraining") == true
         or player:GetAttribute("AutoTrainActive") == true
@@ -965,7 +777,7 @@ local function isReadyToRelease()
         return false, "Equip a spear before enabling Auto Throw Spear."
     end
     if isThrowInventoryFull() then
-        return false, "Backpack full; sell creatures before throwing again."
+        return false, "Backpack full; clear space in your creature inventory before throwing again."
     end
     if UserInputService:GetFocusedTextBox() then
         return false, "Close chat or text input before throwing."
@@ -1546,7 +1358,7 @@ local function updateAutoThrowLoop()
         return
     end
     if isThrowInventoryFull() then
-        setStatus("Backpack full; sell creatures before throwing again.")
+        setStatus("Backpack full; clear space in your creature inventory before throwing again.")
         return
     end
     local zone = getThrowZone()
@@ -1659,12 +1471,6 @@ local featureDefinitions = {
         Interval = 8,
         Action = tryAutoSpin
     },
-    AutoSellAllCreatures = {
-        Title = "AUTO SELL ALL CREATURES",
-        Desc = "Automatically sell eligible creatures and confirm when required.",
-        Interval = 12,
-        Action = tryAutoSellAllCreatures
-    },
     AutoEquipBestCreatures = {
         Title = "AUTO EQUIP BEST CREATURES",
         Desc = "Keep your strongest available creatures equipped, including after one is removed.",
@@ -1673,7 +1479,7 @@ local featureDefinitions = {
     },
     AutoTapTrainBonus = {
         Title = "AUTO TAP TRAIN BONUS",
-        Desc = "Tap available training bonus bubbles automatically. Paid options are left alone.",
+        Desc = "Collect free training bonus bubbles through the game's internal claim action. Paid options are ignored.",
         Interval = 0.5,
         Action = tryAutoTapTrainBonus
     },
@@ -1781,7 +1587,6 @@ local function addToggle(tab, name)
 end
 
 addToggle(farmingTab, "AutoSpin")
-addToggle(farmingTab, "AutoSellAllCreatures")
 addToggle(farmingTab, "AutoEquipBestCreatures")
 addToggle(farmingTab, "AutoThrowSpear")
 addToggle(trainingTab, "AutoTapTrainBonus")
@@ -1858,7 +1663,6 @@ local function cleanup()
     for name in pairs(featureEnabled) do
         featureEnabled[name] = false
     end
-    creatureRemoteBusy = false
     spearShopBusy = false
     for _, connection in ipairs(automationConnections) do
         pcall(function()
@@ -1925,5 +1729,5 @@ task.spawn(function()
     end
 end)
 
-setStatus("Ready. All ten automations are off by default.")
+setStatus("Ready. All nine automations are off by default.")
 notify("Spear and Hatch", "Loaded. Enable each feature independently.", "check-circle")
