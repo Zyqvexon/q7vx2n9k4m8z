@@ -1,8 +1,9 @@
-local Graphite = loadstring(game:HttpGet("https://raw.githubusercontent.com/Zyqvexon/xrjrxjzkea/refs/heads/main/Zv7x-n0r4-k2mz"))()
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
@@ -22,157 +23,35 @@ local Rarities = CardMetadata.Rarities or {}
 local MaxFloors = tonumber(EconomyConfig.MaxFloorNumber) or 15
 local SlotsPerFloor = tonumber(EconomyConfig.CardSlotsPerFloor) or 7
 
-Graphite:SetTheme("Dark")
-Graphite:SetAnimationSpeed(1)
-
-local Window = Graphite:CreateWindow({
-    Title = "[⚔️DUNGEONS] Roll Anime Cards!",
-    Subtitle = "by Ovei",
-    Icon = "grid",
-    Width = 740,
-    Height = 520,
-    SidebarWidth = 170,
-    ToggleKey = Enum.KeyCode.RightControl,
-    Theme = "Dark",
-    AnimationSpeed = 1,
-    Resizable = true,
-    OpenButton = true,
-    ConfirmClose = false
+local Window = Rayfield:CreateWindow({
+    name = "[⚔️DUNGEONS] Roll Anime Cards!",
+    subtitle = "by Ovei",
+    theme = "default",
+    sidebarLayout = true,
+    showName = "Ovei Dungeons",
+    configuration = {
+        autoSave = false,
+        autoLoad = false,
+        fileName = "OveiDungeonsRollAnimeCards"
+    }
 })
 
-local function installGraphiteCompatibility(window)
-    local supportedIcons = {
-        ["refresh-cw"] = "refresh",
-        ["shopping-cart"] = "check",
-        ["trending-up"] = "settings",
-        ["gift"] = "bell",
-        ["chart-no-axes-column"] = "grid"
-    }
-
-    function window:Tab(config)
-        config = config or {}
-        local title = config.Title or config.Name or "Tab"
-        local tab = self:CreateTab({
-            Name = title,
-            Icon = supportedIcons[config.Icon] or config.Icon or "grid"
-        })
-
-        local activeSection
-
-        local function getSection()
-            if not activeSection then
-                activeSection = tab:CreateSection({Name = title})
-            end
-            return activeSection
-        end
-
-        function tab:Section(sectionConfig)
-            local sectionName
-            if type(sectionConfig) == "table" then
-                sectionName = sectionConfig.Title or sectionConfig.Name or "Section"
-            else
-                sectionName = sectionConfig or "Section"
-            end
-
-            activeSection = self:CreateSection({Name = tostring(sectionName)})
-            return activeSection
-        end
-
-        function tab:Paragraph(controlConfig)
-            controlConfig = controlConfig or {}
-            local item = getSection():CreateParagraph({
-                Title = controlConfig.Title or "Information",
-                Description = controlConfig.Desc or controlConfig.Description or controlConfig.Content or ""
-            })
-
-            function item:SetDesc(description)
-                self:Set(description)
-            end
-
-            return item
-        end
-
-        function tab:Button(controlConfig)
-            controlConfig = controlConfig or {}
-            return getSection():CreateButton({
-                Name = controlConfig.Title or controlConfig.Name or "Action",
-                Description = controlConfig.Desc or controlConfig.Description,
-                Callback = controlConfig.Callback
-            })
-        end
-
-        function tab:Toggle(controlConfig)
-            controlConfig = controlConfig or {}
-            return getSection():CreateToggle({
-                Name = controlConfig.Title or controlConfig.Name or "Toggle",
-                Description = controlConfig.Desc or controlConfig.Description,
-                Default = controlConfig.Value == true,
-                Callback = controlConfig.Callback
-            })
-        end
-
-        function tab:Slider(controlConfig)
-            controlConfig = controlConfig or {}
-            local valueConfig = type(controlConfig.Value) == "table" and controlConfig.Value or {}
-            local minimum = tonumber(valueConfig.Min) or 0
-            local maximum = tonumber(valueConfig.Max) or 100
-            local default = valueConfig.Default
-            if default == nil then
-                default = minimum
-            end
-
-            return getSection():CreateSlider({
-                Name = controlConfig.Title or controlConfig.Name or "Slider",
-                Description = controlConfig.Desc or controlConfig.Description,
-                Min = minimum,
-                Max = maximum,
-                Default = tonumber(default) or minimum,
-                Increment = tonumber(controlConfig.Step) or 1,
-                Callback = controlConfig.Callback
-            })
-        end
-
-        function tab:Dropdown(controlConfig)
-            controlConfig = controlConfig or {}
-            local multi = controlConfig.Multi == true
-            local default = controlConfig.Value
-
-            if multi and type(default) ~= "table" then
-                default = default == nil and {} or {default}
-            end
-
-            local item = getSection():CreateDropdown({
-                Name = controlConfig.Title or controlConfig.Name or "Dropdown",
-                Description = controlConfig.Desc or controlConfig.Description,
-                Options = controlConfig.Values or {},
-                Default = default,
-                MultiSelect = multi,
-                Searchable = controlConfig.SearchBarEnabled == true,
-                Callback = controlConfig.Callback
-            })
-
-            function item:Refresh(options)
-                self:SetOptions(options or {})
-            end
-
-            function item:Select(value)
-                self:Set(value, true)
-            end
-
-            return item
-        end
-
-        return tab
+-- Keep the original RightControl menu shortcut from the previous version.
+local MenuToggleConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then
+        return
     end
-end
 
-installGraphiteCompatibility(Window)
+    if input.KeyCode == Enum.KeyCode.RightControl and not UserInputService:GetFocusedTextBox() then
+        Window:ToggleHide()
+    end
+end)
 
-local RollTab = Window:Tab({Title = "Roller", Icon = "refresh-cw"})
-local BuyTab = Window:Tab({Title = "Auto Buy", Icon = "shopping-cart"})
-local UpgradeTab = Window:Tab({Title = "Upgrades", Icon = "trending-up"})
-local RewardsTab = Window:Tab({Title = "Rewards", Icon = "gift"})
-local StatsTab = Window:Tab({Title = "Statistics", Icon = "chart-no-axes-column"})
+local RollTab = Window:CreateTab({name = "Roller", icon = "refresh-cw"})
+local BuyTab = Window:CreateTab({name = "Auto Buy", icon = "shopping-cart"})
+local UpgradeTab = Window:CreateTab({name = "Upgrades", icon = "trending-up"})
+local RewardsTab = Window:CreateTab({name = "Rewards", icon = "gift"})
+local StatsTab = Window:CreateTab({name = "Statistics", icon = "chart-no-axes-column"})
 
 local State = {
     AutoRoll = false,
@@ -342,7 +221,7 @@ local function setStatisticsDescription(key, description)
     local paragraph = StatsParagraphs[key]
     if paragraph then
         local updated = pcall(function()
-            paragraph:SetDesc(description)
+            paragraph:Set(description)
         end)
         if updated then
             return true
@@ -355,9 +234,9 @@ local function setStatisticsDescription(key, description)
 
     local created
     local success = pcall(function()
-        created = StatsTab:Paragraph({
-            Title = StatTitles[key] or key,
-            Desc = description
+        created = StatsTab:CreateText({
+            name = StatTitles[key] or key,
+            text = description
         })
     end)
 
@@ -401,7 +280,7 @@ end
 local function refreshUi()
     if BoardLevelsParagraph and getBoardLevelsText then
         pcall(function()
-            BoardLevelsParagraph:SetDesc(getBoardLevelsText())
+            BoardLevelsParagraph:Set(getBoardLevelsText())
         end)
     end
 
@@ -415,7 +294,7 @@ local function setRollToggle(value)
 
     State.SyncingRollToggle = true
     pcall(function()
-        AutoRollToggle:Set(value, true)
+        AutoRollToggle:Set(value)
     end)
     State.SyncingRollToggle = false
 end
@@ -573,7 +452,7 @@ local function refreshFloorDropdown()
         end)
 
         pcall(function()
-            FloorDropdown:Select(tostring(State.SelectedFloor))
+            FloorDropdown:Set(tostring(State.SelectedFloor))
         end)
     end
 
@@ -2617,26 +2496,26 @@ if not initialStatsSuccess or type(initialStatistics) ~= "table" then
     initialStatistics = {}
 end
 
-StatsParagraphs.Session = StatsTab:Paragraph({Title = "Session & Resources", Desc = initialStatistics.Session or "Statistics are initializing."})
-StatsParagraphs.Roller = StatsTab:Paragraph({Title = "Roll Statistics", Desc = initialStatistics.Roller or "Statistics are initializing."})
-StatsParagraphs.Purchases = StatsTab:Paragraph({Title = "Auto Buy Statistics", Desc = initialStatistics.Purchases or "Statistics are initializing."})
-StatsParagraphs.Progress = StatsTab:Paragraph({Title = "Collection & Upgrades", Desc = initialStatistics.Progress or "Statistics are initializing."})
-StatsParagraphs.Reliability = StatsTab:Paragraph({Title = "Rewards & Reliability", Desc = initialStatistics.Reliability or "Statistics are initializing."})
+StatsParagraphs.Session = StatsTab:CreateText({name = "Session & Resources", text = initialStatistics.Session or "Statistics are initializing."})
+StatsParagraphs.Roller = StatsTab:CreateText({name = "Roll Statistics", text = initialStatistics.Roller or "Statistics are initializing."})
+StatsParagraphs.Purchases = StatsTab:CreateText({name = "Auto Buy Statistics", text = initialStatistics.Purchases or "Statistics are initializing."})
+StatsParagraphs.Progress = StatsTab:CreateText({name = "Collection & Upgrades", text = initialStatistics.Progress or "Statistics are initializing."})
+StatsParagraphs.Reliability = StatsTab:CreateText({name = "Rewards & Reliability", text = initialStatistics.Reliability or "Statistics are initializing."})
 
-StatsTab:Button({
-    Title = "Refresh Statistics",
-    Callback = function()
+StatsTab:CreateButton({
+    name = "Refresh Statistics",
+    callback = function()
         refreshStatistics()
     end
 })
 
 refreshStatistics()
 
-AutoRollToggle = RollTab:Toggle({
-    Title = "Auto Roll",
-    Desc = "Continuously roll. Pauses when Auto Buy detects a matching card.",
-    Value = false,
-    Callback = function(value)
+AutoRollToggle = RollTab:CreateToggle({
+    name = "Auto Roll",
+    description = "Continuously roll. Pauses when Auto Buy detects a matching card.",
+    value = false,
+    callback = function(value)
         if State.SyncingRollToggle then
             return
         end
@@ -2654,36 +2533,38 @@ AutoRollToggle = RollTab:Toggle({
     end
 })
 
-RollTab:Section({Title = "Roll Settings"})
+RollTab:CreateSection({name = "Roll Settings"})
 
-RollTab:Slider({
-    Title = "Max Rolls",
-    Desc = "Set to 0 for unlimited rolls.",
-    Step = 1,
-    Value = {Min = 0, Max = 1000, Default = 0},
-    Callback = function(value)
+RollTab:CreateSlider({
+    name = "Max Rolls",
+    description = "Set to 0 for unlimited rolls.",
+    increment = 1,
+    range = {0, 1000},
+    value = 0,
+    callback = function(value)
         State.MaxRolls = math.max(0, math.floor(tonumber(value) or 0))
         refreshUi()
     end
 })
 
-RollTab:Slider({
-    Title = "Extra Delay",
-    Desc = "Additional delay between completed rolls.",
-    Step = 0.05,
-    Value = {Min = 0, Max = 3, Default = 0.25},
-    Callback = function(value)
+RollTab:CreateSlider({
+    name = "Extra Delay",
+    description = "Additional delay between completed rolls.",
+    increment = 0.05,
+    range = {0, 3},
+    value = 0.25,
+    callback = function(value)
         State.ExtraDelay = math.clamp(tonumber(value) or 0.25, 0, 3)
     end
 })
 
-RollTab:Section({Title = "Collection"})
+RollTab:CreateSection({name = "Collection"})
 
-RollTab:Toggle({
-    Title = "Collect Cards And Sell",
-    Desc = "Automatically collect cards from the Collection Bin and sell carried cards.",
-    Value = false,
-    Callback = function(value)
+RollTab:CreateToggle({
+    name = "Collect Cards And Sell",
+    description = "Automatically collect cards from the Collection Bin and sell carried cards.",
+    value = false,
+    callback = function(value)
         State.CollectSell = value
 
         if value then
@@ -2694,82 +2575,81 @@ RollTab:Toggle({
     end
 })
 
-BuyTab:Section({Title = "Purchase Rules"})
+BuyTab:CreateSection({name = "Purchase Rules"})
 
-BuyTab:Toggle({
-    Title = "Auto Buy",
-    Desc = "Automatically purchase cards matching your optional filters.",
-    Value = false,
-    Callback = function(value)
+BuyTab:CreateToggle({
+    name = "Auto Buy",
+    description = "Automatically purchase cards matching your optional filters.",
+    value = false,
+    callback = function(value)
         State.AutoBuy = value
-
         refreshUi()
     end
 })
 
-BuyTab:Dropdown({
-    Title = "Target Rarity",
-    Desc = "Optional filter. Empty means all rarities.",
-    Values = Rarities,
-    Value = {},
-    Multi = true,
-    AllowNone = true,
-    Callback = function(value)
+BuyTab:CreateDropdown({
+    name = "Target Rarity",
+    description = "Optional filter. Empty means all rarities.",
+    options = Rarities,
+    value = {},
+    multiSelect = true,
+    callback = function(value)
         State.SelectedRarities = normalizeSelection(value)
         refreshUi()
     end
 })
 
-BuyTab:Dropdown({
-    Title = "Target Card Name",
-    Desc = "Search and select specific cards. Empty means all card names.",
-    Values = CardNames,
-    Value = {},
-    Multi = true,
-    AllowNone = true,
-    SearchBarEnabled = true,
-    Callback = function(value)
+BuyTab:CreateDropdown({
+    name = "Target Card Name",
+    description = "Search and select specific cards. Empty means all card names.",
+    options = CardNames,
+    value = {},
+    multiSelect = true,
+    placeholder = "Select card names",
+    callback = function(value)
         State.SelectedCardNames = normalizeSelection(value)
         refreshUi()
     end
 })
 
-UpgradeTab:Section({
-    Title = "Roller Upgrades"
+UpgradeTab:CreateSection({name = "Roller Upgrades"})
+
+BoardLevelsParagraph = UpgradeTab:CreateText({
+    name = "Current Upgrade Levels",
+    text = "Loading..."
 })
 
-BoardLevelsParagraph = UpgradeTab:Paragraph({
-    Title = "Current Upgrade Levels",
-    Desc = "Loading..."
-})
+FloorDropdown = UpgradeTab:CreateDropdown({
+    name = "Select Floor",
+    description = "Choose the floor for Scan Speed and Card Yield.",
+    options = getFloorValues(getFloorModels()),
+    value = tostring(State.SelectedFloor),
+    callback = function(value)
+        -- Gen2 stores dropdown values as a list; accept either form safely.
+        if type(value) == "table" then
+            value = value[1]
+        end
 
-FloorDropdown = UpgradeTab:Dropdown({
-    Title = "Select Floor",
-    Desc = "Choose the floor for Scan Speed and Card Yield.",
-    Values = getFloorValues(getFloorModels()),
-    Value = tostring(State.SelectedFloor),
-    Callback = function(value)
         local floorNumber = tonumber(value)
-
         if floorNumber then
             State.SelectedFloor = floorNumber
         end
     end
 })
 
-UpgradeTab:Button({
-    Title = "Refresh Floors And Levels",
-    Desc = "Reload available floors and current board upgrade levels.",
-    Callback = function()
+UpgradeTab:CreateButton({
+    name = "Refresh Floors And Levels",
+    description = "Reload available floors and current board upgrade levels.",
+    callback = function()
         refreshFloorDropdown()
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Card Luck",
-    Desc = "Automatically upgrades Card Luck. Retries failures and stays enabled.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Card Luck",
+    description = "Automatically upgrades Card Luck. Retries failures and stays enabled.",
+    value = false,
+    callback = function(value)
         State.AutoLuck = value == true
         BoardUpgradeRetryAt.Luck = 0
         BoardUpgradeRetryCount.Luck = 0
@@ -2782,11 +2662,11 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Rolling Pedestals",
-    Desc = "Automatically upgrades Rolling Pedestals until the maximum level. Retries failures.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Rolling Pedestals",
+    description = "Automatically upgrades Rolling Pedestals until the maximum level. Retries failures.",
+    value = false,
+    callback = function(value)
         State.AutoPedestals = value == true
         BoardUpgradeRetryAt.Pedestals = 0
         BoardUpgradeRetryCount.Pedestals = 0
@@ -2799,11 +2679,11 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Scan Speed",
-    Desc = "Automatically upgrades Scan Speed on the selected floor. Retries failures.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Scan Speed",
+    description = "Automatically upgrades Scan Speed on the selected floor. Retries failures.",
+    value = false,
+    callback = function(value)
         State.AutoScanSpeed = value == true
         BoardUpgradeRetryAt.ScanSpeed = 0
         BoardUpgradeRetryCount.ScanSpeed = 0
@@ -2816,11 +2696,11 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Card Yield",
-    Desc = "Automatically upgrades Card Yield on the selected floor. Retries failures.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Card Yield",
+    description = "Automatically upgrades Card Yield on the selected floor. Retries failures.",
+    value = false,
+    callback = function(value)
         State.AutoScanYield = value == true
         BoardUpgradeRetryAt.ScanYield = 0
         BoardUpgradeRetryCount.ScanYield = 0
@@ -2833,30 +2713,30 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Section({
-    Title = "Card And Floor Upgrades"
-})
+UpgradeTab:CreateSection({name = "Card And Floor Upgrades"})
 
-UpgradeTab:Dropdown({
-    Title = "Upgrade Amount",
-    Desc = "Choose how many levels to upgrade each placed card.",
-    Values = {"1", "10"},
-    Value = "1",
-    AllowNone = false,
-    Callback = function(value)
+UpgradeTab:CreateDropdown({
+    name = "Upgrade Amount",
+    description = "Choose how many levels to upgrade each placed card.",
+    options = {"1", "10"},
+    value = "1",
+    callback = function(value)
+        if type(value) == "table" then
+            value = value[1]
+        end
+
         local amount = tonumber(value)
-
         if amount == 1 or amount == 10 then
             State.UpgradeAmount = amount
         end
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Upgrade Cards",
-    Desc = "Repeatedly upgrades every placed card across your unlocked floors.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Upgrade Cards",
+    description = "Repeatedly upgrades every placed card across your unlocked floors.",
+    value = false,
+    callback = function(value)
         State.AutoUpgradeCards = value
 
         if value then
@@ -2867,11 +2747,11 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Unlock Card Slot",
-    Desc = "Automatically buys locked card slots on your unlocked floors.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Unlock Card Slot",
+    description = "Automatically buys locked card slots on your unlocked floors.",
+    value = false,
+    callback = function(value)
         State.UnlockCardSlot = value
 
         if value then
@@ -2882,11 +2762,11 @@ UpgradeTab:Toggle({
     end
 })
 
-UpgradeTab:Toggle({
-    Title = "Auto Unlock Floor",
-    Desc = "Automatically unlocks the next floor when all top-floor slots are unlocked. Does not teleport.",
-    Value = false,
-    Callback = function(value)
+UpgradeTab:CreateToggle({
+    name = "Auto Unlock Floor",
+    description = "Automatically unlocks the next floor when all top-floor slots are unlocked. Does not teleport.",
+    value = false,
+    callback = function(value)
         State.AutoUnlockFloor = value
 
         if value then
@@ -2897,11 +2777,11 @@ UpgradeTab:Toggle({
     end
 })
 
-RewardsTab:Toggle({
-    Title = "Auto Claim Quest",
-    Desc = "Claims completed, unclaimed Daily and Weekly quest rewards.",
-    Value = false,
-    Callback = function(value)
+RewardsTab:CreateToggle({
+    name = "Auto Claim Quest",
+    description = "Claims completed, unclaimed Daily and Weekly quest rewards.",
+    value = false,
+    callback = function(value)
         State.AutoClaimQuest = value
         QuestRetryAt = 0
         QuestRetryCount = 0
@@ -2914,11 +2794,11 @@ RewardsTab:Toggle({
     end
 })
 
-RewardsTab:Toggle({
-    Title = "Auto Claim Daily Rewards",
-    Desc = "Checks the game's daily reward timer and claims only when ready.",
-    Value = false,
-    Callback = function(value)
+RewardsTab:CreateToggle({
+    name = "Auto Claim Daily Rewards",
+    description = "Checks the game's daily reward timer and claims only when ready.",
+    value = false,
+    callback = function(value)
         State.AutoClaimDaily = value
         DailyRetryAt = 0
         DailyRetryCount = 0
