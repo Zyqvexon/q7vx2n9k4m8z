@@ -1593,61 +1593,8 @@ local function setupFarming()
     local BossSystem = Systems:WaitForChild("BossSystem")
     local BossClientFolder = BossSystem:WaitForChild("BossClient")
     local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
+    local BossScreen = requireSafe(BossClientFolder:WaitForChild("Screen"))
     local HordeClient = requireSafe(ZoneSystem:WaitForChild("HordeClient"))
-
-    -- Match the working standalone v6 StartLobby path. This auxiliary Boss
-    -- Networker receives server callbacks too, so give it safe no-op handlers
-    -- rather than an empty context (which caused missing CountdownStarted
-    -- callback errors in the earlier merged build).
-    local function ignoreBossNetworkCallback(...) end
-    local BossNetworkerContext = setmetatable({
-        ScriptedEnemySpawned = ignoreBossNetworkCallback,
-        AutoRepeatChanged = ignoreBossNetworkCallback,
-        WorldBossState = ignoreBossNetworkCallback,
-        BossCall = ignoreBossNetworkCallback,
-        Spectating = ignoreBossNetworkCallback,
-        CountdownStarted = ignoreBossNetworkCallback,
-        CountdownCancelled = ignoreBossNetworkCallback,
-        FightIntro = ignoreBossNetworkCallback,
-        SkipVotes = ignoreBossNetworkCallback,
-        FightStarted = ignoreBossNetworkCallback,
-        FightEnded = ignoreBossNetworkCallback,
-    }, {
-        __index = function(_, key)
-            if type(key) == "string" then
-                return ignoreBossNetworkCallback
-            end
-            return nil
-        end
-    })
-    local BossNetworker
-    local BossNetworkerError
-
-    local function ensureBossNetworker()
-        if BossNetworker and type(BossNetworker.fire) == "function" then
-            return true
-        end
-        if type(Networker) ~= "table" or type(Networker.client) ~= "table"
-            or type(Networker.client.new) ~= "function" then
-            BossNetworkerError = "Networker.client.new is unavailable."
-            return false
-        end
-
-        local ok, result = pcall(function()
-            return Networker.client.new("Boss", BossNetworkerContext)
-        end)
-        if not ok then
-            BossNetworkerError = tostring(result)
-            return false
-        end
-        if type(result) ~= "table" or type(result.fire) ~= "function" then
-            BossNetworkerError = "Boss Networker did not expose the expected fire method."
-            return false
-        end
-        BossNetworker = result
-        BossNetworkerError = nil
-        return true
-    end
 
     local function notify(title, content)
         logRuntimeNotice("Fight Chickens", title, content)
@@ -2190,63 +2137,97 @@ local function setupFarming()
         State.breakingBoss = true
         State.bossTarget = plan
         State.bossCompletedAt = 0
-        State.nextBossPositionCheck = os.clock() + 2
+        State.nextBossPositionCheck = os.clock() + 0.15
         State.lastChickenTarget = nil
         notify("Entering zone boss", "Joining the " .. tostring(plan.bossName) .. " challenge circle.", 5)
         return true
     end
 
+    local function getNativeBossStartButton()
+        if type(BossScreen) == "table" and type(BossScreen.Element) == "function" then
+            local screenOk, button = pcall(BossScreen.Element, "StartButton")
+            if screenOk and typeof(button) == "Instance" and button:IsA("GuiButton") then
+                return button, "BossClient.Screen.Element"
+            end
+        end
+
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local bossGui = playerGui and playerGui:FindFirstChild("BossGui")
+        local button = bossGui and bossGui:FindFirstChild("StartButton", true)
+        if button and button:IsA("GuiButton") then
+            return button, "PlayerGui.BossGui"
+        end
+        return nil, "Native Boss StartButton is not available yet."
+    end
+
     local function activateZoneBossStart(plan, now)
-        if type(BossClientState) ~= "table" or BossClientState.phase ~= "Countdown"
+        if type(BossClientState) ~= "table"
+            or BossClientState.phase ~= "Countdown"
             or BossClientState.leader ~= true then
             return false
         end
 
         local fightToken = BossClientState.fightToken
         if fightToken == nil then
-            plan.startRetryAt = now + 1
+            plan.startRetryAt = now + 0.25
             return false
         end
         if plan.startToken == fightToken or now < (plan.startRetryAt or 0) then
             return plan.startToken == fightToken
         end
 
-        -- Keep the same circle, phase, leader, and fight-token guards as v6.
         local data = getPlayerData()
-        if not data or not BossUtil or type(BossUtil.InChallengeCircle) ~= "function" then
-            plan.startRetryAt = now + 1
+        if not data or type(BossUtil) ~= "table"
+            or type(BossUtil.InChallengeCircle) ~= "function" then
+            plan.startRetryAt = now + 0.35
             return false
         end
+
         local insideOk, inside = pcall(BossUtil.InChallengeCircle, LocalPlayer, data)
         if not insideOk or inside ~= true then
-            plan.startRetryAt = now + 1
+            plan.startRetryAt = now + 0.35
             if now >= (plan.insideNoticeAt or 0) then
                 plan.insideNoticeAt = now + 5
-                notify("Auto Boss waiting", "The native challenge-circle check has not confirmed this player inside the eligible circle.", 5)
+                notify("Auto Boss waiting", "The native game check has not confirmed this player inside an eligible challenge circle. No start action was taken.", 5)
             end
             return false
         end
 
-        if not ensureBossNetworker() then
-            plan.startRetryAt = now + 3
-            warn("[Farming] Boss Networker initialization failed:", BossNetworkerError)
-            notify("Boss Start unavailable", tostring(BossNetworkerError), 5)
+        local button, buttonSource = getNativeBossStartButton()
+        if not button then
+            plan.startRetryAt = now + 0.35
+            if now >= (plan.buttonNoticeAt or 0) then
+                plan.buttonNoticeAt = now + 5
+                notify("Auto Boss waiting", "The native START button is not available yet.", 5)
+            end
             return false
         end
 
-        -- Exact action used by the working standalone v6 test.
+        local activeOk, isActive = pcall(function()
+            return button.Active
+        end)
+        if not button:IsDescendantOf(game) or not button.Visible
+            or not activeOk or isActive ~= true then
+            plan.startRetryAt = now + 0.35
+            if now >= (plan.buttonNoticeAt or 0) then
+                plan.buttonNoticeAt = now + 5
+                notify("Auto Boss waiting", "The native START button is not currently visible and active. No lock or eligibility check was bypassed.", 5)
+            end
+            return false
+        end
+
         local started, startError = pcall(function()
-            BossNetworker:fire("StartLobby")
+            button:Activate()
         end)
         if started then
             plan.startToken = fightToken
-            plan.startRetryAt = now + 2
-            notify("Starting zone boss", "Sent the native Boss Networker StartLobby action for " .. tostring(plan.bossName) .. ".", 4)
+            plan.startRetryAt = now + 1
+            notify("Starting zone boss", "Activated the game's native START button for " .. tostring(plan.bossName) .. ".", 4)
             return true
         end
 
-        plan.startRetryAt = now + 3
-        warn("[Farming] Native StartLobby action failed:", startError)
+        plan.startRetryAt = now + 1
+        warn("[Farming] Native Boss START activation failed:", startError)
         notify("Boss Start failed", tostring(startError), 5)
         return false
     end
@@ -2392,7 +2373,6 @@ local function setupFarming()
             end
         end
 
-        -- Approach from outside the boss footprint and keep the current floor height.
         local destination = bossPosition - direction * standOff
         destination = Vector3.new(destination.X, root.Position.Y, destination.Z)
         local targetCFrame = CFrame.lookAt(
@@ -2524,13 +2504,13 @@ local function setupFarming()
 
         if bossPhase == "Idle" and now >= State.bossStartWaitNoticeAt then
             State.bossStartWaitNoticeAt = now + 8
-            notifyWindow("Auto Boss waiting", "Inside the challenge area. Waiting for the native boss system to register Countdown.", 5)
+            notifyWindow("Auto Boss waiting", "Inside the eligible circle. Waiting for the game to finish its native challenge registration.", 5)
         end
 
         if now < State.nextBossPositionCheck then
             return
         end
-        State.nextBossPositionCheck = now + 2.5
+        State.nextBossPositionCheck = now + 0.25
 
         local circleOk, currentCircle = pcall(BossUtil.Circle, plan.zoneId)
         if not circleOk or not currentCircle or not currentCircle:IsA("BasePart") or not currentCircle:IsDescendantOf(Workspace) then
@@ -2677,8 +2657,6 @@ local function setupFarming()
             return false
         end
 
-        -- Follow the working standalone v6 test: the game's own helper is the
-        -- authority for whether this character is inside an eligible challenge circle.
         local data = getPlayerData()
         if not data then
             if now >= State.bossStartWaitNoticeAt then
@@ -2754,7 +2732,7 @@ local function setupFarming()
             leaderNoticeAt = 0
         }
         State.bossCompletedAt = 0
-        State.nextBossPositionCheck = now + 1
+        State.nextBossPositionCheck = now + 0.15
         State.bossFightPhaseToken = nil
         State.bossFightPhaseSince = 0
         State.bossMovedFightToken = nil
@@ -2769,9 +2747,6 @@ local function setupFarming()
             return
         end
 
-        -- v6's native boss watcher is independent of the selected farming
-        -- area's readiness. Always adopt an already-registered boss circle
-        -- before deciding whether normal wall progression can run.
         if adoptNativeBossChallenge(now) then
             updateBossProgression(now)
             return
@@ -2787,7 +2762,6 @@ local function setupFarming()
             return
         end
 
-        -- Wall and area planning still requires the selected farm area to be ready.
         if not State.areaReady then
             return
         end
@@ -3551,8 +3525,7 @@ local function setupFarming()
         end
 
         if desired then
-            -- Do not pull the player out of a currently active native boss
-            -- challenge circle when Auto Break Walls is already armed.
+
             local alreadyInBossChallenge = State.autoBreakWalls and isInsideNativeBossChallenge()
             if not alreadyInBossChallenge and not travelToSelectedArea("farm") then
                 return false
@@ -3928,7 +3901,6 @@ local function setupFarming()
         State.travelToken = State.travelToken + 1
         State.farmStartedAt = 0
         cancelChickenTween()
-        BossNetworker = nil
 
         if Env.FightChickensFarmConnection then
             pcall(function()
