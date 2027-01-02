@@ -60,6 +60,7 @@ local State = {
     Purchases = 0,
     PurchaseFailures = 0,
     UnaffordableSkipped = 0,
+    UnpricedSkipped = 0,
     RollFailures = 0,
     TeleportFailures = 0,
     CollectionFailures = 0,
@@ -190,6 +191,74 @@ local function matchesBuyFilters(cardName)
     return true
 end
 
+local StatTitles = {
+    Session = "Session & Resources",
+    Roller = "Roll Statistics",
+    Purchases = "Auto Buy Statistics",
+    Progress = "Collection & Upgrades",
+    Reliability = "Rewards & Reliability"
+}
+
+local function setStatisticsDescription(key, description)
+    local paragraph = StatsParagraphs[key]
+    if paragraph then
+        local updated = pcall(function()
+            paragraph:SetDesc(description)
+        end)
+        if updated then
+            return true
+        end
+
+        pcall(function()
+            paragraph:Destroy()
+        end)
+    end
+
+    local created
+    local success = pcall(function()
+        created = StatsTab:Paragraph({
+            Title = StatTitles[key] or key,
+            Desc = description
+        })
+    end)
+
+    if success and created then
+        StatsParagraphs[key] = created
+        return true
+    end
+
+    return false
+end
+
+local function refreshStatistics()
+    if not buildStatisticsText then
+        return false
+    end
+
+    local success, statistics = pcall(buildStatisticsText)
+    if not success or type(statistics) ~= "table" then
+        local message = "Statistics calculation error: " .. tostring(statistics)
+        for key in pairs(StatTitles) do
+            setStatisticsDescription(key, message)
+        end
+        return false
+    end
+
+    local allUpdated = true
+    for key in pairs(StatTitles) do
+        local description = statistics[key]
+        if type(description) ~= "string" or description == "" then
+            description = "No statistics available yet."
+        end
+
+        if not setStatisticsDescription(key, description) then
+            allUpdated = false
+        end
+    end
+
+    return allUpdated
+end
+
 local function refreshUi()
     if BoardLevelsParagraph and getBoardLevelsText then
         pcall(function()
@@ -197,20 +266,7 @@ local function refreshUi()
         end)
     end
 
-    if buildStatisticsText then
-        local success, statistics = pcall(buildStatisticsText)
-        for key, paragraph in pairs(StatsParagraphs) do
-            local description = success and type(statistics) == "table" and statistics[key] or nil
-            if type(description) ~= "string" then
-                description = "Statistics temporarily unavailable."
-            end
-            if paragraph then
-                pcall(function()
-                    paragraph:SetDesc(description)
-                end)
-            end
-        end
-    end
+    refreshStatistics()
 end
 
 local function setRollToggle(value)
@@ -463,12 +519,12 @@ end
 buildStatisticsText = function()
     local rarityLines = {}
     for _, rarity in ipairs(Rarities) do
-        local count = State.RarityRollCounts[rarity] or 0
+        local count = tonumber(State.RarityRollCounts[rarity]) or 0
         if count > 0 then
             table.insert(rarityLines, tostring(rarity) .. ": " .. tostring(count))
         end
     end
-    local unknownRolls = State.RarityRollCounts.Unknown or 0
+    local unknownRolls = tonumber(State.RarityRollCounts.Unknown) or 0
     if unknownRolls > 0 then
         table.insert(rarityLines, "Unknown: " .. tostring(unknownRolls))
     end
@@ -478,12 +534,12 @@ buildStatisticsText = function()
 
     local purchaseRarityLines = {}
     for _, rarity in ipairs(Rarities) do
-        local count = State.RarityPurchaseCounts[rarity] or 0
+        local count = tonumber(State.RarityPurchaseCounts[rarity]) or 0
         if count > 0 then
             table.insert(purchaseRarityLines, tostring(rarity) .. ": " .. tostring(count))
         end
     end
-    local unknownPurchases = State.RarityPurchaseCounts.Unknown or 0
+    local unknownPurchases = tonumber(State.RarityPurchaseCounts.Unknown) or 0
     if unknownPurchases > 0 then
         table.insert(purchaseRarityLines, "Unknown: " .. tostring(unknownPurchases))
     end
@@ -491,32 +547,51 @@ buildStatisticsText = function()
         table.insert(purchaseRarityLines, "No purchases recorded yet")
     end
 
-    local boardCounts = State.BoardUpgradeCounts
-    local money = getMoneyCents()
-    local moneyText = tostring(money)
-    local formattedMoneySuccess, formattedMoney = pcall(NumberFormatter.FormatMoneyCents, money)
-    if formattedMoneySuccess and type(formattedMoney) == "string" then
-        moneyText = formattedMoney
+    local moneyCents = tostring(LocalPlayer:GetAttribute("MoneyCents") or "0")
+    local moneyText = "$" .. moneyCents
+    local formatted, formattedValue = pcall(function()
+        return NumberFormatter.FormatMoneyCents(moneyCents)
+    end)
+    if formatted and type(formattedValue) == "string" then
+        moneyText = formattedValue
     end
 
-    local unlockedFloors = getMaxFloorUnlocked()
+    local unlockedFloors = math.clamp(
+        math.floor(tonumber(LocalPlayer:GetAttribute("MaxFloorUnlocked")) or 1),
+        1,
+        MaxFloors
+    )
     local sessionSeconds = math.max(os.clock() - State.SessionStartedAt, 1)
-    local rollsPerMinute = State.TotalRolls / (sessionSeconds / 60)
-    local averageCardsPerRoll = State.TotalRolls > 0 and State.CardsRolled / State.TotalRolls or 0
-    local purchaseAttempts = State.Purchases + State.PurchaseFailures
-    local purchaseSuccessRate = purchaseAttempts > 0 and (State.Purchases / purchaseAttempts) * 100 or 0
-    local totalBoardUpgrades = (boardCounts.Luck or 0) + (boardCounts.Pedestals or 0) +
-        (boardCounts.ScanSpeed or 0) + (boardCounts.ScanYield or 0)
-    local totalAutomationFailures = State.RollFailures + State.PurchaseFailures + State.UpgradeFailures +
-        State.QuestFailures + State.DailyFailures + State.CollectionFailures + State.TeleportFailures
+    local rollsPerMinute = (tonumber(State.TotalRolls) or 0) / (sessionSeconds / 60)
+    local averageCardsPerRoll = (tonumber(State.TotalRolls) or 0) > 0 and
+        ((tonumber(State.CardsRolled) or 0) / State.TotalRolls) or 0
+    local purchaseAttempts = (tonumber(State.Purchases) or 0) + (tonumber(State.PurchaseFailures) or 0)
+    local purchaseSuccessRate = purchaseAttempts > 0 and
+        ((State.Purchases / purchaseAttempts) * 100) or 0
+    local boardCounts = State.BoardUpgradeCounts or {}
+    local totalBoardUpgrades = (tonumber(boardCounts.Luck) or 0) +
+        (tonumber(boardCounts.Pedestals) or 0) +
+        (tonumber(boardCounts.ScanSpeed) or 0) +
+        (tonumber(boardCounts.ScanYield) or 0)
+    local totalAutomationFailures = (tonumber(State.RollFailures) or 0) +
+        (tonumber(State.PurchaseFailures) or 0) +
+        (tonumber(State.UpgradeFailures) or 0) +
+        (tonumber(State.QuestFailures) or 0) +
+        (tonumber(State.DailyFailures) or 0) +
+        (tonumber(State.CollectionFailures) or 0) +
+        (tonumber(State.TeleportFailures) or 0)
+
+    local carryCount = math.max(0, tonumber(LocalPlayer:GetAttribute("CarryCount")) or 0)
+    local activeAutomations = countEnabledAutomations()
+    local pendingBuys = #(State.PendingBuyTargets or {})
 
     return {
         Session = "Session Time: " .. formatSessionDuration(sessionSeconds) ..
-            "\nActive Automations: " .. tostring(countEnabledAutomations()) ..
+            "\nActive Automations: " .. tostring(activeAutomations) ..
             "\nMoney: " .. moneyText ..
             "\nUnlocked Floors: " .. tostring(unlockedFloors) .. "/" .. tostring(MaxFloors) ..
-            "\nCards In Carry: " .. tostring(getCarryCount()) ..
-            "\nPending Auto Buys: " .. tostring(#State.PendingBuyTargets) ..
+            "\nCards In Carry: " .. tostring(carryCount) ..
+            "\nPending Auto Buys: " .. tostring(pendingBuys) ..
             "\nAuto Roll Limit: " .. (State.MaxRolls == 0 and "Unlimited" or tostring(State.MaxRolls)) ..
             "\nCurrent Run Rolls: " .. tostring(State.Rolls) ..
             "\nAuto Roll Retries: " .. tostring(State.AutoRollRetryCount),
@@ -529,6 +604,7 @@ buildStatisticsText = function()
         Purchases = "Successful Purchases: " .. tostring(State.Purchases) ..
             "\nPurchase Failures: " .. tostring(State.PurchaseFailures) ..
             "\nSkipped - Not Enough Money: " .. tostring(State.UnaffordableSkipped) ..
+            "\nSkipped - Price Unavailable: " .. tostring(State.UnpricedSkipped) ..
             "\nPurchase Success Rate: " .. string.format("%.1f%%", purchaseSuccessRate) ..
             "\n\nPurchases By Rarity\n" .. table.concat(purchaseRarityLines, "\n"),
         Progress = "Collected Cards: " .. tostring(State.CollectedCards) ..
@@ -1816,7 +1892,8 @@ RollRemote.OnClientEvent:Connect(function(data)
         if type(entry) == "table" then
             table.insert(results, {
                 pedestalName = entry.pedestalName,
-                cardName = entry.cardName
+                cardName = entry.cardName,
+                costCents = entry.costCents
             })
 
             if type(entry.cardName) == "string" then
@@ -1894,6 +1971,7 @@ local function collectMatchingTargets(results)
                     pedestalName = pedestalName,
                     cardName = cardName,
                     rarity = card and card.rarity or "Unknown",
+                    costCents = entry.costCents or (card and card.costCents),
                     detectedAt = os.clock()
                 })
             end
@@ -1901,6 +1979,34 @@ local function collectMatchingTargets(results)
     end
 
     return targets
+end
+
+local function getPurchaseCostCents(target)
+    local price = target and target.costCents
+    if price == nil then
+        local card = target and getCard(target.cardName)
+        price = card and card.costCents
+    end
+
+    if price == nil then
+        return nil
+    end
+
+    return tostring(price)
+end
+
+local function canAffordTarget(target)
+    local priceCents = getPurchaseCostCents(target)
+    if not priceCents then
+        return false, "UnknownPrice"
+    end
+
+    local success, comparison = pcall(MoneyMath.Compare, getMoneyCents(), priceCents)
+    if not success or type(comparison) ~= "number" then
+        return false, "UnknownPrice"
+    end
+
+    return comparison >= 0, priceCents
 end
 
 local function findReadyPurchasePrompt(pedestalName, cardName, timeout)
@@ -1984,6 +2090,18 @@ local function processMatchingTargets(targets)
             continue
         end
 
+        local affordable, priceOrReason = canAffordTarget(target)
+        if not affordable then
+            table.remove(targets, index)
+            if priceOrReason == "UnknownPrice" then
+                State.UnpricedSkipped = State.UnpricedSkipped + 1
+            else
+                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
+            end
+            refreshUi()
+            continue
+        end
+
         local prompt = findReadyPurchasePrompt(target.pedestalName, target.cardName, 20)
         if not prompt then
             if not State.AutoBuy then
@@ -1998,12 +2116,42 @@ local function processMatchingTargets(targets)
             return true
         end
 
+        local stillAffordable, currentPriceOrReason = canAffordTarget(target)
+        if not stillAffordable then
+            table.remove(targets, index)
+            if currentPriceOrReason == "UnknownPrice" then
+                State.UnpricedSkipped = State.UnpricedSkipped + 1
+            else
+                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
+            end
+            refreshUi()
+            continue
+        end
+
         local previousSerial = PurchaseResponseSerial
+        local blockedByFunds = false
         local activated, activationError = teleportAndTriggerPrompt(prompt, function()
-            return State.AutoBuy
+            if not State.AutoBuy then
+                return false
+            end
+
+            local affordableNow = canAffordTarget(target)
+            if not affordableNow then
+                blockedByFunds = true
+                return false
+            end
+
+            return true
         end)
 
         if not activated then
+            if blockedByFunds then
+                table.remove(targets, index)
+                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
+                refreshUi()
+                continue
+            end
+
             if not State.AutoBuy then
                 return true
             end
@@ -2032,7 +2180,6 @@ local function processMatchingTargets(targets)
             table.remove(targets, index)
             refreshUi()
         elseif response.reason == "NotEnoughMoney" then
-            State.PurchaseFailures = State.PurchaseFailures + 1
             State.UnaffordableSkipped = State.UnaffordableSkipped + 1
             table.remove(targets, index)
             refreshUi()
@@ -2326,11 +2473,25 @@ local function startWorker()
     end)
 end
 
-StatsParagraphs.Session = StatsTab:Paragraph({Title = "Session & Resources", Desc = "Loading..."})
-StatsParagraphs.Roller = StatsTab:Paragraph({Title = "Roll Statistics", Desc = "Loading..."})
-StatsParagraphs.Purchases = StatsTab:Paragraph({Title = "Auto Buy Statistics", Desc = "Loading..."})
-StatsParagraphs.Progress = StatsTab:Paragraph({Title = "Collection & Upgrades", Desc = "Loading..."})
-StatsParagraphs.Reliability = StatsTab:Paragraph({Title = "Rewards & Reliability", Desc = "Loading..."})
+local initialStatsSuccess, initialStatistics = pcall(buildStatisticsText)
+if not initialStatsSuccess or type(initialStatistics) ~= "table" then
+    initialStatistics = {}
+end
+
+StatsParagraphs.Session = StatsTab:Paragraph({Title = "Session & Resources", Desc = initialStatistics.Session or "Statistics are initializing."})
+StatsParagraphs.Roller = StatsTab:Paragraph({Title = "Roll Statistics", Desc = initialStatistics.Roller or "Statistics are initializing."})
+StatsParagraphs.Purchases = StatsTab:Paragraph({Title = "Auto Buy Statistics", Desc = initialStatistics.Purchases or "Statistics are initializing."})
+StatsParagraphs.Progress = StatsTab:Paragraph({Title = "Collection & Upgrades", Desc = initialStatistics.Progress or "Statistics are initializing."})
+StatsParagraphs.Reliability = StatsTab:Paragraph({Title = "Rewards & Reliability", Desc = initialStatistics.Reliability or "Statistics are initializing."})
+
+StatsTab:Button({
+    Title = "Refresh Statistics",
+    Callback = function()
+        refreshStatistics()
+    end
+})
+
+refreshStatistics()
 
 AutoRollToggle = RollTab:Toggle({
     Title = "Auto Roll",
@@ -2638,5 +2799,6 @@ task.spawn(function()
     while true do
         task.wait(1)
         refreshUi()
+        refreshStatistics()
     end
 end)
