@@ -16,6 +16,7 @@ local QuestConfig = require(ReplicatedStorage:WaitForChild("QuestConfig"))
 local CardMetadata = require(ReplicatedStorage:WaitForChild("CardMetadata"))
 local EconomyConfig = require(ReplicatedStorage:WaitForChild("EconomyConfig"))
 local MoneyMath = require(ReplicatedStorage:WaitForChild("MoneyMath"))
+local NumberFormatter = require(ReplicatedStorage:WaitForChild("NumberFormatter"))
 
 local Rarities = CardMetadata.Rarities or {}
 local MaxFloors = tonumber(EconomyConfig.MaxFloorNumber) or 15
@@ -32,7 +33,7 @@ local RollTab = Window:Tab({Title = "Roller", Icon = "refresh-cw"})
 local BuyTab = Window:Tab({Title = "Auto Buy", Icon = "shopping-cart"})
 local UpgradeTab = Window:Tab({Title = "Upgrades", Icon = "trending-up"})
 local RewardsTab = Window:Tab({Title = "Rewards", Icon = "gift"})
-local StatsTab = Window:Tab({Title = "Statistics", Icon = "bar-chart-3"})
+local StatsTab = Window:Tab({Title = "Statistics", Icon = "chart-no-axes-column"})
 
 local State = {
     AutoRoll = false,
@@ -58,6 +59,7 @@ local State = {
     CardsRolled = 0,
     Purchases = 0,
     PurchaseFailures = 0,
+    UnaffordableSkipped = 0,
     RollFailures = 0,
     TeleportFailures = 0,
     CollectionFailures = 0,
@@ -86,10 +88,12 @@ local State = {
 
 local BoardLevelsParagraph
 local FloorDropdown
-local StatsParagraph
+local StatsParagraphs = {}
 local AutoRollToggle
 local getBoardLevelsText
 local buildStatisticsText
+local getMoneyCents
+local getMaxFloorUnlocked
 
 local RollSerial = 0
 local LatestRoll
@@ -193,10 +197,19 @@ local function refreshUi()
         end)
     end
 
-    if StatsParagraph and buildStatisticsText then
-        pcall(function()
-            StatsParagraph:SetDesc(buildStatisticsText())
-        end)
+    if buildStatisticsText then
+        local success, statistics = pcall(buildStatisticsText)
+        for key, paragraph in pairs(StatsParagraphs) do
+            local description = success and type(statistics) == "table" and statistics[key] or nil
+            if type(description) ~= "string" then
+                description = "Statistics temporarily unavailable."
+            end
+            if paragraph then
+                pcall(function()
+                    paragraph:SetDesc(description)
+                end)
+            end
+        end
     end
 end
 
@@ -481,10 +494,14 @@ buildStatisticsText = function()
     local boardCounts = State.BoardUpgradeCounts
     local money = getMoneyCents()
     local moneyText = tostring(money)
+    local formattedMoneySuccess, formattedMoney = pcall(NumberFormatter.FormatMoneyCents, money)
+    if formattedMoneySuccess and type(formattedMoney) == "string" then
+        moneyText = formattedMoney
+    end
+
     local unlockedFloors = getMaxFloorUnlocked()
     local sessionSeconds = math.max(os.clock() - State.SessionStartedAt, 1)
-    local sessionMinutes = sessionSeconds / 60
-    local rollsPerMinute = State.TotalRolls / sessionMinutes
+    local rollsPerMinute = State.TotalRolls / (sessionSeconds / 60)
     local averageCardsPerRoll = State.TotalRolls > 0 and State.CardsRolled / State.TotalRolls or 0
     local purchaseAttempts = State.Purchases + State.PurchaseFailures
     local purchaseSuccessRate = purchaseAttempts > 0 and (State.Purchases / purchaseAttempts) * 100 or 0
@@ -493,44 +510,47 @@ buildStatisticsText = function()
     local totalAutomationFailures = State.RollFailures + State.PurchaseFailures + State.UpgradeFailures +
         State.QuestFailures + State.DailyFailures + State.CollectionFailures + State.TeleportFailures
 
-    return "Session Time: " .. formatSessionDuration(sessionSeconds) ..
-        "\nActive Automations: " .. tostring(countEnabledAutomations()) ..
-        "\nMoney (cents): " .. moneyText ..
-        "\nUnlocked Floors: " .. tostring(unlockedFloors) .. "/" .. tostring(MaxFloors) ..
-        "\nCards In Carry: " .. tostring(getCarryCount()) ..
-        "\nPending Auto Buys: " .. tostring(#State.PendingBuyTargets) ..
-        "\nAuto Roll Limit: " .. (State.MaxRolls == 0 and "Unlimited" or tostring(State.MaxRolls)) ..
-        "\nCurrent Auto Roll Count: " .. tostring(State.Rolls) ..
-        "\nAuto Roll Retry Count: " .. tostring(State.AutoRollRetryCount) ..
-        "\nRolls Per Minute: " .. string.format("%.1f", rollsPerMinute) ..
-        "\nAverage Cards Per Roll: " .. string.format("%.2f", averageCardsPerRoll) ..
-        "\n\nRolls Completed: " .. tostring(State.TotalRolls) ..
-        "\nCards Rolled: " .. tostring(State.CardsRolled) ..
-        "\nSuccessful Purchases: " .. tostring(State.Purchases) ..
-        "\nPurchase Failures: " .. tostring(State.PurchaseFailures) ..
-        "\nPurchase Success Rate: " .. string.format("%.1f%%", purchaseSuccessRate) ..
-        "\nPurchases by Rarity\n" .. table.concat(purchaseRarityLines, "\n") ..
-        "\nRarest Recorded Rarity: " .. tostring(State.RarestRarity or "None") ..
-        "\n\nCollected Cards: " .. tostring(State.CollectedCards) ..
-        "\nSold Cards: " .. tostring(State.SoldCards) ..
-        "\nCard Upgrade Levels: " .. tostring(State.CardUpgradeLevels) ..
-        "\nSlots Unlocked: " .. tostring(State.CardSlotsUnlocked) ..
-        "\nFloors Unlocked This Session: " .. tostring(State.FloorsUnlocked) ..
-        "\nBoard Upgrades - Luck: " .. tostring(boardCounts.Luck or 0) ..
-        ", Pedestals: " .. tostring(boardCounts.Pedestals or 0) ..
-        "\nScan Speed: " .. tostring(boardCounts.ScanSpeed or 0) ..
-        ", Card Yield: " .. tostring(boardCounts.ScanYield or 0) ..
-        "\nSuccessful Board Upgrades: " .. tostring(totalBoardUpgrades) ..
-        "\n\nQuest Rewards: " .. tostring(State.QuestClaims) ..
-        "\nDaily Rewards: " .. tostring(State.DailyClaims) ..
-        "\nRoll Failures: " .. tostring(State.RollFailures) ..
-        "\nUpgrade Failures: " .. tostring(State.UpgradeFailures) ..
-        "\nQuest Failures: " .. tostring(State.QuestFailures) ..
-        "\nDaily Reward Failures: " .. tostring(State.DailyFailures) ..
-        "\nCollection Failures: " .. tostring(State.CollectionFailures) ..
-        "\nTeleport Failures: " .. tostring(State.TeleportFailures) ..
-        "\nTotal Automation Failures: " .. tostring(totalAutomationFailures) ..
-        "\n\nRarity Breakdown\n" .. table.concat(rarityLines, "\n")
+    return {
+        Session = "Session Time: " .. formatSessionDuration(sessionSeconds) ..
+            "\nActive Automations: " .. tostring(countEnabledAutomations()) ..
+            "\nMoney: " .. moneyText ..
+            "\nUnlocked Floors: " .. tostring(unlockedFloors) .. "/" .. tostring(MaxFloors) ..
+            "\nCards In Carry: " .. tostring(getCarryCount()) ..
+            "\nPending Auto Buys: " .. tostring(#State.PendingBuyTargets) ..
+            "\nAuto Roll Limit: " .. (State.MaxRolls == 0 and "Unlimited" or tostring(State.MaxRolls)) ..
+            "\nCurrent Run Rolls: " .. tostring(State.Rolls) ..
+            "\nAuto Roll Retries: " .. tostring(State.AutoRollRetryCount),
+        Roller = "Rolls Completed: " .. tostring(State.TotalRolls) ..
+            "\nCards Rolled: " .. tostring(State.CardsRolled) ..
+            "\nRolls Per Minute: " .. string.format("%.1f", rollsPerMinute) ..
+            "\nAverage Cards Per Roll: " .. string.format("%.2f", averageCardsPerRoll) ..
+            "\nRarest Recorded Rarity: " .. tostring(State.RarestRarity or "None") ..
+            "\n\nRarity Breakdown\n" .. table.concat(rarityLines, "\n"),
+        Purchases = "Successful Purchases: " .. tostring(State.Purchases) ..
+            "\nPurchase Failures: " .. tostring(State.PurchaseFailures) ..
+            "\nSkipped - Not Enough Money: " .. tostring(State.UnaffordableSkipped) ..
+            "\nPurchase Success Rate: " .. string.format("%.1f%%", purchaseSuccessRate) ..
+            "\n\nPurchases By Rarity\n" .. table.concat(purchaseRarityLines, "\n"),
+        Progress = "Collected Cards: " .. tostring(State.CollectedCards) ..
+            "\nSold Cards: " .. tostring(State.SoldCards) ..
+            "\nCard Upgrade Levels: " .. tostring(State.CardUpgradeLevels) ..
+            "\nSlots Unlocked: " .. tostring(State.CardSlotsUnlocked) ..
+            "\nFloors Unlocked This Session: " .. tostring(State.FloorsUnlocked) ..
+            "\nBoard Upgrades - Luck: " .. tostring(boardCounts.Luck or 0) ..
+            ", Pedestals: " .. tostring(boardCounts.Pedestals or 0) ..
+            "\nScan Speed: " .. tostring(boardCounts.ScanSpeed or 0) ..
+            ", Card Yield: " .. tostring(boardCounts.ScanYield or 0) ..
+            "\nSuccessful Board Upgrades: " .. tostring(totalBoardUpgrades),
+        Reliability = "Quest Rewards Claimed: " .. tostring(State.QuestClaims) ..
+            "\nDaily Rewards Claimed: " .. tostring(State.DailyClaims) ..
+            "\nRoll Failures: " .. tostring(State.RollFailures) ..
+            "\nUpgrade Failures: " .. tostring(State.UpgradeFailures) ..
+            "\nQuest Failures: " .. tostring(State.QuestFailures) ..
+            "\nDaily Reward Failures: " .. tostring(State.DailyFailures) ..
+            "\nCollection Failures: " .. tostring(State.CollectionFailures) ..
+            "\nTeleport Failures: " .. tostring(State.TeleportFailures) ..
+            "\nTotal Automation Failures: " .. tostring(totalAutomationFailures)
+    }
 end
 
 local function getLeverPrompt()
@@ -771,7 +791,7 @@ local function teleportAndTriggerPrompt(prompt, canProceed)
     end)
 end
 
-local function getMaxFloorUnlocked()
+getMaxFloorUnlocked = function()
     local value = tonumber(LocalPlayer:GetAttribute("MaxFloorUnlocked")) or 1
     return math.clamp(math.floor(value), 1, MaxFloors)
 end
@@ -824,7 +844,7 @@ local function getSlotPosition(slot)
     return nil
 end
 
-local function getMoneyCents()
+getMoneyCents = function()
     local value = LocalPlayer:GetAttribute("MoneyCents")
     return value == nil and "0" or tostring(value)
 end
@@ -2013,8 +2033,10 @@ local function processMatchingTargets(targets)
             refreshUi()
         elseif response.reason == "NotEnoughMoney" then
             State.PurchaseFailures = State.PurchaseFailures + 1
+            State.UnaffordableSkipped = State.UnaffordableSkipped + 1
+            table.remove(targets, index)
             refreshUi()
-            return false, "Not enough money to purchase " .. target.cardName .. "."
+            continue
         else
             State.PurchaseFailures = State.PurchaseFailures + 1
             refreshUi()
@@ -2304,7 +2326,11 @@ local function startWorker()
     end)
 end
 
-StatsParagraph = StatsTab:Paragraph({Title = "Session Statistics", Desc = "Loading statistics..."})
+StatsParagraphs.Session = StatsTab:Paragraph({Title = "Session & Resources", Desc = "Loading..."})
+StatsParagraphs.Roller = StatsTab:Paragraph({Title = "Roll Statistics", Desc = "Loading..."})
+StatsParagraphs.Purchases = StatsTab:Paragraph({Title = "Auto Buy Statistics", Desc = "Loading..."})
+StatsParagraphs.Progress = StatsTab:Paragraph({Title = "Collection & Upgrades", Desc = "Loading..."})
+StatsParagraphs.Reliability = StatsTab:Paragraph({Title = "Rewards & Reliability", Desc = "Loading..."})
 
 AutoRollToggle = RollTab:Toggle({
     Title = "Auto Roll",
