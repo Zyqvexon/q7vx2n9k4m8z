@@ -1438,6 +1438,29 @@ local function isNPCObject(item, interaction)
     return false
 end
 
+local function isPickPrompt(prompt)
+    if not prompt or not prompt:IsA("ProximityPrompt") then
+        return false
+    end
+
+    local actionText = string.lower(tostring(prompt.ActionText or ""))
+    actionText = actionText:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+    return actionText == "pick" or actionText == "pick up" or actionText == "pickup"
+end
+
+local function findPickPrompt(item)
+    if not item then
+        return nil
+    end
+
+    for _, descendant in ipairs(item:GetDescendants()) do
+        if descendant:IsA("ProximityPrompt") and isPickPrompt(descendant) then
+            return descendant
+        end
+    end
+    return nil
+end
+
 local function lootPassesFilter(item)
     if not item or isNPCObject(item) then
         return false
@@ -1518,7 +1541,9 @@ local function refreshLootCache()
                     else
                         local record = cache[item] or { Object = item }
                         if instance:IsA("ProximityPrompt") then
-                            record.Prompt = instance
+                            if isPickPrompt(instance) then
+                                record.Prompt = instance
+                            end
                         else
                             record.ClickDetector = instance
                         end
@@ -1547,7 +1572,11 @@ local function refreshLootCache()
                         or normalizedType == "material" or normalizedType == "consumable"
                         or looksLikeNamedDrop
                     if looksLikeDrop and not isChestItem(item) and not isNPCObject(item) then
-                        cache[item] = cache[item] or { Object = item }
+                        local record = cache[item] or { Object = item }
+                        if not record.Prompt then
+                            record.Prompt = findPickPrompt(item)
+                        end
+                        cache[item] = record
                     end
                 end
             end
@@ -1602,55 +1631,33 @@ end
 
 local function getLootInteractionPosition(record)
     local prompt = record and record.Prompt
-    if prompt and prompt.Parent then
-        local parent = prompt.Parent
-        if parent:IsA("Attachment") then
-            return parent.WorldPosition
-        elseif parent:IsA("BasePart") then
-            return parent.Position
-        elseif parent:IsA("Model") then
-            local ok, pivot = pcall(function()
-                return parent:GetPivot()
-            end)
-            if ok and pivot then
-                return pivot.Position
-            end
+    if not prompt or not prompt.Parent or not isPickPrompt(prompt) then
+        return nil
+    end
+
+    local parent = prompt.Parent
+    if parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Model") then
+        local ok, pivot = pcall(function()
+            return parent:GetPivot()
+        end)
+        if ok and pivot then
+            return pivot.Position
         end
     end
 
-    local clickDetector = record and record.ClickDetector
-    if clickDetector and clickDetector.Parent then
-        local parent = clickDetector.Parent
-        if parent:IsA("BasePart") then
-            return parent.Position
-        elseif parent:IsA("Model") then
-            local ok, pivot = pcall(function()
-                return parent:GetPivot()
-            end)
-            if ok and pivot then
-                return pivot.Position
-            end
-        end
-    end
-
-    return getLootPosition(record and record.Object)
+    return getLootPosition(record.Object)
 end
 
 local function getLootInteractionRange(record)
-    local range = 0
     local prompt = record and record.Prompt
-    if prompt and prompt.Parent and prompt.Enabled then
-        range = math.max(range, tonumber(prompt.MaxActivationDistance) or 0)
+    if prompt and prompt.Parent and prompt.Enabled and isPickPrompt(prompt) then
+        return math.max(tonumber(prompt.MaxActivationDistance) or 0, 0)
     end
-
-    local clickDetector = record and record.ClickDetector
-    if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
-        range = math.max(range, tonumber(clickDetector.MaxActivationDistance) or 0)
-    end
-    if range <= 0 and type(firetouchinterest) == "function" then
-        range = 6
-    end
-    return range
+    return 0
 end
 
 local function moveToLoot(record, targetPosition, interactionRange)
@@ -1736,6 +1743,7 @@ local function findNearestLoot(excluded)
     for item, record in pairs(S.LootCache) do
         local lastAttempt = S.LootAttempts[item]
         if item.Parent and not (excluded and excluded[item])
+            and record.Prompt and isPickPrompt(record.Prompt) and record.Prompt.Enabled
             and (not lastAttempt or now - lastAttempt >= retryDelay)
             and getLootInteractionRange(record) > 0 and lootPassesFilter(item) then
             local position = getLootInteractionPosition(record)
@@ -1783,41 +1791,6 @@ local function runPrompt(prompt)
     return true
 end
 
-local function getLootTouchPart(item)
-    if not item then
-        return nil
-    end
-    if item:IsA("BasePart") then
-        return item
-    end
-    if item:IsA("Model") then
-        if item.PrimaryPart and item.PrimaryPart:IsA("BasePart") then
-            return item.PrimaryPart
-        end
-        return item:FindFirstChildWhichIsA("BasePart", true)
-    end
-    return nil
-end
-
-local function triggerLootTouch(item)
-    if type(firetouchinterest) ~= "function" then
-        return false
-    end
-    local root = S.Root
-    local target = getLootTouchPart(item)
-    if not root or not root.Parent or not target or not target.Parent then
-        return false
-    end
-
-    local began = pcall(firetouchinterest, root, target, 0)
-    if not began then
-        return false
-    end
-    task.wait()
-    local ended = pcall(firetouchinterest, root, target, 1)
-    return ended
-end
-
 local function tryPickup(record)
     if not S.Running or not S.LootPriorityActive or not record
         or not record.Object or not record.Object.Parent then
@@ -1826,25 +1799,22 @@ local function tryPickup(record)
 
     local item = record.Object
     local root = S.Root
-    local interactionRange = getLootInteractionRange(record)
-    if not root or not root.Parent or interactionRange <= 0 then
+    local prompt = record.Prompt
+    if not root or not root.Parent or not prompt or not prompt.Parent
+        or not prompt.Enabled or not isPickPrompt(prompt) then
         return false
     end
 
-    local prompt = record.Prompt
-    local clickDetector = record.ClickDetector
+    local interactionRange = getLootInteractionRange(record)
+    if interactionRange <= 0 then
+        return false
+    end
+
     local function getActivationRange()
-        local range = 0
-        if prompt and prompt.Parent and prompt.Enabled then
-            range = math.max(range, tonumber(prompt.MaxActivationDistance) or 0)
+        if prompt and prompt.Parent and prompt.Enabled and isPickPrompt(prompt) then
+            return math.max(tonumber(prompt.MaxActivationDistance) or 0, 0)
         end
-        if clickDetector and clickDetector.Parent and type(fireclickdetector) == "function" then
-            range = math.max(range, tonumber(clickDetector.MaxActivationDistance) or 0)
-        end
-        if range <= 0 and type(firetouchinterest) == "function" then
-            range = 6
-        end
-        return range
+        return 0
     end
 
     local position = getLootInteractionPosition(record)
@@ -1912,25 +1882,12 @@ local function tryPickup(record)
     end
 
     cancelLootTween()
-    local usedPrompt = prompt and prompt.Parent and prompt.Enabled
+    local usedPrompt = prompt and prompt.Parent and prompt.Enabled and isPickPrompt(prompt)
         and distance <= prompt.MaxActivationDistance + 0.5 and runPrompt(prompt)
-
-    local usedClick = false
-    if not usedPrompt and clickDetector and clickDetector.Parent
-        and type(fireclickdetector) == "function"
-        and distance <= clickDetector.MaxActivationDistance + 0.5 then
-        local clicked, result = pcall(fireclickdetector, clickDetector)
-        usedClick = clicked and result ~= false
-    end
-
-    local usedTouch = false
-    if not usedPrompt and not usedClick and type(firetouchinterest) == "function" and distance <= 6 then
-        usedTouch = triggerLootTouch(item)
-    end
 
     local now = os.clock()
     S.LootAttempts[item] = now
-    if not usedPrompt and not usedClick and not usedTouch then
+    if not usedPrompt then
         return false
     end
 
@@ -1945,7 +1902,7 @@ local function tryPickup(record)
         task.wait(0.08)
     end
 
-    return not item.Parent or not item:IsDescendantOf(Workspace) or usedPrompt or usedClick or usedTouch
+    return not item.Parent or not item:IsDescendantOf(Workspace) or usedPrompt
 end
 
 local function getChestRootPart(item)
@@ -2837,7 +2794,7 @@ lootSection:CreateToggle({
     end,
 })
 lootSection:CreateDescription({
-    Text = "Auto Loot pauses Auto Farm and combat movement, approaches detected drops, and activates their prompt, click interaction, or touch pickup when supported. It collects eligible nearby drops before farming resumes. Pickup All includes every detected drop object.",
+    Text = "Auto Loot pauses Auto Farm and combat movement, approaches only drops with an enabled ProximityPrompt whose action says Pick or Pick Up, and activates that prompt. Other prompts, portals, NPC interactions, ClickDetectors, and touch-only objects are ignored.",
 })
 
 lootSection:CreateDropdown({
