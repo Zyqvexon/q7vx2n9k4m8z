@@ -1593,7 +1593,10 @@ local function setupFarming()
     local BossSystem = Systems:WaitForChild("BossSystem")
     local BossClientFolder = BossSystem:WaitForChild("BossClient")
     local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
-    local BossNetworker = createNetworker("Boss")
+    -- Reuse the game's existing StartButton wiring. Do NOT create another
+    -- Networker.client.new("Boss") client: the native BossClient already owns
+    -- that network tag and its CountdownStarted handler.
+    local BossScreen = requireSafe(BossClientFolder:FindFirstChild("Screen"))
     local HordeClient = requireSafe(ZoneSystem:WaitForChild("HordeClient"))
 
     local function notify(title, content)
@@ -2143,19 +2146,29 @@ local function setupFarming()
         return true
     end
 
+    local function getNativeBossStartButton()
+        -- Prefer the game's own Screen.Element accessor; it resolves the same
+        -- button used by BossClient.StartButton.Update.
+        if type(BossScreen) == "table" and type(BossScreen.Element) == "function" then
+            local screenOk, button = pcall(BossScreen.Element, "StartButton")
+            if screenOk and typeof(button) == "Instance" and button:IsA("GuiButton") then
+                return button, "BossClient.Screen.Element"
+            end
+        end
+
+        -- Fallback for builds where Screen.Element is not available.
+        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local bossGui = playerGui and playerGui:FindFirstChild("BossGui")
+        local button = bossGui and bossGui:FindFirstChild("StartButton", true)
+        if button and button:IsA("GuiButton") then
+            return button, "PlayerGui.BossGui"
+        end
+        return nil, "Native Boss StartButton is not available yet."
+    end
+
     local function activateZoneBossStart(plan, now)
         if type(BossClientState) ~= "table" or BossClientState.phase ~= "Countdown"
             or BossClientState.leader ~= true then
-            return false
-        end
-
-        if not BossNetworker or type(BossNetworker.fire) ~= "function" then
-            plan.startRetryAt = now + 3
-            if now >= (plan.networkerNoticeAt or 0) then
-                plan.networkerNoticeAt = now + 8
-                notify("Boss Start unavailable", "The native Boss Networker is not ready. StartLobby was not sent.", 6)
-                warn("[Farming] Native Boss Networker is unavailable; StartLobby was not sent.")
-            end
             return false
         end
 
@@ -2168,20 +2181,13 @@ local function setupFarming()
             return plan.startToken == fightToken
         end
 
-        -- Mirror the working native StartButton path: only send StartLobby
-        -- after the game has registered this client inside the challenge circle.
+        -- Match the working standalone test's circle guard before interacting
+        -- with the native button.
         local data = getPlayerData()
         local inside = false
-        if BossUtil and type(BossUtil.InChallengeCircle) == "function" then
+        if BossUtil and type(BossUtil.InChallengeCircle) == "function" and data then
             local insideOk, result = pcall(BossUtil.InChallengeCircle, LocalPlayer, data)
             inside = insideOk and result == true
-        else
-            local _, root = getCharacterRoot()
-            if root and plan.circle and plan.circle.Parent and BossUtil
-                and type(BossUtil.InCircle) == "function" then
-                local insideOk, result = pcall(BossUtil.InCircle, plan.circle, root.Position, 0)
-                inside = insideOk and result == true
-            end
         end
 
         if not inside then
@@ -2190,26 +2196,51 @@ local function setupFarming()
                 plan.insideNoticeAt = now + 5
                 notify(
                     "Waiting for native boss-circle confirmation",
-                    "The game's InChallengeCircle check has not confirmed this character inside an eligible boss circle yet. StartLobby was not sent.",
+                    "The game's InChallengeCircle check has not confirmed this character inside an eligible boss circle. StartLobby was not sent.",
                     5
                 )
             end
             return false
         end
 
+        local button, buttonSource = getNativeBossStartButton()
+        if not button then
+            plan.startRetryAt = now + 1
+            if now >= (plan.buttonNoticeAt or 0) then
+                plan.buttonNoticeAt = now + 5
+                notify("Auto Boss waiting", "Countdown and leader are ready, but the native START button is not available yet.", 5)
+                warn("[Farming] Native boss StartButton is not available yet.")
+            end
+            return false
+        end
+
+        if not button:IsDescendantOf(game) or not button.Visible or button.Active == false then
+            plan.startRetryAt = now + 0.5
+            if now >= (plan.buttonNoticeAt or 0) then
+                plan.buttonNoticeAt = now + 5
+                notify("Auto Boss waiting", "The native START button exists but is not currently visible and active.", 5)
+            end
+            return false
+        end
+
+        -- Activate the game's existing button so its already-connected
+        -- BossClient.StartButton handler uses the game's own Boss Networker.
+        -- This avoids creating a duplicate Boss Networker client and the
+        -- unhandled CountdownStarted callback error it caused.
         local started, startError = pcall(function()
-            BossNetworker:fire("StartLobby")
+            button:Activate()
         end)
 
         if started then
             plan.startToken = fightToken
             plan.startRetryAt = now + 2
-            notify("Starting zone boss", "Native StartLobby action sent for " .. tostring(plan.bossName) .. ".", 4)
+            notify("Starting zone boss", "Activated the native START button (" .. tostring(buttonSource) .. ") for " .. tostring(plan.bossName) .. ".", 4)
             return true
         end
 
         plan.startRetryAt = now + 2
-        warn("[Farming] Native StartLobby action failed:", startError)
+        warn("[Farming] Native StartButton activation failed:", startError)
+        notify("Boss Start failed", tostring(startError), 5)
         return false
     end
 
