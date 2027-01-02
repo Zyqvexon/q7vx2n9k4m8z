@@ -1,4 +1,40 @@
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua"))()
+local WindUIVersion = "1.6.66"
+local WindUIUrl = "https://github.com/Footagesus/WindUI/releases/download/" .. WindUIVersion .. "/main.lua"
+local WindUISource = game:HttpGet(WindUIUrl)
+
+if type(WindUISource) ~= "string" or WindUISource == "" then
+    error("WindUI 1.6.66 could not be downloaded.")
+end
+
+local FontCompatSuccess, FontCompatFace = pcall(function()
+    return Font.fromEnum(Enum.Font.Gotham)
+end)
+
+if not FontCompatSuccess or not FontCompatFace then
+    error("This executor blocks WindUI's FontFace compatibility path. Use an executor that supports Font.fromEnum.")
+end
+
+local CompatibleWindUISource, FontCompatReplacements = WindUISource:gsub("Font%.new%s*%b()", "Font.fromEnum(Enum.Font.Gotham)")
+
+if WindUISource:find("Font.new", 1, true) and FontCompatReplacements == 0 then
+    error("WindUI font compatibility could not be applied to this build.")
+end
+
+if CompatibleWindUISource:find("Font%.new%s*%b()") then
+    error("WindUI font compatibility left an unsupported Font.new call in the library.")
+end
+
+local WindUILoader, WindUILoadError = loadstring(CompatibleWindUISource)
+
+if type(WindUILoader) ~= "function" then
+    error("WindUI 1.6.66 failed to compile: " .. tostring(WindUILoadError))
+end
+
+local WindUI = WindUILoader()
+
+if type(WindUI) ~= "table" or type(WindUI.CreateWindow) ~= "function" then
+    error("WindUI 1.6.66 did not initialize correctly.")
+end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
