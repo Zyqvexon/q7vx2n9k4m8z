@@ -1507,6 +1507,7 @@ local function setupFarming()
     local ClientSignals = requireSafe(Modules.Signals.ClientSignals)
     local ZoneConfig = requireSafe(Modules.Game.ZoneConfig)
     local AreaConfig = requireSafe(Modules.Game.AreaConfig)
+    local TowerConfig = requireSafe(Modules.Game.TowerConfig)
     local ZoneSystem = Systems:WaitForChild("ZoneSystem")
     local ZoneUtil = ZoneSystem:WaitForChild("ZoneUtil")
     local AreaUtil = requireSafe(ZoneUtil:WaitForChild("Areas"))
@@ -1763,7 +1764,17 @@ local function setupFarming()
         breakingBoss = false,
         bossTarget = nil,
         bossCompletedAt = 0,
-        nextBossPositionCheck = 0
+        nextBossPositionCheck = 0,
+        towerMode = false,
+        towerLevel = nil,
+        towerFloor = nil,
+        nextTowerCheck = 0,
+        towerMissingSince = 0,
+        towerAutoClimbChanged = false,
+        towerAutoClimbWasEnabled = false,
+        towerAutoAttackWasEnabled = false,
+        towerAutoAttackRetryAt = 0,
+        lastAutoFarmError = nil
     }
 
     local cancelChickenTween
@@ -2824,15 +2835,26 @@ local function setupFarming()
         return isPositionInSelectedArea(root.Position, padding)
     end
 
-    local function getNearestChicken(playerPosition)
+    local function getNearestChicken(playerPosition, allowAnyArea)
         local hordeFolder = Workspace:FindFirstChild("Horde")
         if not hordeFolder then
             return nil, nil, nil
         end
 
+        local function isEligiblePosition(position)
+            if allowAnyArea == true then
+                -- Tower floors are not tagged as normal Zone/Area parts. The live
+                -- Horde folder is therefore the target source while tower mode is active.
+                -- Keep targets on the player's current floor to avoid selecting a
+                -- chicken on a vertically adjacent tower floor.
+                return math.abs(position.Y - playerPosition.Y) <= 24
+            end
+            return isPositionInSelectedArea(position)
+        end
+
         local previousTarget = State.lastChickenTarget
         local previousAlive, previousPart = isChickenAlive(previousTarget, hordeFolder)
-        if previousAlive and previousPart and isPositionInSelectedArea(previousPart.Position) then
+        if previousAlive and previousPart and isEligiblePosition(previousPart.Position) then
             local previousPosition = previousPart.Position
             if horizontalDistance(previousPosition, playerPosition) <= 75 then
                 return previousTarget, previousPosition
@@ -2848,7 +2870,7 @@ local function setupFarming()
         for _, model in ipairs(hordeFolder:GetChildren()) do
             if model:IsA("Model") then
                 local alive, primary = isChickenAlive(model, hordeFolder)
-                if alive and primary and isPositionInSelectedArea(primary.Position) then
+                if alive and primary and isEligiblePosition(primary.Position) then
                     local position = primary.Position
                     local distance = horizontalDistance(position, playerPosition)
                     if distance < nearestDistance and distance <= 2000 then
@@ -2958,7 +2980,7 @@ local function setupFarming()
 
         destination = Vector3.new(destination.X, floorY, destination.Z)
         local safePadding = Vector3.new(root.Size.X * 0.5 + 0.65, root.Size.Y * 0.25, root.Size.Z * 0.5 + 0.65)
-        if not isPositionInSelectedArea(destination, safePadding) then
+        if not State.towerMode and not isPositionInSelectedArea(destination, safePadding) then
             return nil
         end
 
@@ -3073,7 +3095,7 @@ local function setupFarming()
             return
         end
 
-        if State.traveling or not State.areaReady then
+        if State.traveling or (not State.areaReady and not State.towerMode) then
             return
         end
 
@@ -3089,7 +3111,7 @@ local function setupFarming()
             return
         end
 
-        local target, targetPosition = getNearestChicken(root.Position)
+        local target, targetPosition = getNearestChicken(root.Position, State.towerMode)
         if not target or not targetPosition then
             cancelChickenTween()
             State.lastChickenTarget = nil
@@ -3115,8 +3137,208 @@ local function setupFarming()
         startChickenTween(root, humanoid, target, targetPosition)
     end
 
+    local function getCurrentTowerInfo()
+        local attributes = TowerConfig and TowerConfig.Attributes or {}
+        local levelAttribute = attributes.Level or "TowerLevel"
+        local floorAttribute = attributes.Floor or "TowerFloor"
+        local level = tonumber(LocalPlayer:GetAttribute(levelAttribute))
+        local floor = tonumber(LocalPlayer:GetAttribute(floorAttribute))
+        local tower = TowerConfig and TowerConfig.Towers and level and TowerConfig.Towers[level]
+
+        if not level or not floor or floor < 1 or not tower then
+            return nil
+        end
+
+        return level, math.floor(floor), tower
+    end
+
+    local function requestNativeAutoAttack(enabled, timeout)
+        local desired = enabled == true
+        if (LocalPlayer:GetAttribute("AutoAttack") == true) == desired then
+            return true
+        end
+
+        local signal = ClientSignals and ClientSignals.AutoAttackChanged
+        if not signal or type(signal.Fire) ~= "function" then
+            return false, "The game's AutoAttackChanged signal is unavailable."
+        end
+
+        local fired, fireError = pcall(function()
+            signal:Fire(desired)
+        end)
+        if not fired then
+            return false, tostring(fireError)
+        end
+
+        local deadline = os.clock() + (timeout or 2)
+        repeat
+            if (LocalPlayer:GetAttribute("AutoAttack") == true) == desired then
+                return true
+            end
+            task.wait(0.1)
+        until os.clock() >= deadline
+
+        return (LocalPlayer:GetAttribute("AutoAttack") == true) == desired,
+            "The game did not confirm the Auto Attack setting change."
+    end
+
+    local function findTowerAutoClimbButton(timeout)
+        local deadline = os.clock() + (timeout or 4)
+        repeat
+            local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                or LocalPlayer:FindFirstChild("PlayerGui")
+            local towerGui = playerGui and playerGui:FindFirstChild("TowerFloor", true)
+            local button = towerGui and towerGui:FindFirstChild("AutoClimb")
+            if button and button:IsA("GuiButton") then
+                return button
+            end
+            task.wait(0.15)
+        until os.clock() >= deadline
+        return nil
+    end
+
+    local function setNativeTowerAutoClimb(enabled)
+        local desired = enabled == true
+        local current = readValue(getPlayerData(), "TowerAutoClimb", false) == true
+        if current == desired then
+            return true
+        end
+
+        local button = findTowerAutoClimbButton(4)
+        if not button then
+            return false, "The game's Tower Floor Auto Climb control is not available."
+        end
+
+        local activated, activateError = pcall(function()
+            button:Activate()
+        end)
+        if not activated then
+            return false, tostring(activateError)
+        end
+
+        local deadline = os.clock() + 3
+        repeat
+            if (readValue(getPlayerData(), "TowerAutoClimb", false) == true) == desired then
+                return true
+            end
+            task.wait(0.15)
+        until os.clock() >= deadline
+
+        return (readValue(getPlayerData(), "TowerAutoClimb", false) == true) == desired,
+            "The game did not confirm the Auto Climb setting change."
+    end
+
+    local function releaseTowerSettings()
+        if State.towerAutoClimbChanged then
+            local ok, err = setNativeTowerAutoClimb(State.towerAutoClimbWasEnabled)
+            if not ok then
+                warn("[Farming] Could not restore Tower Auto Climb:", err)
+            end
+        end
+
+        if State.towerAutoAttackWasEnabled then
+            local ok, err = requestNativeAutoAttack(true, 2)
+            if not ok then
+                warn("[Farming] Could not restore the previous Auto Attack setting:", err)
+            end
+        end
+
+        State.towerAutoClimbChanged = false
+        State.towerAutoClimbWasEnabled = false
+        State.towerAutoAttackWasEnabled = false
+        State.towerLevel = nil
+        State.towerFloor = nil
+        State.towerMissingSince = 0
+    end
+
+    local function beginTowerFarm(level, floor, tower)
+        if State.towerMode then
+            State.towerLevel = level
+            State.towerFloor = floor
+            return true
+        end
+
+        if not TowerConfig or type(TowerConfig.Towers) ~= "table" or not TowerConfig.Towers[level] then
+            State.lastAutoFarmError = "Tower configuration is unavailable or this tower is not recognized."
+            notify("Tower Farm unavailable", State.lastAutoFarmError, 5)
+            return false
+        end
+
+        if not SlashSignal then
+            State.lastAutoFarmError = "The game's slash input signal is unavailable."
+            notify("Tower Farm unavailable", State.lastAutoFarmError, 5)
+            return false
+        end
+
+        State.towerAutoAttackWasEnabled = LocalPlayer:GetAttribute("AutoAttack") == true
+        if State.towerAutoAttackWasEnabled then
+            local disabled, disableError = requestNativeAutoAttack(false, 2)
+            if not disabled then
+                State.towerAutoAttackWasEnabled = false
+                State.lastAutoFarmError = "Turn off the game's Auto Attack before farming towers. " .. tostring(disableError)
+                notify("Tower Farm blocked", State.lastAutoFarmError, 6)
+                return false
+            end
+        end
+
+        State.towerAutoClimbWasEnabled = readValue(getPlayerData(), "TowerAutoClimb", false) == true
+        State.towerAutoClimbChanged = not State.towerAutoClimbWasEnabled
+        if State.towerAutoClimbChanged then
+            local climbEnabled, climbError = setNativeTowerAutoClimb(true)
+            if not climbEnabled then
+                if State.towerAutoAttackWasEnabled then
+                    requestNativeAutoAttack(true, 2)
+                end
+                State.towerAutoAttackWasEnabled = false
+                State.towerAutoClimbChanged = false
+                State.lastAutoFarmError = tostring(climbError)
+                notify("Tower Auto Climb unavailable", State.lastAutoFarmError, 6)
+                return false
+            end
+        end
+
+        local swingEnabled = setAutoSwing(true)
+        if not swingEnabled then
+            releaseTowerSettings()
+            State.lastAutoFarmError = "Auto Swing could not be enabled. Check the game's slash signal."
+            notify("Tower Farm unavailable", State.lastAutoFarmError, 5)
+            return false
+        end
+
+        State.towerMode = true
+        State.towerLevel = level
+        State.towerFloor = floor
+        State.towerMissingSince = 0
+        State.autoFarm = true
+        State.farmStartedAt = os.clock()
+        State.nextSessionCheck = State.farmStartedAt + 1
+        State.nextTowerCheck = State.farmStartedAt + 0.5
+        State.nextChickenCheck = State.farmStartedAt + 0.5
+        State.areaReady = false
+        State.traveling = false
+        State.returnToSelectedArea = false
+        State.activeAreaParts = nil
+        State.breakingWall = false
+        State.breakingBoss = false
+        State.lastChickenTarget = nil
+        cancelChickenTween()
+        notify(
+            "Tower Farm enabled",
+            string.format("Farming %s, floor %d. Native Auto Climb is enabled.", tostring(tower.Name or ("Tower " .. level)), floor),
+            5
+        )
+        return true
+    end
+
     local function setAutoFarm(enabled)
         local desired = enabled == true
+        if desired then
+            local level, floor, tower = getCurrentTowerInfo()
+            if level then
+                State.lastAutoFarmError = nil
+                return beginTowerFarm(level, floor, tower)
+            end
+        end
         if State.autoFarm == desired then
             if not desired then
                 cancelChickenTween()
@@ -3138,6 +3360,8 @@ local function setupFarming()
             local _, _, areaLabel = resolveSelectedArea()
             notify("Auto Farm enabled", "Target: " .. tostring(areaLabel or State.selectedArea) .. ".", 4)
         else
+            local wasTowerMode = State.towerMode
+            State.towerMode = false
             State.autoFarm = false
             State.farmStartedAt = 0
             State.breakingWall = false
@@ -3148,6 +3372,9 @@ local function setupFarming()
             State.lastChickenTarget = nil
             cancelChickenTween()
             setAutoSwing(false)
+            if wasTowerMode then
+                releaseTowerSettings()
+            end
             notify("Auto Farm disabled", "Farming and chicken targeting stopped.")
         end
 
@@ -3321,7 +3548,7 @@ local function setupFarming()
     })
     AutoFarmToggle = uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Farm",
-        description = "Farm active chickens in the selected unlocked area and retarget when a chicken is defeated.",
+        description = "Farm active chickens in the selected unlocked area. When already inside a tower floor, uses tower-aware targeting and the game's native Auto Climb.",
         value = false,
         callback = function(value)
             local ok, result = runGameTask(function()
@@ -3384,6 +3611,49 @@ local function setupFarming()
     Env.FightChickensFarmConnection = RunService.Heartbeat:Connect(function()
         local now = os.clock()
 
+        if State.autoFarm and now >= State.nextTowerCheck then
+            State.nextTowerCheck = now + 0.5
+            if State.towerMode and LocalPlayer:GetAttribute("AutoAttack") == true
+                and now >= State.towerAutoAttackRetryAt then
+                State.towerAutoAttackRetryAt = now + 2.5
+                task.spawn(function()
+                    local off, err = requestNativeAutoAttack(false, 1.5)
+                    if not off then
+                        warn("[Farming] Auto Attack must remain off for tower stair progression:", err)
+                    end
+                end)
+            end
+            local towerLevel, towerFloor, tower = getCurrentTowerInfo()
+            if towerLevel then
+                State.towerMissingSince = 0
+                if not State.towerMode then
+                    local callOk, started, startError = pcall(beginTowerFarm, towerLevel, towerFloor, tower)
+                    if not callOk then
+                        warn("[Farming] Automatic tower-mode switch failed:", started)
+                        State.nextTowerCheck = now + 3
+                    elseif started == false then
+                        State.lastAutoFarmError = tostring(startError or State.lastAutoFarmError or "Tower mode could not be enabled.")
+                        State.nextTowerCheck = now + 3
+                        -- Do not leave the ordinary zone-farm loop marked as running
+                        -- when the tower-specific setup could not be completed.
+                        if State.autoFarm then
+                            setAutoFarm(false)
+                        end
+                    end
+                else
+                    State.towerLevel = towerLevel
+                    State.towerFloor = towerFloor
+                end
+            elseif State.towerMode then
+                if State.towerMissingSince == 0 then
+                    State.towerMissingSince = now
+                elseif now - State.towerMissingSince >= 8 then
+                    notify("Tower Farm stopped", "Tower floor data is no longer active. Auto Farm has been stopped.", 4)
+                    setAutoFarm(false)
+                end
+            end
+        end
+
         local worldBossAttack = Env.FightChickensWorldBossAttack == true
             and LocalPlayer:GetAttribute("BossFight") ~= nil
         if (State.autoSwing or worldBossAttack) and SlashSignal and now >= State.nextSwing then
@@ -3404,7 +3674,8 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.autoBreakWalls and State.areaReady and not State.traveling then
+        if State.autoFarm and not State.towerMode and LocalPlayer:GetAttribute("BossFight") == nil
+            and State.autoBreakWalls and State.areaReady and not State.traveling then
             local wallOk, wallError = pcall(updateWallProgression, now)
             if not wallOk then
                 warn("[Fight Chickens] Wall progression update failed:", wallError)
@@ -3412,7 +3683,8 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss then
+        if State.autoFarm and not State.towerMode and LocalPlayer:GetAttribute("BossFight") == nil
+            and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss then
             local boundaryOk, boundaryError = pcall(keepPlayerInsideSelectedArea, now)
             if not boundaryOk then
                 warn("[Fight Chickens] Area boundary check failed:", boundaryError)
@@ -3420,7 +3692,8 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss
+        if State.autoFarm and not State.towerMode and LocalPlayer:GetAttribute("BossFight") == nil
+            and State.areaReady and not State.traveling and not State.breakingWall and not State.breakingBoss
             and now >= State.nextAreaReturn then
             local refreshOk, refreshError = pcall(forcePeriodicAreaReturn, now)
             if not refreshOk then
@@ -3429,8 +3702,13 @@ local function setupFarming()
             end
         end
 
-        if State.autoFarm and State.tweenToChickens and State.areaReady
-            and not State.traveling and not State.breakingWall and not State.breakingBoss and now >= State.nextChickenCheck then
+        local shouldMoveToChicken = State.autoFarm
+            and State.tweenToChickens
+            and (State.towerMode or (State.areaReady and not State.traveling
+                and not State.breakingWall and not State.breakingBoss))
+            and LocalPlayer:GetAttribute("BossFight") == nil
+            and now >= State.nextChickenCheck
+        if shouldMoveToChicken then
             local movementOk, movementError = pcall(updateChickenTween, now)
             if not movementOk then
                 cancelChickenTween()
@@ -3474,8 +3752,10 @@ local function setupFarming()
     end)
 
     Env.FightChickensFarmCleanup = function()
+        local wasTowerMode = State.towerMode
         State.autoFarm = false
         State.autoSwing = false
+        State.towerMode = false
         State.autoBreakWalls = false
         State.breakingWall = false
         State.wallTarget = nil
@@ -3489,6 +3769,9 @@ local function setupFarming()
         State.travelToken = State.travelToken + 1
         State.farmStartedAt = 0
         cancelChickenTween()
+        if wasTowerMode then
+            pcall(releaseTowerSettings)
+        end
 
         if Env.FightChickensFarmConnection then
             pcall(function()
@@ -3539,7 +3822,10 @@ local function setupAutoWorldBoss()
         NextJoinAt = 0,
         SettingsNetworker = nil,
         TeleportWasDisabled = false,
-        TeleportToggleRequested = false
+        TeleportToggleRequested = false,
+        TeleportToggleAt = 0,
+        AutoAttackWasEnabled = false,
+        NextAutoAttackRetryAt = 0
     }
 
     local function safeRequire(module)
@@ -3554,6 +3840,8 @@ local function setupAutoWorldBoss()
 
     local Modules = ReplicatedStorage:FindFirstChild("Modules")
     local Packages = ReplicatedStorage:FindFirstChild("Packages")
+    local SignalsFolder = Modules and Modules:FindFirstChild("Signals")
+    local ClientSignalsModule = safeRequire(SignalsFolder and SignalsFolder:FindFirstChild("ClientSignals"))
     local PlayerFolder = Modules and Modules:FindFirstChild("Player")
     local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
     local PlayerData = PlayerDataModule and PlayerDataModule.client
@@ -3591,6 +3879,50 @@ local function setupAutoWorldBoss()
         return value
     end
 
+    local function requestWorldBossAutoAttackOff()
+        if LocalPlayer:GetAttribute("AutoAttack") ~= true then
+            return true
+        end
+        if os.clock() < State.NextAutoAttackRetryAt then
+            return false
+        end
+
+        State.NextAutoAttackRetryAt = os.clock() + 1.5
+        local signal = ClientSignalsModule and ClientSignalsModule.AutoAttackChanged
+        if not signal or type(signal.Fire) ~= "function" then
+            warn("[Auto World Boss] Cannot disable built-in Auto Attack: native signal is unavailable.")
+            return false
+        end
+
+        local ok, err = pcall(function()
+            signal:Fire(false)
+        end)
+        if not ok then
+            warn("[Auto World Boss] Native Auto Attack disable request failed:", err)
+            return false
+        end
+
+        return LocalPlayer:GetAttribute("AutoAttack") ~= true
+    end
+
+    local function restoreWorldBossAutoAttack()
+        if State.AutoAttackWasEnabled and LocalPlayer:GetAttribute("AutoAttack") ~= true then
+            local signal = ClientSignalsModule and ClientSignalsModule.AutoAttackChanged
+            if signal and type(signal.Fire) == "function" then
+                local ok, err = pcall(function()
+                    signal:Fire(true)
+                end)
+                if not ok then
+                    warn("[Auto World Boss] Could not restore the previous Auto Attack setting:", err)
+                end
+            else
+                warn("[Auto World Boss] Could not restore Auto Attack because its native signal is unavailable.")
+            end
+        end
+        State.AutoAttackWasEnabled = false
+        State.NextAutoAttackRetryAt = 0
+    end
+
     local function getWorldBossTeleportSetting()
         local settings = readValue(PlayerData, "Settings", nil)
         return readValue(settings, "WorldBossTeleport", nil)
@@ -3598,6 +3930,9 @@ local function setupAutoWorldBoss()
 
     local function enableWorldBossTeleport()
         local current = getWorldBossTeleportSetting()
+        if current == false and State.TeleportToggleRequested and os.clock() >= State.TeleportToggleAt then
+            State.TeleportToggleRequested = false
+        end
         if current == false and not State.TeleportToggleRequested then
             if not State.SettingsNetworker or type(State.SettingsNetworker.fire) ~= "function" then
                 return false
@@ -3608,6 +3943,7 @@ local function setupAutoWorldBoss()
             if ok then
                 State.TeleportWasDisabled = true
                 State.TeleportToggleRequested = true
+                State.TeleportToggleAt = os.clock() + 2.5
             end
             return ok
         end
@@ -3643,6 +3979,12 @@ local function setupAutoWorldBoss()
     local function attemptJoin()
         if not State.Alive or not State.Enabled or os.clock() < State.NextJoinAt then
             return
+        end
+        if LocalPlayer:GetAttribute("AutoAttack") == true then
+            requestWorldBossAutoAttackOff()
+            if LocalPlayer:GetAttribute("AutoAttack") == true then
+                return
+            end
         end
         if LocalPlayer:GetAttribute("BossFight") ~= nil then
             return
@@ -3688,6 +4030,8 @@ local function setupAutoWorldBoss()
         end
         State.TeleportWasDisabled = false
         State.TeleportToggleRequested = false
+        State.TeleportToggleAt = 0
+        restoreWorldBossAutoAttack()
     end
 
     local function start()
@@ -3697,6 +4041,8 @@ local function setupAutoWorldBoss()
         State.Enabled = true
         State.Token = State.Token + 1
         local token = State.Token
+        State.AutoAttackWasEnabled = LocalPlayer:GetAttribute("AutoAttack") == true
+        State.NextAutoAttackRetryAt = 0
         Env.FightChickensWorldBossAttack = true
         enableWorldBossTeleport()
 
@@ -3714,7 +4060,7 @@ local function setupAutoWorldBoss()
     })
     uiCreate(tab, "CreateToggle", {
         name = "Auto World Boss",
-        description = "Automatically joins the live World Boss event, enables native auto-teleport, and attacks during the fight.",
+        description = "Joins the live World Boss event and attacks during the fight. Temporarily turns off the game's conflicting Auto Attack setting and restores its previous state when stopped.",
         value = false,
         callback = function(value)
             if value == true then
