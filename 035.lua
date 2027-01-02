@@ -1771,7 +1771,8 @@ local function setupFarming()
         bossTweenHumanoid = nil,
         bossTweenPreviousAutoRotate = nil,
         bossTweenTargetToken = nil,
-        bossTweenRetryAt = 0
+        bossTweenRetryAt = 0,
+        bossStartWaitNoticeAt = 0
     }
 
     local cancelChickenTween
@@ -2150,7 +2151,11 @@ local function setupFarming()
 
         if not BossNetworker or type(BossNetworker.fire) ~= "function" then
             plan.startRetryAt = now + 3
-            warn("[Farming] Native Boss Networker is unavailable; StartLobby was not sent.")
+            if now >= (plan.networkerNoticeAt or 0) then
+                plan.networkerNoticeAt = now + 8
+                notify("Boss Start unavailable", "The native Boss Networker is not ready. StartLobby was not sent.", 6)
+                warn("[Farming] Native Boss Networker is unavailable; StartLobby was not sent.")
+            end
             return false
         end
 
@@ -2181,6 +2186,14 @@ local function setupFarming()
 
         if not inside then
             plan.startRetryAt = now + 1
+            if now >= (plan.insideNoticeAt or 0) then
+                plan.insideNoticeAt = now + 5
+                notify(
+                    "Waiting for native boss-circle confirmation",
+                    "The game's InChallengeCircle check has not confirmed this character inside an eligible boss circle yet. StartLobby was not sent.",
+                    5
+                )
+            end
             return false
         end
 
@@ -2409,6 +2422,7 @@ local function setupFarming()
         State.bossFightPhaseSince = 0
         State.bossMovedFightToken = nil
         State.bossTweenRetryAt = 0
+        State.bossStartWaitNoticeAt = 0
     end
 
     local function updateBossProgression(now)
@@ -2462,7 +2476,7 @@ local function setupFarming()
                 activateZoneBossStart(plan, now)
             elseif now >= (plan.leaderNoticeAt or 0) then
                 plan.leaderNoticeAt = now + 8
-                notify("Waiting for boss leader", "The boss lobby is active, but this player is not its leader.", 4)
+                notifyWindow("Auto Boss waiting", "The boss lobby countdown is active, but this player is not the lobby leader. Only the leader can start it.", 6)
             end
             return
         elseif bossPhase and bossPhase ~= "Idle" then
@@ -2612,6 +2626,92 @@ local function setupFarming()
         end
     end
 
+    local function adoptNativeBossChallenge(now)
+        if State.breakingBoss or State.breakingWall or LocalPlayer:GetAttribute("BossFight") ~= nil
+            or type(BossClientState) ~= "table"
+            or type(BossUtil) ~= "table"
+            or type(BossUtil.InChallengeCircle) ~= "function" then
+            return false
+        end
+
+        -- Follow the working standalone v6 test: the game's own helper is the
+        -- authority for whether this character is inside an eligible challenge circle.
+        local data = getPlayerData()
+        if not data then
+            if now >= State.bossStartWaitNoticeAt then
+                State.bossStartWaitNoticeAt = now + 8
+                notifyWindow("Auto Boss waiting", "PlayerData is not ready yet, so the native challenge-circle check cannot run.", 5)
+            end
+            return false
+        end
+        local insideOk, inside = pcall(BossUtil.InChallengeCircle, LocalPlayer, data)
+        if not insideOk or inside ~= true then
+            if BossClientState.phase == "Countdown" and BossClientState.leader == true
+                and now >= State.bossStartWaitNoticeAt then
+                State.bossStartWaitNoticeAt = now + 8
+                notifyWindow("Auto Boss waiting", "Countdown is active, but the game's InChallengeCircle check has not confirmed this player inside the eligible circle. No StartLobby request was sent.", 6)
+            end
+            return false
+        end
+
+        local _, root = getCharacterRoot()
+        local detectedZoneId, detectedCircle
+        if root and type(BossUtil.Circle) == "function" and type(BossUtil.InCircle) == "function" then
+            for _, candidateZoneId in ipairs(zoneIds) do
+                local circleOk, circle = pcall(BossUtil.Circle, candidateZoneId)
+                if circleOk and circle and circle:IsA("BasePart") and circle:IsDescendantOf(Workspace) then
+                    local positionOk, inCircle = pcall(BossUtil.InCircle, circle, root.Position, 0)
+                    if positionOk and inCircle == true then
+                        detectedZoneId = tonumber(circle:GetAttribute("Level")) or candidateZoneId
+                        detectedCircle = circle
+                        break
+                    end
+                end
+            end
+        end
+
+        detectedZoneId = detectedZoneId or getUnlockedZone()
+        if not detectedZoneId then
+            return false
+        end
+
+        if not detectedCircle and type(BossUtil.Circle) == "function" then
+            local circleOk, circle = pcall(BossUtil.Circle, detectedZoneId)
+            if circleOk and circle and circle:IsA("BasePart") then
+                detectedCircle = circle
+            end
+        end
+
+        local bossName = getZoneLabel(detectedZoneId)
+        if type(BossUtil.BossOf) == "function" then
+            local nameOk, name = pcall(BossUtil.BossOf, detectedZoneId)
+            if nameOk and name ~= nil then
+                bossName = tostring(name)
+            end
+        end
+
+        cancelChickenTween()
+        cancelBossTween()
+        State.breakingBoss = true
+        State.bossTarget = {
+            zoneId = detectedZoneId,
+            circle = detectedCircle,
+            bossName = bossName,
+            startToken = nil,
+            startRetryAt = 0,
+            leaderNoticeAt = 0
+        }
+        State.bossCompletedAt = 0
+        State.nextBossPositionCheck = now + 1
+        State.bossFightPhaseToken = nil
+        State.bossFightPhaseSince = 0
+        State.bossMovedFightToken = nil
+        State.bossTweenRetryAt = 0
+        State.lastChickenTarget = nil
+        notify("Native boss circle detected", "Using the game's confirmed challenge state for " .. bossName .. ".", 4)
+        return true
+    end
+
     local function updateWallProgression(now)
         if not State.autoFarm or not State.autoBreakWalls or State.traveling or not State.areaReady then
             return
@@ -2624,6 +2724,14 @@ local function setupFarming()
 
         if State.breakingWall then
             updateWallBreak(now)
+            return
+        end
+
+        -- A player may already be standing in the boss circle before the
+        -- wall planner creates a boss plan. Adopt the native challenge state
+        -- first, so an unrelated pending gate plan cannot suppress Auto Start.
+        if adoptNativeBossChallenge(now) then
+            updateBossProgression(now)
             return
         end
 
