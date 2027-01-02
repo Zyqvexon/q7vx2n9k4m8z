@@ -105,9 +105,9 @@ local State = {
     SyncingRollToggle = false
 }
 
-local BoardLevelsParagraph
+local BoardLevelsConsole
+local StatsConsole
 local FloorDropdown
-local StatsParagraphs = {}
 local AutoRollToggle
 local getBoardLevelsText
 local buildStatisticsText
@@ -217,35 +217,34 @@ local StatTitles = {
     Reliability = "Rewards & Reliability"
 }
 
-local function setStatisticsDescription(key, description)
-    local paragraph = StatsParagraphs[key]
-    if paragraph then
-        local updated = pcall(function()
-            paragraph:Set(description)
-        end)
-        if updated then
-            return true
+local StatOrder = {"Session", "Roller", "Purchases", "Progress", "Reliability"}
+
+local function formatStatistics(statistics)
+    local sections = {}
+
+    for _, key in ipairs(StatOrder) do
+        local description = statistics[key]
+        if type(description) ~= "string" or description == "" then
+            description = "No statistics available yet."
         end
 
-        pcall(function()
-            paragraph:Destroy()
-        end)
+        table.insert(sections, (StatTitles[key] or key) .. "\n" .. description)
     end
 
-    local created
-    local success = pcall(function()
-        created = StatsTab:CreateText({
-            name = StatTitles[key] or key,
-            text = description
-        })
+    return table.concat(sections, "\n\n------------------------------\n\n")
+end
+
+local function safeCreateConsole(tab, properties, label)
+    local success, console = pcall(function()
+        return tab:CreateConsole(properties)
     end)
 
-    if success and created then
-        StatsParagraphs[key] = created
-        return true
+    if success and console then
+        return console
     end
 
-    return false
+    warn("[Ovei Dungeons] Could not create " .. tostring(label) .. " console: " .. tostring(console))
+    return nil
 end
 
 local function refreshStatistics()
@@ -255,32 +254,29 @@ local function refreshStatistics()
 
     local success, statistics = pcall(buildStatisticsText)
     if not success or type(statistics) ~= "table" then
-        local message = "Statistics calculation error: " .. tostring(statistics)
-        for key in pairs(StatTitles) do
-            setStatisticsDescription(key, message)
+        if StatsConsole then
+            pcall(function()
+                StatsConsole:Set("Statistics calculation error: " .. tostring(statistics))
+            end)
         end
         return false
     end
 
-    local allUpdated = true
-    for key in pairs(StatTitles) do
-        local description = statistics[key]
-        if type(description) ~= "string" or description == "" then
-            description = "No statistics available yet."
-        end
-
-        if not setStatisticsDescription(key, description) then
-            allUpdated = false
-        end
+    if not StatsConsole then
+        return false
     end
 
-    return allUpdated
+    local updated = pcall(function()
+        StatsConsole:Set(formatStatistics(statistics))
+    end)
+
+    return updated
 end
 
 local function refreshUi()
-    if BoardLevelsParagraph and getBoardLevelsText then
+    if BoardLevelsConsole and getBoardLevelsText then
         pcall(function()
-            BoardLevelsParagraph:Set(getBoardLevelsText())
+            BoardLevelsConsole:Set(getBoardLevelsText())
         end)
     end
 
@@ -2496,11 +2492,15 @@ if not initialStatsSuccess or type(initialStatistics) ~= "table" then
     initialStatistics = {}
 end
 
-StatsParagraphs.Session = StatsTab:CreateText({name = "Session & Resources", text = initialStatistics.Session or "Statistics are initializing."})
-StatsParagraphs.Roller = StatsTab:CreateText({name = "Roll Statistics", text = initialStatistics.Roller or "Statistics are initializing."})
-StatsParagraphs.Purchases = StatsTab:CreateText({name = "Auto Buy Statistics", text = initialStatistics.Purchases or "Statistics are initializing."})
-StatsParagraphs.Progress = StatsTab:CreateText({name = "Collection & Upgrades", text = initialStatistics.Progress or "Statistics are initializing."})
-StatsParagraphs.Reliability = StatsTab:CreateText({name = "Rewards & Reliability", text = initialStatistics.Reliability or "Statistics are initializing."})
+-- Use Gen2 Console controls for live text panels. Some executor builds fail
+-- inside CreateText with a Plugin-capability error; protect these display-only
+-- elements so that such a failure cannot stop the rest of the controls loading.
+StatsConsole = safeCreateConsole(StatsTab, {
+    name = "Live Statistics",
+    text = formatStatistics(initialStatistics),
+    height = 340,
+    maxLines = 120
+}, "statistics")
 
 StatsTab:CreateButton({
     name = "Refresh Statistics",
@@ -2614,10 +2614,12 @@ BuyTab:CreateDropdown({
 
 UpgradeTab:CreateSection({name = "Roller Upgrades"})
 
-BoardLevelsParagraph = UpgradeTab:CreateText({
+BoardLevelsConsole = safeCreateConsole(UpgradeTab, {
     name = "Current Upgrade Levels",
-    text = "Loading..."
-})
+    text = "Loading...",
+    height = 150,
+    maxLines = 60
+}, "upgrade levels")
 
 FloorDropdown = UpgradeTab:CreateDropdown({
     name = "Select Floor",
