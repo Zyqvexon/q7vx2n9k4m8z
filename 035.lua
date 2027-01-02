@@ -182,7 +182,6 @@ local function cleanupMain(destroyWindow)
         "FightChickensEquipmentCleanup",
         "FightChickensAutoQuestCleanup",
         "FightChickensAutoRebirthCleanup",
-        "FightChickensWorldBossCleanup",
         "FightChickensFarmCleanup",
         "FightChickensRewardsCleanup"
     }) do
@@ -259,7 +258,6 @@ for _, key in ipairs({
     "FightChickensEquipmentCleanup",
     "FightChickensAutoQuestCleanup",
     "FightChickensAutoRebirthCleanup",
-    "FightChickensWorldBossCleanup",
     "FightChickensFarmCleanup",
     "FightChickensRewardsCleanup"
 }) do
@@ -303,14 +301,10 @@ end)
 
 local MainTabs = {}
 local TabDefinitions = {
-    {Key = "Equipment", Name = "Equipment", Description = "Manage melee, traits, and potions."},
-    {Key = "Quest", Name = "Auto Quest", Description = "Claim completed quest rewards automatically."},
-    {Key = "Upgrade", Name = "Upgrades", Description = "Auto Upgrade Skill Tree coming soon."},
-    {Key = "Rebirth", Name = "Rebirth", Description = "Reset progress when enough Coins are available for rebirth."},
-    {Key = "Bosses", Name = "Bosses", Description = "Automatically join world boss events and fight."},
-    {Key = "Farming", Name = "Farming", Description = "Automate chicken farming and combat."},
-    {Key = "Rewards", Name = "Rewards", Description = "Spin wheels and collect available rewards."},
-    {Key = "Teleport", Name = "Teleport", Description = "Travel to unlocked worlds."}
+    {Key = "Farming", Name = "Farming", Description = "Chicken farming, movement, combat, wall progression, and zone boss automation."},
+    {Key = "Progression", Name = "Progression", Description = "Equipment, quests, upgrades, and rebirth."},
+    {Key = "Rewards", Name = "Rewards", Description = "Wheel spins and claimable rewards."},
+    {Key = "Travel", Name = "Travel", Description = "Travel between unlocked areas."}
 }
 
 for _, definition in ipairs(TabDefinitions) do
@@ -321,6 +315,12 @@ for _, definition in ipairs(TabDefinitions) do
         DefaultSectionName = definition.Name
     }
 end
+
+MainTabs.Equipment = MainTabs.Progression
+MainTabs.Quest = MainTabs.Progression
+MainTabs.Upgrade = MainTabs.Progression
+MainTabs.Rebirth = MainTabs.Progression
+MainTabs.Teleport = MainTabs.Travel
 
 local function runFeatureSetup(name, callback)
     local ok, err = pcall(callback)
@@ -835,6 +835,9 @@ local function setupEquipment()
 
     buildPotionOptions()
 
+    uiCreate(tab, "CreateSection", {
+        name = "Equipment & Potions"
+    })
     uiCreate(tab, "CreateToggle", {
             name = "Auto Equip Best Traits",
             description = "Automatically equip your strongest owned traits and restore them after a manual unequip.",
@@ -1267,6 +1270,9 @@ local function setupQuest()
         end)
     end
 
+    uiCreate(tab, "CreateSection", {
+        name = "Quest Automation"
+    })
     uiCreate(tab, "CreateSlider", {
         name = "Quest Check Interval",
         description = "Delay between checks when no completed rewards are available.",
@@ -1319,7 +1325,7 @@ local function setupUpgradeAnnouncement()
     end
 
     uiCreate(tab, "CreateSection", {
-        name = "Coming Soon"
+        name = "Skill Upgrades"
     })
     uiCreate(tab, "CreateText", {
         name = "Auto Upgrade Skill Tree",
@@ -1670,8 +1676,6 @@ local function setupFarming()
             return
         end
 
-        -- Mirror the native BossClient.StartButton action exactly:
-        -- if phase == Countdown and leader and token unused, fire StartLobby.
         local ok, err = pcall(function()
             bossNetworker:fire("StartLobby")
         end)
@@ -1745,7 +1749,6 @@ local function setupFarming()
 
     local TeleportNetworker = TeleportContext.networker or createNetworker("Teleport", TeleportContext)
     local RollNetworker = createNetworker("Roll")
-
 
     local function readPlayerDataNumber(data, key)
         if not data then
@@ -3632,7 +3635,7 @@ local function setupFarming()
     end
 
     uiCreate(FarmingTab, "CreateSection", {
-        name = "Main",
+        name = "Farm Area & Movement",
     })
     uiCreate(FarmingTab, "CreateDropdown", {
         name = "Farming Area",
@@ -3712,7 +3715,7 @@ local function setupFarming()
         end
     })
     uiCreate(FarmingTab, "CreateSection", {
-        name = "Wall Progression",
+        name = "Walls & Zone Bosses",
     })
     local AutoBreakWallsToggle
     AutoBreakWallsToggle = uiCreate(FarmingTab, "CreateToggle", {
@@ -3765,7 +3768,7 @@ local function setupFarming()
         end
     })
     uiCreate(FarmingTab, "CreateSection", {
-        name = "Farming",
+        name = "Combat & Session",
     })
     uiCreate(FarmingTab, "CreateToggle", {
         name = "Auto Swing",
@@ -3861,9 +3864,7 @@ local function setupFarming()
     Env.FightChickensFarmConnection = RunService.Heartbeat:Connect(function()
         local now = os.clock()
 
-        local worldBossAttack = Env.FightChickensWorldBossAttack == true
-            and LocalPlayer:GetAttribute("BossFight") ~= nil
-        if (State.autoSwing or worldBossAttack) and SlashSignal and now >= State.nextSwing then
+        if State.autoSwing and SlashSignal and now >= State.nextSwing then
             State.nextSwing = now + 0.05
             local _, root = getCharacterRoot()
             if root then
@@ -3872,9 +3873,6 @@ local function setupFarming()
                 end)
                 if not ok then
                     State.autoSwing = false
-                    if worldBossAttack then
-                        Env.FightChickensWorldBossAttack = false
-                    end
                     warn("[Fight Chickens] Manual Auto Swing stopped:", err)
                     notify("Auto Swing stopped", tostring(err))
                 end
@@ -3999,219 +3997,6 @@ local function setupFarming()
         end
     end
 
-end
-
-local function setupAutoWorldBoss()
-    local tab = MainTabs.Bosses
-    if not tab then
-        return
-    end
-
-    local Players = game:GetService("Players")
-    local ReplicatedStorage = game:GetService("ReplicatedStorage")
-    local LocalPlayer = Players.LocalPlayer
-    local State = {
-        Alive = true,
-        Enabled = false,
-        Token = 0,
-        NextJoinAt = 0,
-        SettingsNetworker = nil,
-        TeleportWasDisabled = false,
-        TeleportToggleRequested = false
-    }
-
-    local function safeRequire(module)
-        if not module or not module:IsA("ModuleScript") then
-            return nil
-        end
-        local ok, result = runGameTask(function()
-            return require(module)
-        end)
-        return ok and result or nil
-    end
-
-    local Modules = ReplicatedStorage:FindFirstChild("Modules")
-    local Packages = ReplicatedStorage:FindFirstChild("Packages")
-    local PlayerFolder = Modules and Modules:FindFirstChild("Player")
-    local PlayerDataModule = safeRequire(PlayerFolder and PlayerFolder:FindFirstChild("PlayerData"))
-    local PlayerData = PlayerDataModule and PlayerDataModule.client
-    local Networker = safeRequire(Packages and Packages:FindFirstChild("Networker"))
-
-    if Networker and Networker.client and type(Networker.client.new) == "function" then
-        local ok, result = runGameTask(function()
-            return Networker.client.new("Settings", {})
-        end)
-        if ok then
-            State.SettingsNetworker = result
-        end
-    end
-
-    local function readValue(container, key, fallback)
-        if not container then
-            return fallback
-        end
-        local ok, value = pcall(function()
-            return container[key]
-        end)
-        if not ok or value == nil then
-            return fallback
-        end
-        if type(value) == "function" then
-            local readOk, result = pcall(value)
-            if readOk and result ~= nil then
-                return result
-            end
-            return fallback
-        end
-        if typeof(value) == "Instance" and value:IsA("ValueBase") then
-            return value.Value
-        end
-        return value
-    end
-
-    local function getWorldBossTeleportSetting()
-        local settings = readValue(PlayerData, "Settings", nil)
-        return readValue(settings, "WorldBossTeleport", nil)
-    end
-
-    local function enableWorldBossTeleport()
-        local current = getWorldBossTeleportSetting()
-        if current == false and not State.TeleportToggleRequested then
-            if not State.SettingsNetworker or type(State.SettingsNetworker.fire) ~= "function" then
-                return false
-            end
-            local ok = pcall(function()
-                State.SettingsNetworker:fire("Toggle", "WorldBossTeleport")
-            end)
-            if ok then
-                State.TeleportWasDisabled = true
-                State.TeleportToggleRequested = true
-            end
-            return ok
-        end
-        return true
-    end
-
-    local function getWorldBossButton()
-        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:FindFirstChild("PlayerGui")
-        local worldBossGui = playerGui and playerGui:FindFirstChild("WorldBossGui")
-        return worldBossGui and worldBossGui:FindFirstChild("Yes", true) or nil
-    end
-
-    local function isGuiVisible(guiObject)
-        if not guiObject or not guiObject:IsA("GuiObject") then
-            return false
-        end
-        if not guiObject.Visible then
-            return false
-        end
-        local parent = guiObject.Parent
-        while parent do
-            if parent:IsA("GuiObject") and not parent.Visible then
-                return false
-            end
-            if parent:IsA("ScreenGui") and not parent.Enabled then
-                return false
-            end
-            parent = parent.Parent
-        end
-        return true
-    end
-
-    local function attemptJoin()
-        if not State.Alive or not State.Enabled or os.clock() < State.NextJoinAt then
-            return
-        end
-        if LocalPlayer:GetAttribute("BossFight") ~= nil then
-            return
-        end
-
-        local yesButton = getWorldBossButton()
-        if not yesButton or not yesButton:IsA("GuiButton") or not isGuiVisible(yesButton) then
-            return
-        end
-
-        local label = yesButton:FindFirstChild("Label", true)
-        local textOk, textValue = pcall(function()
-            if label then
-                return label.Text
-            end
-            return yesButton.Text
-        end)
-        local buttonText = textOk and tostring(textValue or ""):upper() or ""
-        if buttonText ~= "YES" or not yesButton.Active or not yesButton.AutoButtonColor then
-            return
-        end
-
-        State.NextJoinAt = os.clock() + 3.5
-        local ok, err = pcall(function()
-            yesButton:Activate()
-        end)
-        if not ok then
-            warn("[Auto World Boss] Native join button failed:", err)
-            State.NextJoinAt = os.clock() + 5
-        end
-    end
-
-    local function stop()
-        State.Enabled = false
-        State.Token = State.Token + 1
-        Env.FightChickensWorldBossAttack = false
-
-        if State.TeleportWasDisabled and getWorldBossTeleportSetting() == true
-            and State.SettingsNetworker and type(State.SettingsNetworker.fire) == "function" then
-            pcall(function()
-                State.SettingsNetworker:fire("Toggle", "WorldBossTeleport")
-            end)
-        end
-        State.TeleportWasDisabled = false
-        State.TeleportToggleRequested = false
-    end
-
-    local function start()
-        if State.Enabled then
-            return
-        end
-        State.Enabled = true
-        State.Token = State.Token + 1
-        local token = State.Token
-        Env.FightChickensWorldBossAttack = true
-        enableWorldBossTeleport()
-
-        task.spawn(function()
-            while State.Alive and State.Enabled and State.Token == token do
-                enableWorldBossTeleport()
-                attemptJoin()
-                task.wait(0.4)
-            end
-        end)
-    end
-
-    uiCreate(tab, "CreateSection", {
-        name = "World Boss"
-    })
-    uiCreate(tab, "CreateToggle", {
-        name = "Auto World Boss",
-        description = "Automatically joins the live World Boss event, enables native auto-teleport, and attacks during the fight.",
-        value = false,
-        callback = function(value)
-            if value == true then
-                start()
-            else
-                stop()
-            end
-        end
-    })
-
-    local function cleanupAutoWorldBoss()
-        State.Alive = false
-        stop()
-        if Env.FightChickensWorldBossCleanup == cleanupAutoWorldBoss then
-            Env.FightChickensWorldBossCleanup = nil
-        end
-    end
-
-    Env.FightChickensWorldBossCleanup = cleanupAutoWorldBoss
 end
 
 local function setupRewards()
@@ -4841,7 +4626,7 @@ local function setupRewards()
     State.SelectedArea = AreaOptions[1]
 
     uiCreate(tab, "CreateSection", {
-        name = "Spins",
+        name = "Spins & Claimable Rewards",
     })
     uiCreate(tab, "CreateToggle", {
             name = "Auto Daily Wheel Spin",
@@ -4951,15 +4736,9 @@ runFeatureSetup("Auto Quest", setupQuest)
 runFeatureSetup("Upgrades Announcement", setupUpgradeAnnouncement)
 runFeatureSetup("Auto Rebirth", setupAutoRebirth)
 runFeatureSetup("Farming", setupFarming)
-runFeatureSetup("Auto World Boss", setupAutoWorldBoss)
 runFeatureSetup("Rewards and Teleport", setupRewards)
 
-local createdTabCount = 0
-for _, tab in pairs(MainTabs) do
-    if tab then
-        createdTabCount = createdTabCount + 1
-    end
-end
+local createdTabCount = #TabDefinitions
 
 if not MainClosed then
     local notificationOk, notificationError = pcall(function()
