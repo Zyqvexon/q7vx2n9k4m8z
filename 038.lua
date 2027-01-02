@@ -17,7 +17,6 @@ local QuestConfig = require(ReplicatedStorage:WaitForChild("QuestConfig"))
 local CardMetadata = require(ReplicatedStorage:WaitForChild("CardMetadata"))
 local EconomyConfig = require(ReplicatedStorage:WaitForChild("EconomyConfig"))
 local MoneyMath = require(ReplicatedStorage:WaitForChild("MoneyMath"))
-local NumberFormatter = require(ReplicatedStorage:WaitForChild("NumberFormatter"))
 
 local Rarities = CardMetadata.Rarities or {}
 local MaxFloors = tonumber(EconomyConfig.MaxFloorNumber) or 15
@@ -51,7 +50,6 @@ local RollTab = Window:CreateTab({name = "Roller", icon = "refresh-cw"})
 local BuyTab = Window:CreateTab({name = "Auto Buy", icon = "shopping-cart"})
 local UpgradeTab = Window:CreateTab({name = "Upgrades", icon = "trending-up"})
 local RewardsTab = Window:CreateTab({name = "Rewards", icon = "gift"})
-local StatsTab = Window:CreateTab({name = "Statistics", icon = "chart-no-axes-column"})
 
 local State = {
     AutoRoll = false,
@@ -73,30 +71,7 @@ local State = {
     ExtraDelay = 0.25,
     UpgradeAmount = 1,
     Rolls = 0,
-    TotalRolls = 0,
-    CardsRolled = 0,
-    Purchases = 0,
-    PurchaseFailures = 0,
-    UnaffordableSkipped = 0,
-    UnpricedSkipped = 0,
-    RollFailures = 0,
-    TeleportFailures = 0,
-    CollectionFailures = 0,
-    CollectedCards = 0,
-    SoldCards = 0,
-    CardUpgradeLevels = 0,
-    CardSlotsUnlocked = 0,
-    FloorsUnlocked = 0,
-    UpgradeFailures = 0,
-    BoardUpgradeCounts = {Luck = 0, Pedestals = 0, ScanSpeed = 0, ScanYield = 0},
-    QuestClaims = 0,
-    QuestFailures = 0,
-    DailyClaims = 0,
-    DailyFailures = 0,
-    RarityRollCounts = {},
-    RarityPurchaseCounts = {},
     PendingBuyTargets = {},
-    SessionStartedAt = os.clock(),
     AutoRollRetryCount = 0,
     WorkerRunning = false,
     CollectionWorkerRunning = false,
@@ -105,12 +80,8 @@ local State = {
     SyncingRollToggle = false
 }
 
-local BoardLevelsConsole
-local StatsConsole
 local FloorDropdown
 local AutoRollToggle
-local getBoardLevelsText
-local buildStatisticsText
 local getMoneyCents
 local getMaxFloorUnlocked
 
@@ -141,11 +112,6 @@ local DailyRetryAt = 0
 local DailyRetryCount = 0
 local DailyClaimGuardAt = 0
 local DailyClaimGuardDay
-local RarityRank = {}
-for index, rarity in ipairs(Rarities) do
-    RarityRank[rarity] = index
-end
-
 for _, card in pairs(CardMetadata.Cards or {}) do
     if type(card) == "table" and type(card.name) == "string" and not CardByName[card.name] then
         CardByName[card.name] = card
@@ -207,80 +173,6 @@ local function matchesBuyFilters(cardName)
     end
 
     return true
-end
-
-local StatTitles = {
-    Session = "Session & Resources",
-    Roller = "Roll Statistics",
-    Purchases = "Auto Buy Statistics",
-    Progress = "Collection & Upgrades",
-    Reliability = "Rewards & Reliability"
-}
-
-local StatOrder = {"Session", "Roller", "Purchases", "Progress", "Reliability"}
-
-local function formatStatistics(statistics)
-    local sections = {}
-
-    for _, key in ipairs(StatOrder) do
-        local description = statistics[key]
-        if type(description) ~= "string" or description == "" then
-            description = "No statistics available yet."
-        end
-
-        table.insert(sections, (StatTitles[key] or key) .. "\n" .. description)
-    end
-
-    return table.concat(sections, "\n\n------------------------------\n\n")
-end
-
-local function safeCreateConsole(tab, properties, label)
-    local success, console = pcall(function()
-        return tab:CreateConsole(properties)
-    end)
-
-    if success and console then
-        return console
-    end
-
-    warn("[Ovei Dungeons] Could not create " .. tostring(label) .. " console: " .. tostring(console))
-    return nil
-end
-
-local function refreshStatistics()
-    if not buildStatisticsText then
-        return false
-    end
-
-    local success, statistics = pcall(buildStatisticsText)
-    if not success or type(statistics) ~= "table" then
-        if StatsConsole then
-            pcall(function()
-                StatsConsole:Set("Statistics calculation error: " .. tostring(statistics))
-            end)
-        end
-        return false
-    end
-
-    if not StatsConsole then
-        return false
-    end
-
-    local updated = pcall(function()
-        StatsConsole:Set(formatStatistics(statistics))
-    end)
-
-    return updated
-end
-
-local function refreshUi()
-    if BoardLevelsConsole and getBoardLevelsText then
-        pcall(function()
-            BoardLevelsConsole:Set(getBoardLevelsText())
-        end)
-    end
-
-    refreshStatistics()
 end
 
 local function setRollToggle(value)
@@ -406,34 +298,6 @@ local function getBoardUpgradeName(key)
     return names[key] or key
 end
 
-getBoardLevelsText = function()
-    local luck = getBoardUpgradeLevel("Luck")
-    local pedestals = getBoardUpgradeLevel("Pedestals")
-    local floorModel = getFloorModel(State.SelectedFloor)
-    local scanSpeed = getBoardUpgradeLevel("ScanSpeed", floorModel)
-    local scanYield = getBoardUpgradeLevel("ScanYield", floorModel)
-    local pedestalMax = getBoardUpgradeMaximum("Pedestals")
-    local speedMax = getBoardUpgradeMaximum("ScanSpeed")
-
-    local pedestalText = tostring(pedestals)
-
-    if pedestalMax then
-        pedestalText = pedestalText .. " / " .. tostring(pedestalMax)
-    end
-
-    local speedText = scanSpeed and tostring(scanSpeed) or "Unavailable"
-
-    if speedMax and scanSpeed then
-        speedText = speedText .. " / " .. tostring(speedMax)
-    end
-
-    return "Card Luck: " .. tostring(luck) .. "x" ..
-        "\nRolling Pedestals: " .. pedestalText ..
-        "\nSelected Floor: " .. tostring(State.SelectedFloor) ..
-        "\nScan Speed: " .. speedText ..
-        "\nCard Yield: " .. tostring(scanYield or "Unavailable")
-end
-
 local function refreshFloorDropdown()
     local floors = getFloorModels()
     local values = getFloorValues(floors)
@@ -451,8 +315,6 @@ local function refreshFloorDropdown()
             FloorDropdown:Set(tostring(State.SelectedFloor))
         end)
     end
-
-    refreshUi()
 end
 
 local function getBasePrompt(promptKind)
@@ -494,153 +356,6 @@ end
 
 local function getCarryKind()
     return LocalPlayer:GetAttribute("CarryKind")
-end
-
-local function formatSessionDuration(seconds)
-    seconds = math.max(0, math.floor(seconds))
-    local hours = math.floor(seconds / 3600)
-    local minutes = math.floor((seconds % 3600) / 60)
-    local remaining = seconds % 60
-    return string.format("%02d:%02d:%02d", hours, minutes, remaining)
-end
-
-local function countEnabledAutomations()
-    local count = 0
-    local flags = {
-        State.AutoRoll,
-        State.AutoBuy,
-        State.CollectSell,
-        State.AutoUpgradeCards,
-        State.UnlockCardSlot,
-        State.AutoUnlockFloor,
-        State.AutoLuck,
-        State.AutoPedestals,
-        State.AutoScanSpeed,
-        State.AutoScanYield,
-        State.AutoClaimQuest,
-        State.AutoClaimDaily
-    }
-
-    for _, enabled in ipairs(flags) do
-        if enabled then
-            count = count + 1
-        end
-    end
-
-    return count
-end
-
-buildStatisticsText = function()
-    local rarityLines = {}
-    for _, rarity in ipairs(Rarities) do
-        local count = tonumber(State.RarityRollCounts[rarity]) or 0
-        if count > 0 then
-            table.insert(rarityLines, tostring(rarity) .. ": " .. tostring(count))
-        end
-    end
-    local unknownRolls = tonumber(State.RarityRollCounts.Unknown) or 0
-    if unknownRolls > 0 then
-        table.insert(rarityLines, "Unknown: " .. tostring(unknownRolls))
-    end
-    if #rarityLines == 0 then
-        table.insert(rarityLines, "No cards recorded yet")
-    end
-
-    local purchaseRarityLines = {}
-    for _, rarity in ipairs(Rarities) do
-        local count = tonumber(State.RarityPurchaseCounts[rarity]) or 0
-        if count > 0 then
-            table.insert(purchaseRarityLines, tostring(rarity) .. ": " .. tostring(count))
-        end
-    end
-    local unknownPurchases = tonumber(State.RarityPurchaseCounts.Unknown) or 0
-    if unknownPurchases > 0 then
-        table.insert(purchaseRarityLines, "Unknown: " .. tostring(unknownPurchases))
-    end
-    if #purchaseRarityLines == 0 then
-        table.insert(purchaseRarityLines, "No purchases recorded yet")
-    end
-
-    local moneyCents = tostring(LocalPlayer:GetAttribute("MoneyCents") or "0")
-    local moneyText = "$" .. moneyCents
-    local formatted, formattedValue = pcall(function()
-        return NumberFormatter.FormatMoneyCents(moneyCents)
-    end)
-    if formatted and type(formattedValue) == "string" then
-        moneyText = formattedValue
-    end
-
-    local unlockedFloors = math.clamp(
-        math.floor(tonumber(LocalPlayer:GetAttribute("MaxFloorUnlocked")) or 1),
-        1,
-        MaxFloors
-    )
-    local sessionSeconds = math.max(os.clock() - State.SessionStartedAt, 1)
-    local rollsPerMinute = (tonumber(State.TotalRolls) or 0) / (sessionSeconds / 60)
-    local averageCardsPerRoll = (tonumber(State.TotalRolls) or 0) > 0 and
-        ((tonumber(State.CardsRolled) or 0) / State.TotalRolls) or 0
-    local purchaseAttempts = (tonumber(State.Purchases) or 0) + (tonumber(State.PurchaseFailures) or 0)
-    local purchaseSuccessRate = purchaseAttempts > 0 and
-        ((State.Purchases / purchaseAttempts) * 100) or 0
-    local boardCounts = State.BoardUpgradeCounts or {}
-    local totalBoardUpgrades = (tonumber(boardCounts.Luck) or 0) +
-        (tonumber(boardCounts.Pedestals) or 0) +
-        (tonumber(boardCounts.ScanSpeed) or 0) +
-        (tonumber(boardCounts.ScanYield) or 0)
-    local totalAutomationFailures = (tonumber(State.RollFailures) or 0) +
-        (tonumber(State.PurchaseFailures) or 0) +
-        (tonumber(State.UpgradeFailures) or 0) +
-        (tonumber(State.QuestFailures) or 0) +
-        (tonumber(State.DailyFailures) or 0) +
-        (tonumber(State.CollectionFailures) or 0) +
-        (tonumber(State.TeleportFailures) or 0)
-
-    local carryCount = math.max(0, tonumber(LocalPlayer:GetAttribute("CarryCount")) or 0)
-    local activeAutomations = countEnabledAutomations()
-    local pendingBuys = #(State.PendingBuyTargets or {})
-
-    return {
-        Session = "Session Time: " .. formatSessionDuration(sessionSeconds) ..
-            "\nActive Automations: " .. tostring(activeAutomations) ..
-            "\nMoney: " .. moneyText ..
-            "\nUnlocked Floors: " .. tostring(unlockedFloors) .. "/" .. tostring(MaxFloors) ..
-            "\nCards In Carry: " .. tostring(carryCount) ..
-            "\nPending Auto Buys: " .. tostring(pendingBuys) ..
-            "\nAuto Roll Limit: " .. (State.MaxRolls == 0 and "Unlimited" or tostring(State.MaxRolls)) ..
-            "\nCurrent Run Rolls: " .. tostring(State.Rolls) ..
-            "\nAuto Roll Retries: " .. tostring(State.AutoRollRetryCount),
-        Roller = "Rolls Completed: " .. tostring(State.TotalRolls) ..
-            "\nCards Rolled: " .. tostring(State.CardsRolled) ..
-            "\nRolls Per Minute: " .. string.format("%.1f", rollsPerMinute) ..
-            "\nAverage Cards Per Roll: " .. string.format("%.2f", averageCardsPerRoll) ..
-            "\nRarest Recorded Rarity: " .. tostring(State.RarestRarity or "None") ..
-            "\n\nRarity Breakdown\n" .. table.concat(rarityLines, "\n"),
-        Purchases = "Successful Purchases: " .. tostring(State.Purchases) ..
-            "\nPurchase Failures: " .. tostring(State.PurchaseFailures) ..
-            "\nSkipped - Not Enough Money: " .. tostring(State.UnaffordableSkipped) ..
-            "\nSkipped - Price Unavailable: " .. tostring(State.UnpricedSkipped) ..
-            "\nPurchase Success Rate: " .. string.format("%.1f%%", purchaseSuccessRate) ..
-            "\n\nPurchases By Rarity\n" .. table.concat(purchaseRarityLines, "\n"),
-        Progress = "Collected Cards: " .. tostring(State.CollectedCards) ..
-            "\nSold Cards: " .. tostring(State.SoldCards) ..
-            "\nCard Upgrade Levels: " .. tostring(State.CardUpgradeLevels) ..
-            "\nSlots Unlocked: " .. tostring(State.CardSlotsUnlocked) ..
-            "\nFloors Unlocked This Session: " .. tostring(State.FloorsUnlocked) ..
-            "\nBoard Upgrades - Luck: " .. tostring(boardCounts.Luck or 0) ..
-            ", Pedestals: " .. tostring(boardCounts.Pedestals or 0) ..
-            "\nScan Speed: " .. tostring(boardCounts.ScanSpeed or 0) ..
-            ", Card Yield: " .. tostring(boardCounts.ScanYield or 0) ..
-            "\nSuccessful Board Upgrades: " .. tostring(totalBoardUpgrades),
-        Reliability = "Quest Rewards Claimed: " .. tostring(State.QuestClaims) ..
-            "\nDaily Rewards Claimed: " .. tostring(State.DailyClaims) ..
-            "\nRoll Failures: " .. tostring(State.RollFailures) ..
-            "\nUpgrade Failures: " .. tostring(State.UpgradeFailures) ..
-            "\nQuest Failures: " .. tostring(State.QuestFailures) ..
-            "\nDaily Reward Failures: " .. tostring(State.DailyFailures) ..
-            "\nCollection Failures: " .. tostring(State.CollectionFailures) ..
-            "\nTeleport Failures: " .. tostring(State.TeleportFailures) ..
-            "\nTotal Automation Failures: " .. tostring(totalAutomationFailures)
-    }
 end
 
 local function getLeverPrompt()
@@ -855,10 +570,6 @@ local function withSharedTeleport(position, canProceed, action)
 
     if not success then
         local errorText = tostring(result)
-        if not string.find(errorText, "Action cancelled", 1, true) then
-            State.TeleportFailures = State.TeleportFailures + 1
-            refreshUi()
-        end
         return false, result
     end
 
@@ -1028,15 +739,11 @@ local function markUpgradeRetry(key, message)
         attempts = attempts,
         retryAt = os.clock() + delay
     }
-    State.UpgradeFailures = State.UpgradeFailures + 1
-    refreshUi()
-
 end
 
 local function markUpgradeMoneyBlocked(key, message)
     UpgradeMoneyBlocked[key] = true
     UpgradeRetryState[key] = nil
-    refreshUi()
 end
 
 local function invokeAtSlot(actionName, floorNumber, slotIndex, amount, canProceed)
@@ -1136,8 +843,6 @@ local function processCardUpgradeSlot(floorNumber, slotIndex, slot)
     if response and response.success == true then
         clearUpgradeRetry(actionKey)
         CardSuccessGuards[slotGuardKey] = {level = currentLevel, expires = os.clock() + 8}
-        State.CardUpgradeLevels = State.CardUpgradeLevels + amount
-        refreshUi()
         task.wait(0.25)
         return true
     end
@@ -1256,8 +961,6 @@ local function processSlotUnlockPass()
                     if response and response.success == true then
                         clearUpgradeRetry(actionKey)
                         SlotSuccessGuards[slotGuardKey] = {expires = os.clock() + 15}
-                        State.CardSlotsUnlocked = State.CardSlotsUnlocked + 1
-                        refreshUi()
                         task.wait(0.25)
                     else
                         local reason = response and response.reason
@@ -1336,8 +1039,6 @@ local function processFloorUnlock()
 
         repeat
             if getMaxFloorUnlocked() >= nextFloor then
-                State.FloorsUnlocked = State.FloorsUnlocked + 1
-                refreshUi()
                 return
             end
 
@@ -1367,7 +1068,6 @@ LocalPlayer:GetAttributeChangedSignal("MoneyCents"):Connect(function()
         BoardUpgradeRetryAt[key] = 0
         BoardUpgradeRetryCount[key] = 0
     end
-    refreshUi()
 end)
 
 local BoardUpgradeOrder = {"Luck", "Pedestals", "ScanSpeed", "ScanYield"}
@@ -1391,8 +1091,6 @@ local function boardUpgradeRetry(key, message, fixedDelay)
     local attempts = BoardUpgradeRetryCount[key]
     local delay = fixedDelay or math.min(2 * (2 ^ math.min(attempts - 1, 4)), 30)
     BoardUpgradeRetryAt[key] = os.clock() + delay
-    State.UpgradeFailures = State.UpgradeFailures + 1
-    refreshUi()
 end
 
 local function processBoardUpgrade(key)
@@ -1489,8 +1187,6 @@ local function processBoardUpgrade(key)
         if updatedLevel and updatedLevel > currentLevel then
             BoardUpgradeRetryAt[key] = 0
             BoardUpgradeRetryCount[key] = 0
-            State.BoardUpgradeCounts[key] = (State.BoardUpgradeCounts[key] or 0) + 1
-            refreshUi()
             return
         end
 
@@ -1525,8 +1221,6 @@ local function startUpgradeWorker()
                 local success = pcall(processCardUpgradePass)
 
                 if not success then
-                    State.UpgradeFailures = State.UpgradeFailures + 1
-                    refreshUi()
                     task.wait(1.5)
                 end
             end
@@ -1535,8 +1229,6 @@ local function startUpgradeWorker()
                 local success = pcall(processSlotUnlockPass)
 
                 if not success then
-                    State.UpgradeFailures = State.UpgradeFailures + 1
-                    refreshUi()
                     task.wait(1.5)
                 end
             end
@@ -1545,8 +1237,6 @@ local function startUpgradeWorker()
                 local success = pcall(processFloorUnlock)
 
                 if not success then
-                    State.UpgradeFailures = State.UpgradeFailures + 1
-                    refreshUi()
                     task.wait(1.5)
                 end
             end
@@ -1567,8 +1257,6 @@ local function startUpgradeWorker()
         end
 
         State.UpgradeWorkerRunning = false
-        refreshUi()
-
         if hasActiveUpgradeToggle() then
             startUpgradeWorker()
         end
@@ -1653,8 +1341,6 @@ local function processQuestClaims()
     local questState = requestQuestData()
 
     if not questState then
-        State.QuestFailures = State.QuestFailures + 1
-        refreshUi()
         QuestRetryCount = QuestRetryCount + 1
         local delay = math.min(2 ^ math.min(QuestRetryCount, 5), 30)
         QuestRetryAt = os.clock() + delay
@@ -1693,14 +1379,10 @@ local function processQuestClaims()
 
                         if callSuccess and type(response) == "table" and response.success == true then
                             QuestClaimGuards[guardKey] = os.clock() + 8
-                            State.QuestClaims = State.QuestClaims + 1
-                            refreshUi()
                             task.wait(0.2)
                         elseif callSuccess and type(response) == "table" and response.reason == "AlreadyClaimed" then
                             QuestClaimGuards[guardKey] = os.clock() + 8
                         else
-                            State.QuestFailures = State.QuestFailures + 1
-                            refreshUi()
                             local reason = callSuccess and getResponseReason(response, "ClaimQuest was rejected.") or response
                             QuestRetryCount = QuestRetryCount + 1
                             local delay = math.min(2 * (2 ^ math.min(QuestRetryCount - 1, 4)), 30)
@@ -1755,8 +1437,6 @@ local function processDailyReward()
     local daily, responseReceivedAt = requestRewardData()
 
     if not daily then
-        State.DailyFailures = State.DailyFailures + 1
-        refreshUi()
         DailyRetryCount = DailyRetryCount + 1
         local delay = math.min(2 * (2 ^ math.min(DailyRetryCount - 1, 4)), 30)
         DailyRetryAt = os.clock() + delay
@@ -1805,8 +1485,6 @@ local function processDailyReward()
     end)
 
     if callSuccess and type(response) == "table" and response.success == true then
-        State.DailyClaims = State.DailyClaims + 1
-        refreshUi()
         DailyClaimGuardDay = dayKey
         DailyClaimGuardAt = os.clock()
         DailyRetryAt = os.clock() + 8
@@ -1822,8 +1500,6 @@ local function processDailyReward()
     elseif reason == "NotReady" then
         DailyRetryAt = os.clock() + 5
     else
-        State.DailyFailures = State.DailyFailures + 1
-        refreshUi()
         DailyRetryCount = DailyRetryCount + 1
         local delay = math.min(3 * (2 ^ math.min(DailyRetryCount - 1, 4)), 30)
         DailyRetryAt = os.clock() + delay
@@ -1859,9 +1535,7 @@ local function startRewardsWorker()
                 local success = pcall(processQuestClaims)
 
                 if not success then
-                    State.QuestFailures = State.QuestFailures + 1
                     QuestRetryCount = QuestRetryCount + 1
-                    refreshUi()
                     local delay = math.min(2 * (2 ^ math.min(QuestRetryCount - 1, 4)), 30)
                     QuestRetryAt = os.clock() + delay
                 end
@@ -1871,9 +1545,7 @@ local function startRewardsWorker()
                 local success = pcall(processDailyReward)
 
                 if not success then
-                    State.DailyFailures = State.DailyFailures + 1
                     DailyRetryCount = DailyRetryCount + 1
-                    refreshUi()
                     local delay = math.min(3 * (2 ^ math.min(DailyRetryCount - 1, 4)), 30)
                     DailyRetryAt = os.clock() + delay
                 end
@@ -1883,8 +1555,6 @@ local function startRewardsWorker()
         end
 
         State.RewardsWorkerRunning = false
-        refreshUi()
-
         if hasActiveRewardsToggle() then
             startRewardsWorker()
         end
@@ -1910,24 +1580,11 @@ RollRemote.OnClientEvent:Connect(function(data)
                 costCents = entry.costCents
             })
 
-            if type(entry.cardName) == "string" then
-                State.CardsRolled = State.CardsRolled + 1
-                local card = getCard(entry.cardName)
-                local rarity = card and card.rarity or "Unknown"
-                State.RarityRollCounts[rarity] = (State.RarityRollCounts[rarity] or 0) + 1
-                local rank = RarityRank[rarity] or 0
-                local previousRank = RarityRank[State.RarestRarity] or 0
-                if rank > previousRank then
-                    State.RarestRarity = rarity
-                end
-            end
         end
     end
 
     RollSerial = RollSerial + 1
-    State.TotalRolls = State.TotalRolls + 1
     LatestRoll = {results = results}
-    refreshUi()
 end)
 
 PurchaseRemote.OnClientEvent:Connect(function(data)
@@ -2093,9 +1750,7 @@ local function processMatchingTargets(targets)
 
         local target = targets[index]
         if os.clock() - (tonumber(target.detectedAt) or os.clock()) > 45 then
-            State.PurchaseFailures = State.PurchaseFailures + 1
             table.remove(targets, index)
-            refreshUi()
             continue
         end
 
@@ -2107,12 +1762,6 @@ local function processMatchingTargets(targets)
         local affordable, priceOrReason = canAffordTarget(target)
         if not affordable then
             table.remove(targets, index)
-            if priceOrReason == "UnknownPrice" then
-                State.UnpricedSkipped = State.UnpricedSkipped + 1
-            else
-                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
-            end
-            refreshUi()
             continue
         end
 
@@ -2121,8 +1770,6 @@ local function processMatchingTargets(targets)
             if not State.AutoBuy then
                 return true
             end
-            State.PurchaseFailures = State.PurchaseFailures + 1
-            refreshUi()
             return false, "Purchase prompt did not become ready for " .. target.cardName .. "."
         end
 
@@ -2133,12 +1780,6 @@ local function processMatchingTargets(targets)
         local stillAffordable, currentPriceOrReason = canAffordTarget(target)
         if not stillAffordable then
             table.remove(targets, index)
-            if currentPriceOrReason == "UnknownPrice" then
-                State.UnpricedSkipped = State.UnpricedSkipped + 1
-            else
-                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
-            end
-            refreshUi()
             continue
         end
 
@@ -2161,16 +1802,12 @@ local function processMatchingTargets(targets)
         if not activated then
             if blockedByFunds then
                 table.remove(targets, index)
-                State.UnaffordableSkipped = State.UnaffordableSkipped + 1
-                refreshUi()
                 continue
             end
 
             if not State.AutoBuy then
                 return true
             end
-            State.PurchaseFailures = State.PurchaseFailures + 1
-            refreshUi()
             return false, "Could not activate purchase prompt: " .. tostring(activationError)
         end
 
@@ -2179,28 +1816,17 @@ local function processMatchingTargets(targets)
             if not State.AutoBuy then
                 return true
             end
-            State.PurchaseFailures = State.PurchaseFailures + 1
-            refreshUi()
             return false, "Purchase confirmation timed out for " .. target.cardName .. "."
         end
 
         if response.success == true then
-            State.Purchases = State.Purchases + 1
-            State.RarityPurchaseCounts[target.rarity] = (State.RarityPurchaseCounts[target.rarity] or 0) + 1
             table.remove(targets, index)
-            refreshUi()
         elseif response.reason == "Expired" or response.reason == "Stolen" then
-            State.PurchaseFailures = State.PurchaseFailures + 1
             table.remove(targets, index)
-            refreshUi()
         elseif response.reason == "NotEnoughMoney" then
-            State.UnaffordableSkipped = State.UnaffordableSkipped + 1
             table.remove(targets, index)
-            refreshUi()
             continue
         else
-            State.PurchaseFailures = State.PurchaseFailures + 1
-            refreshUi()
             return false, "Purchase failed for " .. target.cardName .. ": " .. tostring(response.reason or "Unknown reason")
         end
     end
@@ -2281,8 +1907,6 @@ local function runCollectionStep()
         end
 
         if sold then
-            State.SoldCards = State.SoldCards + carryCount
-            refreshUi()
             return true
         end
 
@@ -2319,8 +1943,6 @@ local function runCollectionStep()
     end
 
     if collected then
-        State.CollectedCards = State.CollectedCards + getCarryCount()
-        refreshUi()
         return true
     end
 
@@ -2345,12 +1967,8 @@ local function startCollectionWorker()
             local success, stepSuccess = pcall(runCollectionStep)
 
             if not success then
-                State.CollectionFailures = State.CollectionFailures + 1
-                refreshUi()
                 task.wait(1.5)
             elseif not stepSuccess then
-                State.CollectionFailures = State.CollectionFailures + 1
-                refreshUi()
                 task.wait(1.5)
             else
                 task.wait(0.35)
@@ -2358,8 +1976,6 @@ local function startCollectionWorker()
         end
 
         State.CollectionWorkerRunning = false
-        refreshUi()
-
         if State.CollectSell then
             startCollectionWorker()
         end
@@ -2411,8 +2027,6 @@ local function runOneRoll()
     end
 
     State.Rolls = State.Rolls + 1
-    refreshUi()
-
     local targets = collectMatchingTargets(roll.results)
     if #targets > 0 then
         addPendingBuyTargets(targets)
@@ -2463,10 +2077,8 @@ local function startWorker()
             local success, cycleSuccess = pcall(runOneRoll)
 
             if not success or not cycleSuccess then
-                State.RollFailures = State.RollFailures + 1
                 State.AutoRollRetryCount = State.AutoRollRetryCount + 1
                 local delay = math.min(1.5 * (2 ^ math.min(State.AutoRollRetryCount - 1, 4)), 24)
-                refreshUi()
                 task.wait(delay)
             else
                 State.AutoRollRetryCount = 0
@@ -2479,37 +2091,11 @@ local function startWorker()
         end
 
         State.WorkerRunning = false
-        refreshUi()
-
         if State.AutoRoll then
             startWorker()
         end
     end)
 end
-
-local initialStatsSuccess, initialStatistics = pcall(buildStatisticsText)
-if not initialStatsSuccess or type(initialStatistics) ~= "table" then
-    initialStatistics = {}
-end
-
--- Use Gen2 Console controls for live text panels. Some executor builds fail
--- inside CreateText with a Plugin-capability error; protect these display-only
--- elements so that such a failure cannot stop the rest of the controls loading.
-StatsConsole = safeCreateConsole(StatsTab, {
-    name = "Live Statistics",
-    text = formatStatistics(initialStatistics),
-    height = 340,
-    maxLines = 120
-}, "statistics")
-
-StatsTab:CreateButton({
-    name = "Refresh Statistics",
-    callback = function()
-        refreshStatistics()
-    end
-})
-
-refreshStatistics()
 
 AutoRollToggle = RollTab:CreateToggle({
     name = "Auto Roll",
@@ -2527,7 +2113,6 @@ AutoRollToggle = RollTab:CreateToggle({
         State.AutoRoll = value
 
         if value then
-            refreshUi()
             startWorker()
         end
     end
@@ -2543,7 +2128,6 @@ RollTab:CreateSlider({
     value = 0,
     callback = function(value)
         State.MaxRolls = math.max(0, math.floor(tonumber(value) or 0))
-        refreshUi()
     end
 })
 
@@ -2570,8 +2154,6 @@ RollTab:CreateToggle({
         if value then
             startCollectionWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2583,7 +2165,6 @@ BuyTab:CreateToggle({
     value = false,
     callback = function(value)
         State.AutoBuy = value
-        refreshUi()
     end
 })
 
@@ -2595,7 +2176,6 @@ BuyTab:CreateDropdown({
     multiSelect = true,
     callback = function(value)
         State.SelectedRarities = normalizeSelection(value)
-        refreshUi()
     end
 })
 
@@ -2608,18 +2188,10 @@ BuyTab:CreateDropdown({
     placeholder = "Select card names",
     callback = function(value)
         State.SelectedCardNames = normalizeSelection(value)
-        refreshUi()
     end
 })
 
 UpgradeTab:CreateSection({name = "Roller Upgrades"})
-
-BoardLevelsConsole = safeCreateConsole(UpgradeTab, {
-    name = "Current Upgrade Levels",
-    text = "Loading...",
-    height = 150,
-    maxLines = 60
-}, "upgrade levels")
 
 FloorDropdown = UpgradeTab:CreateDropdown({
     name = "Select Floor",
@@ -2640,8 +2212,8 @@ FloorDropdown = UpgradeTab:CreateDropdown({
 })
 
 UpgradeTab:CreateButton({
-    name = "Refresh Floors And Levels",
-    description = "Reload available floors and current board upgrade levels.",
+    name = "Refresh Floors",
+    description = "Reload available floors for selection.",
     callback = function()
         refreshFloorDropdown()
     end
@@ -2659,8 +2231,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2676,8 +2246,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2693,8 +2261,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2710,8 +2276,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2744,8 +2308,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2759,8 +2321,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2774,8 +2334,6 @@ UpgradeTab:CreateToggle({
         if value then
             startUpgradeWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2791,8 +2349,6 @@ RewardsTab:CreateToggle({
         if value then
             startRewardsWorker()
         end
-
-        refreshUi()
     end
 })
 
@@ -2808,18 +2364,7 @@ RewardsTab:CreateToggle({
         if value then
             startRewardsWorker()
         end
-
-        refreshUi()
     end
 })
 
 refreshFloorDropdown()
-refreshUi()
-
-task.spawn(function()
-    while true do
-        task.wait(1)
-        refreshUi()
-        refreshStatistics()
-    end
-end)
