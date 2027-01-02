@@ -1520,6 +1520,68 @@ local function setupFarming()
     local Networker = requireSafe(Packages.Networker)
     local TeleportClient = requireSafe(Systems:WaitForChild("TeleportSystem"):WaitForChild("TeleportClient"))
 
+    local BossSystem = Systems:WaitForChild("BossSystem")
+    local BossClientFolder = BossSystem:WaitForChild("BossClient")
+    local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
+    local HordeClient = requireSafe(ZoneSystem:WaitForChild("HordeClient"))
+
+    local playerDataModule = PlayerDataModule
+    local bossState = BossClientState
+    local bossUtil = BossUtil
+    local hordeClient = HordeClient
+    local networkerPackage = Networker
+    local stateError
+    local networkerError
+    if not bossState then
+        stateError = "BossClient.State module is unavailable"
+    end
+    if type(networkerPackage) ~= "table"
+        or type(networkerPackage.client) ~= "table"
+        or type(networkerPackage.client.new) ~= "function" then
+        networkerError = "Packages.Networker.client.new is unavailable"
+    end
+    local alive = true
+    local lastStatus = ""
+    local lastInside = nil
+    local attemptedToken = nil
+    local nextAttemptAt = 0
+
+    local function notify(title, content)
+        logRuntimeNotice("Fight Chickens", title, content)
+    end
+
+    local function setStatus(message)
+        message = tostring(message)
+        if message == lastStatus then
+            return
+        end
+        lastStatus = message
+        print("[Boss Internal Start Test v6] " .. message)
+        notify("Auto Boss", message)
+    end
+
+    local function makeBossNetworker()
+        if type(networkerPackage) ~= "table"
+            or type(networkerPackage.client) ~= "table"
+            or type(networkerPackage.client.new) ~= "function" then
+            return nil, "Networker.client.new is unavailable: " .. tostring(networkerError)
+        end
+
+        local context = {}
+        local ok, result = pcall(function()
+            return networkerPackage.client.new("Boss", context)
+        end)
+        if not ok then
+            return nil, "Could not initialize Boss Networker: " .. tostring(result)
+        end
+        if type(result) ~= "table" or type(result.fire) ~= "function" then
+            return nil, "Boss Networker did not expose the expected fire method."
+        end
+        return result
+    end
+
+    local bossNetworker, bossNetworkerError = makeBossNetworker()
+
     local Data = PlayerDataModule and PlayerDataModule.client
     local Zones = ZoneConfig and ZoneConfig.Zones or {}
     local ZoneTag = ZoneConfig and ZoneConfig.Tag or "Zone"
@@ -1531,6 +1593,100 @@ local function setupFarming()
         end
         return Data
     end
+
+    local function isInsideChallengeCircle()
+        if type(bossUtil) ~= "table"
+            or type(bossUtil.InChallengeCircle) ~= "function" then
+            return false, "BossUtil.InChallengeCircle unavailable"
+        end
+        local data = getPlayerData()
+        if not data then
+            return false, "PlayerData.client is not ready"
+        end
+        local ok, result = pcall(bossUtil.InChallengeCircle, LocalPlayer, data)
+        if not ok then
+            return false, "Native circle check failed: " .. tostring(result)
+        end
+        return result == true, nil
+    end
+
+    local function tryStartLobby()
+        if not alive then
+            return
+        end
+        if type(bossState) == "table" and (bossState.phase == "Intro" or bossState.phase == "Fight") then
+            return
+        end
+        if type(bossState) ~= "table" then
+            setStatus("BossClient.State unavailable: " .. tostring(stateError))
+            return
+        end
+        if not bossNetworker or type(bossNetworker.fire) ~= "function" then
+            setStatus("Boss Networker unavailable: " .. tostring(bossNetworkerError))
+            return
+        end
+
+        local inside, insideError = isInsideChallengeCircle()
+        if not inside then
+            if insideError then
+                setStatus("Circle check unavailable: " .. insideError)
+            else
+                setStatus("Outside challenge circle. Step fully inside.")
+            end
+            lastInside = false
+            return
+        end
+
+        if lastInside ~= true then
+            lastInside = true
+            setStatus("Inside challenge circle. Waiting for native Countdown state...")
+        end
+
+        local phase = bossState.phase
+        if phase == "Idle" then
+            setStatus("Inside circle, but native lobby is still Idle. Waiting for game challenge registration...")
+            return
+        end
+        if phase ~= "Countdown" then
+            setStatus("Inside circle. Native boss phase=" .. tostring(phase) .. "; waiting for Countdown...")
+            return
+        end
+
+        if bossState.leader ~= true then
+            setStatus("Countdown active, but this client is not the lobby leader. Native start is leader-only.")
+            return
+        end
+
+        local fightToken = bossState.fightToken
+        if fightToken == nil then
+            setStatus("Countdown and leader confirmed, but fightToken is missing. No request sent.")
+            return
+        end
+        if attemptedToken == fightToken then
+            setStatus("StartLobby already requested for this fight token. Waiting for fight transition...")
+            return
+        end
+        if os.clock() < nextAttemptAt then
+            return
+        end
+
+        -- Mirror the native BossClient.StartButton action exactly:
+        -- if phase == Countdown and leader and token unused, fire StartLobby.
+        local ok, err = pcall(function()
+            bossNetworker:fire("StartLobby")
+        end)
+
+        if ok then
+            attemptedToken = fightToken
+            nextAttemptAt = os.clock() + 2
+            setStatus("Internal Boss Networker action sent: StartLobby (fightToken=" .. tostring(fightToken) .. ").")
+        else
+            nextAttemptAt = os.clock() + 2
+            setStatus("StartLobby Networker call failed: " .. tostring(err))
+            warn("[Boss Internal Start Test v6] StartLobby failed:", err)
+        end
+    end
+
     local SlashSignal = ClientSignals and ClientSignals.SlashPressed
     local AutoFarmToggle
 
@@ -1590,15 +1746,6 @@ local function setupFarming()
     local TeleportNetworker = TeleportContext.networker or createNetworker("Teleport", TeleportContext)
     local RollNetworker = createNetworker("Roll")
 
-    local BossSystem = Systems:WaitForChild("BossSystem")
-    local BossClientFolder = BossSystem:WaitForChild("BossClient")
-    local BossClientState = requireSafe(BossClientFolder:WaitForChild("State"))
-    local BossScreen = requireSafe(BossClientFolder:WaitForChild("Screen"))
-    local HordeClient = requireSafe(ZoneSystem:WaitForChild("HordeClient"))
-
-    local function notify(title, content)
-        logRuntimeNotice("Fight Chickens", title, content)
-    end
 
     local function readPlayerDataNumber(data, key)
         if not data then
@@ -1774,6 +1921,19 @@ local function setupFarming()
         bossTweenRetryAt = 0,
         bossStartWaitNoticeAt = 0
     }
+
+    task.spawn(function()
+        while alive do
+            if State.autoFarm and State.autoBreakWalls then
+                local ok, err = pcall(tryStartLobby)
+                if not ok then
+                    setStatus("Lobby diagnostic error: " .. tostring(err))
+                    warn("[Boss Internal Start Test v6] Lobby error:", err)
+                end
+            end
+            task.wait(0.1)
+        end
+    end)
 
     local cancelChickenTween
     local cancelBossTween
@@ -2143,95 +2303,6 @@ local function setupFarming()
         return true
     end
 
-    local function getNativeBossStartButton()
-        if type(BossScreen) == "table" and type(BossScreen.Element) == "function" then
-            local screenOk, button = pcall(BossScreen.Element, "StartButton")
-            if screenOk and typeof(button) == "Instance" and button:IsA("GuiButton") then
-                return button, "BossClient.Screen.Element"
-            end
-        end
-
-        local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        local bossGui = playerGui and playerGui:FindFirstChild("BossGui")
-        local button = bossGui and bossGui:FindFirstChild("StartButton", true)
-        if button and button:IsA("GuiButton") then
-            return button, "PlayerGui.BossGui"
-        end
-        return nil, "Native Boss StartButton is not available yet."
-    end
-
-    local function activateZoneBossStart(plan, now)
-        if type(BossClientState) ~= "table"
-            or BossClientState.phase ~= "Countdown"
-            or BossClientState.leader ~= true then
-            return false
-        end
-
-        local fightToken = BossClientState.fightToken
-        if fightToken == nil then
-            plan.startRetryAt = now + 0.25
-            return false
-        end
-        if plan.startToken == fightToken or now < (plan.startRetryAt or 0) then
-            return plan.startToken == fightToken
-        end
-
-        local data = getPlayerData()
-        if not data or type(BossUtil) ~= "table"
-            or type(BossUtil.InChallengeCircle) ~= "function" then
-            plan.startRetryAt = now + 0.35
-            return false
-        end
-
-        local insideOk, inside = pcall(BossUtil.InChallengeCircle, LocalPlayer, data)
-        if not insideOk or inside ~= true then
-            plan.startRetryAt = now + 0.35
-            if now >= (plan.insideNoticeAt or 0) then
-                plan.insideNoticeAt = now + 5
-                notify("Auto Boss waiting", "The native game check has not confirmed this player inside an eligible challenge circle. No start action was taken.", 5)
-            end
-            return false
-        end
-
-        local button, buttonSource = getNativeBossStartButton()
-        if not button then
-            plan.startRetryAt = now + 0.35
-            if now >= (plan.buttonNoticeAt or 0) then
-                plan.buttonNoticeAt = now + 5
-                notify("Auto Boss waiting", "The native START button is not available yet.", 5)
-            end
-            return false
-        end
-
-        local activeOk, isActive = pcall(function()
-            return button.Active
-        end)
-        if not button:IsDescendantOf(game) or not button.Visible
-            or not activeOk or isActive ~= true then
-            plan.startRetryAt = now + 0.35
-            if now >= (plan.buttonNoticeAt or 0) then
-                plan.buttonNoticeAt = now + 5
-                notify("Auto Boss waiting", "The native START button is not currently visible and active. No lock or eligibility check was bypassed.", 5)
-            end
-            return false
-        end
-
-        local started, startError = pcall(function()
-            button:Activate()
-        end)
-        if started then
-            plan.startToken = fightToken
-            plan.startRetryAt = now + 1
-            notify("Starting zone boss", "Activated the game's native START button for " .. tostring(plan.bossName) .. ".", 4)
-            return true
-        end
-
-        plan.startRetryAt = now + 1
-        warn("[Farming] Native Boss START activation failed:", startError)
-        notify("Boss Start failed", tostring(startError), 5)
-        return false
-    end
-
     local function restoreBossMovementState()
         if State.bossTweenHumanoid and State.bossTweenPreviousAutoRotate ~= nil then
             pcall(function()
@@ -2490,12 +2561,6 @@ local function setupFarming()
         local bossPhase = type(BossClientState) == "table" and BossClientState.phase or nil
         if bossPhase == "Countdown" then
             State.bossCompletedAt = 0
-            if BossClientState.leader == true then
-                activateZoneBossStart(plan, now)
-            elseif now >= (plan.leaderNoticeAt or 0) then
-                plan.leaderNoticeAt = now + 8
-                notifyWindow("Auto Boss waiting", "The boss lobby countdown is active, but this player is not the lobby leader. Only the leader can start it.", 6)
-            end
             return
         elseif bossPhase and bossPhase ~= "Idle" then
             State.bossCompletedAt = 0
@@ -3886,6 +3951,7 @@ local function setupFarming()
     end)
 
     Env.FightChickensFarmCleanup = function()
+        alive = false
         State.autoFarm = false
         State.autoSwing = false
         State.autoBreakWalls = false
