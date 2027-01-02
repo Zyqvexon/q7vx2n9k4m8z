@@ -1259,7 +1259,10 @@ local LootMetadataNames = {
     DisplayName = true, ItemName = true, Name = true, Rarity = true, Quality = true,
     Tier = true, ItemRarity = true, ItemType = true, Type = true, Category = true,
     ItemCategory = true, EnemyName = true, IsChest = true, Chest = true,
-    ChestType = true, ChestName = true,
+    ChestType = true, ChestName = true, EnemyId = true, EnemyID = true,
+    NPCId = true, NPCID = true, NPCType = true, NPCName = true,
+    ActorId = true, ActorType = true, Actor = true, ActorName = true,
+    IsNPC = true, NPC = true, IsEnemy = true, IsCharacter = true,
 }
 
 local function getLootMetadata(item, names)
@@ -1322,8 +1325,121 @@ local function getLootRarity(item)
     return getLootMetadata(item, { "Rarity", "Quality", "Tier", "ItemRarity" })
 end
 
-local function lootPassesFilter(item)
+local function getLootModel(item)
     if not item then
+        return nil
+    end
+    if item:IsA("Model") then
+        return item
+    end
+    return item:FindFirstAncestorOfClass("Model")
+end
+
+local function isTruthyFlag(value)
+    if value == true or value == 1 then
+        return true
+    end
+    local normalized = string.lower(tostring(value or ""))
+    return normalized == "true" or normalized == "1" or normalized == "yes"
+end
+
+local function isNPCObject(item, interaction)
+    if not item then
+        return false
+    end
+
+    local model = getLootModel(item)
+    if model then
+        if model:FindFirstChildWhichIsA("Humanoid", true)
+            or model:FindFirstChild("ActorSubject", true) then
+            return true
+        end
+    end
+
+    for _, metadataName in ipairs({ "IsNPC", "NPC", "IsEnemy", "IsCharacter" }) do
+        local value = getLootMetadata(item, { metadataName })
+        if isTruthyFlag(value) then
+            return true
+        end
+        if metadataName == "NPC" and value ~= nil then
+            local normalizedValue = string.lower(tostring(value))
+            if normalizedValue ~= "" and normalizedValue ~= "false" and normalizedValue ~= "0" then
+                return true
+            end
+        end
+    end
+
+    for _, metadataName in ipairs({ "EnemyId", "EnemyID", "EnemyName", "NPCId", "NPCID", "NPCType", "NPCName", "ActorId", "ActorType" }) do
+        local value = getLootMetadata(item, { metadataName })
+        if value ~= nil and tostring(value) ~= "" then
+            return true
+        end
+    end
+
+    for _, metadataName in ipairs({ "Actor", "ActorName" }) do
+        local value = getLootMetadata(item, { metadataName })
+        local normalizedValue = string.lower(tostring(value or "")):gsub("[^%w]", "")
+        if normalizedValue:find("bossrune", 1, true)
+            or normalizedValue:find("npc", 1, true)
+            or normalizedValue:find("enemy", 1, true)
+            or normalizedValue:find("character", 1, true) then
+            return true
+        end
+    end
+
+    local current = model or item
+    while current and current ~= Workspace do
+        local normalizedName = string.lower(tostring(current.Name)):gsub("[^%w]", "")
+        if normalizedName == "npc" or normalizedName == "npcs"
+            or normalizedName == "enemy" or normalizedName == "enemies"
+            or normalizedName == "actors" or normalizedName == "characters"
+            or normalizedName == "questnpcs" or normalizedName == "worldnpcs"
+            or normalizedName:find("npc", 1, true)
+            or normalizedName:match("^enemy")
+            or normalizedName:find("bossrune", 1, true)
+            or normalizedName:find("questgiver", 1, true)
+            or normalizedName:find("shopkeeper", 1, true) then
+            return true
+        end
+
+        if current:IsA("Folder") or current:IsA("Model") then
+            for _, flagName in ipairs({ "IsNPC", "NPC", "IsEnemy", "IsCharacter" }) do
+                if isTruthyFlag(current:GetAttribute(flagName)) then
+                    return true
+                end
+            end
+        end
+        current = current.Parent
+    end
+
+    local prompt = interaction
+    if not prompt or not prompt:IsA("ProximityPrompt") then
+        prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+    end
+    if prompt then
+        local promptText = string.lower(table.concat({
+            tostring(prompt.Name),
+            tostring(prompt.ActionText),
+            tostring(prompt.ObjectText),
+        }, " "))
+        local normalizedPromptText = promptText:gsub("[^%w]", "")
+        if normalizedPromptText:find("bossrune", 1, true)
+            or promptText:find("talk", 1, true)
+            or promptText:find("speak", 1, true)
+            or promptText:find("question", 1, true)
+            or promptText:find("dialog", 1, true)
+            or promptText:find("quest", 1, true)
+            or promptText:find("trade", 1, true)
+            or promptText:find("shop", 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function lootPassesFilter(item)
+    if not item or isNPCObject(item) then
         return false
     end
 
@@ -1390,7 +1506,7 @@ local function refreshLootCache()
         if instance.Parent then
             if instance:IsA("ProximityPrompt") or instance:IsA("ClickDetector") then
                 local item = getLootContainer(instance)
-                if item and item.Parent then
+                if item and item.Parent and not isNPCObject(item, instance) then
                     if isChestItem(item) then
                         local record = chestCache[item] or { Object = item }
                         if instance:IsA("ProximityPrompt") then
@@ -1430,7 +1546,7 @@ local function refreshLootCache()
                     local looksLikeDrop = itemId ~= nil or mappedId ~= nil or mappedName ~= nil
                         or normalizedType == "material" or normalizedType == "consumable"
                         or looksLikeNamedDrop
-                    if looksLikeDrop and not isChestItem(item) then
+                    if looksLikeDrop and not isChestItem(item) and not isNPCObject(item) then
                         cache[item] = cache[item] or { Object = item }
                     end
                 end
